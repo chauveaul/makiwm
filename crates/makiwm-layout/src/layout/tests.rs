@@ -5033,6 +5033,59 @@ mod window_placements {
     }
 
     #[test]
+    fn hidden_tabs_are_hidden_during_their_fade_out() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+        let output = make_output(
+            "Main",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            1.0,
+        );
+        layout.add_output(output, None);
+        for id in 1..=2 {
+            let win = TestWindow::new(TestWindowParams::new(id));
+            layout.add_window(
+                win,
+                AddWindowTarget::Auto,
+                None,
+                None,
+                false,
+                false,
+                ActivateWindow::Smart,
+            );
+            communicate_all(&mut layout);
+        }
+        layout.consume_or_expel_window_left(None);
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let visible = |layout: &Layout<TestWindow>| -> Vec<usize> {
+            let mut ids: Vec<usize> = layout
+                .window_placements()
+                .into_iter()
+                .filter(|p| p.visible)
+                .map(|p| p.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // Going tabbed fades the inactive tab (1) out: it must be hidden from the first frame,
+        // not drawn opaque on top of / under the active one until the fade ends.
+        layout.toggle_column_tabbed_display();
+        advance_by(&mut layout, Duration::from_millis(30));
+        assert_eq!(visible(&layout), vec![2]);
+
+        // Switching tabs fades the previous tab out: again only the new one is shown.
+        complete_all_animations(&mut layout);
+        layout.focus_up();
+        advance_by(&mut layout, Duration::from_millis(30));
+        assert_eq!(layout.focus_window_id(), Some(&1));
+        assert_eq!(visible(&layout), vec![1]);
+    }
+
+    #[test]
     fn workspace_switch_animation_and_visibility() {
         let clock = Clock::with_time(Duration::ZERO);
         let mut layout = Layout::with_options(clock, Options::default());

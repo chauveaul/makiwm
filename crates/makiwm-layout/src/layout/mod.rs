@@ -2530,7 +2530,11 @@ impl<W: LayoutElement> Layout<W> {
                     let rect_global =
                         Rectangle::new(output_loc + rect_in_output.loc, rect_in_output.size);
                     let moving_between = tile.is_moving_between_workspaces();
-                    let tile_visible = tab_visible || tile.alpha_animation.is_some();
+                    // makiwm: a tab niri is fading out counts as hidden right away. macOS windows
+                    // can't fade (makiwm doesn't apply tile alpha), so keeping it "visible" left two
+                    // opaque windows on the same rect for the whole fade, and an unfocused column
+                    // could show the wrong one.
+                    let tile_visible = tab_visible;
                     let visible = (ws_shown || moving_between)
                         && tile_visible
                         && rect_in_output.intersection(output_geo).is_some();
