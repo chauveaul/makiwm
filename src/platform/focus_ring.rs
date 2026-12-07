@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use makiwm_layout::InsertHintPlacement;
-use niri_config::appearance::{Border, BorderRule, Color, FocusRing, InsertHint};
+use niri_config::appearance::{Border, BorderRule, FocusRing, InsertHint};
 use niri_config::utils::MergeWith as _;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
@@ -20,7 +20,10 @@ use objc2_quartz_core::CALayer;
 
 use super::displays::Display;
 use super::ffi::CGRect;
-use super::panel::{cg_color, local_rect, without_animation, OverlayWindow};
+use super::panel::{
+    cg_color, local_rect, paint_fill_layer, paint_ring_layer, without_animation, OverlayWindow,
+    Paint,
+};
 
 /// Float slightly above standard windows (level 3 = NSFloatingWindowLevel) so rings, borders,
 /// and insert hints frame windows cleanly without stealing focus or clicks.
@@ -63,7 +66,7 @@ struct DesiredRing {
     local_rect: CGRect,
     width: f64,
     radius: f64,
-    color: Color,
+    paint: Paint,
     z: f64,
 }
 
@@ -73,7 +76,7 @@ struct DesiredHint {
     /// Display-local top-left coordinates.
     local_rect: CGRect,
     radius: f64,
-    color: Color,
+    paint: Paint,
 }
 
 struct CachedRing {
@@ -81,7 +84,7 @@ struct CachedRing {
     rect: CGRect,
     width: f64,
     radius: f64,
-    color: Color,
+    paint: Paint,
     z: f64,
 }
 
@@ -89,7 +92,7 @@ struct CachedHint {
     layer: Retained<CALayer>,
     rect: CGRect,
     radius: f64,
-    color: Color,
+    paint: Paint,
 }
 
 struct DisplayDecorations {
@@ -202,6 +205,8 @@ impl DecorationsOverlay {
                 .filter(|k| !want_keys.contains(k))
                 .collect();
 
+            let view_size = (display.frame.size.width, display.frame.size.height);
+
             let rings_dirty = !stale_keys.is_empty()
                 || want_rings.iter().any(|r| match dd.rings.get(&r.key) {
                     None => true,
@@ -209,7 +214,7 @@ impl DecorationsOverlay {
                         !rects_close(c.rect, r.local_rect)
                             || (c.width - r.width).abs() > 0.01
                             || (c.radius - r.radius).abs() > 0.01
-                            || c.color != r.color
+                            || c.paint != r.paint
                             || (c.z - r.z).abs() > 0.01
                     }
                 });
@@ -219,7 +224,7 @@ impl DecorationsOverlay {
                 (Some(c), Some(w)) => {
                     !rects_close(c.rect, w.local_rect)
                         || (c.radius - w.radius).abs() > 0.01
-                        || c.color != w.color
+                        || c.paint != w.paint
                 }
                 _ => true,
             };
@@ -233,7 +238,14 @@ impl DecorationsOverlay {
                     }
 
                     for r in want_rings {
-                        if let Some(c) = dd.rings.get_mut(&r.key) {
+                        let can_update_solid = matches!(r.paint, Paint::Solid(_))
+                            && dd
+                                .rings
+                                .get(&r.key)
+                                .is_some_and(|c| matches!(c.paint, Paint::Solid(_)));
+
+                        if can_update_solid {
+                            let c = dd.rings.get_mut(&r.key).unwrap();
                             if !rects_close(c.rect, r.local_rect) {
                                 c.layer.setFrame(local_rect(
                                     r.local_rect.origin.x,
@@ -251,48 +263,65 @@ impl DecorationsOverlay {
                                 c.layer.setCornerRadius(r.radius);
                                 c.radius = r.radius;
                             }
-                            if c.color != r.color {
-                                let col = cg_color(r.color);
-                                c.layer.setBorderColor(Some(&col));
-                                c.color = r.color;
+                            if c.paint != r.paint {
+                                if let Paint::Solid(col) = r.paint {
+                                    let cg = cg_color(col);
+                                    c.layer.setBorderColor(Some(&cg));
+                                }
+                                c.paint = r.paint;
                             }
                             if (c.z - r.z).abs() > 0.01 {
                                 c.layer.setZPosition(r.z);
                                 c.z = r.z;
                             }
                         } else {
-                            let layer = CALayer::new();
-                            layer.setBackgroundColor(None);
-                            layer.setMasksToBounds(false);
-                            layer.setFrame(local_rect(
-                                r.local_rect.origin.x,
-                                r.local_rect.origin.y,
-                                r.local_rect.size.width,
-                                r.local_rect.size.height,
-                            ));
-                            layer.setBorderWidth(r.width);
-                            layer.setCornerRadius(r.radius);
-                            let col = cg_color(r.color);
-                            layer.setBorderColor(Some(&col));
-                            layer.setZPosition(r.z);
-                            dd.window.root.addSublayer(&layer);
-                            dd.rings.insert(
-                                r.key,
-                                CachedRing {
-                                    layer,
-                                    rect: r.local_rect,
-                                    width: r.width,
-                                    radius: r.radius,
-                                    color: r.color,
-                                    z: r.z,
-                                },
-                            );
+                            let needs_rebuild = match dd.rings.get(&r.key) {
+                                None => true,
+                                Some(c) => {
+                                    !rects_close(c.rect, r.local_rect)
+                                        || (c.width - r.width).abs() > 0.01
+                                        || (c.radius - r.radius).abs() > 0.01
+                                        || c.paint != r.paint
+                                        || (c.z - r.z).abs() > 0.01
+                                }
+                            };
+                            if needs_rebuild {
+                                if let Some(old) = dd.rings.remove(&r.key) {
+                                    old.layer.removeFromSuperlayer();
+                                }
+                                let layer = paint_ring_layer(
+                                    r.local_rect,
+                                    r.paint,
+                                    view_size,
+                                    r.width,
+                                    r.radius,
+                                );
+                                layer.setZPosition(r.z);
+                                dd.window.root.addSublayer(&layer);
+                                dd.rings.insert(
+                                    r.key,
+                                    CachedRing {
+                                        layer,
+                                        rect: r.local_rect,
+                                        width: r.width,
+                                        radius: r.radius,
+                                        paint: r.paint,
+                                        z: r.z,
+                                    },
+                                );
+                            }
                         }
                     }
 
                     match want_hint {
                         Some(w) => {
-                            if let Some(c) = dd.hint.as_mut() {
+                            let can_update_solid = matches!(w.paint, Paint::Solid(_))
+                                && dd
+                                    .hint
+                                    .as_ref()
+                                    .is_some_and(|c| matches!(c.paint, Paint::Solid(_)));
+                            if can_update_solid {
+                                let c = dd.hint.as_mut().unwrap();
                                 if !rects_close(c.rect, w.local_rect) {
                                     c.layer.setFrame(local_rect(
                                         w.local_rect.origin.x,
@@ -306,29 +335,26 @@ impl DecorationsOverlay {
                                     c.layer.setCornerRadius(w.radius);
                                     c.radius = w.radius;
                                 }
-                                if c.color != w.color {
-                                    let col = cg_color(w.color);
-                                    c.layer.setBackgroundColor(Some(&col));
-                                    c.color = w.color;
+                                if c.paint != w.paint {
+                                    if let Paint::Solid(col) = w.paint {
+                                        let cg = cg_color(col);
+                                        c.layer.setBackgroundColor(Some(&cg));
+                                    }
+                                    c.paint = w.paint;
                                 }
                             } else {
-                                let layer = CALayer::new();
-                                layer.setFrame(local_rect(
-                                    w.local_rect.origin.x,
-                                    w.local_rect.origin.y,
-                                    w.local_rect.size.width,
-                                    w.local_rect.size.height,
-                                ));
-                                layer.setCornerRadius(w.radius);
-                                let col = cg_color(w.color);
-                                layer.setBackgroundColor(Some(&col));
+                                if let Some(old) = dd.hint.take() {
+                                    old.layer.removeFromSuperlayer();
+                                }
+                                let layer =
+                                    paint_fill_layer(w.local_rect, w.paint, view_size, w.radius);
                                 layer.setZPosition(-1.0);
                                 dd.window.root.addSublayer(&layer);
                                 dd.hint = Some(CachedHint {
                                     layer,
                                     rect: w.local_rect,
                                     radius: w.radius,
-                                    color: w.color,
+                                    paint: w.paint,
                                 });
                             }
                         }
@@ -383,7 +409,7 @@ fn compute_window_decorations(
             let bw = border.width;
             let outer = clamp_rect(expand_rect(w.rect, bw), bounds);
             let local = to_local(outer, bounds);
-            let color = resolve_border_color(&border, w.is_active, w.is_urgent);
+            let paint = resolve_border_paint(&border, w.is_active, w.is_urgent);
             let z = if w.is_active {
                 2.0
             } else if w.is_floating {
@@ -397,7 +423,7 @@ fn compute_window_decorations(
                 local_rect: local,
                 width: bw,
                 radius: corner_radius + bw * 0.5,
-                color,
+                paint,
                 z,
             });
         }
@@ -409,7 +435,7 @@ fn compute_window_decorations(
             let outer_pad = rw + if draw_border { border.width } else { 0.0 };
             let outer = clamp_rect(expand_rect(w.rect, outer_pad), bounds);
             let local = to_local(outer, bounds);
-            let color = resolve_ring_color(&focus_ring, w.is_active, w.is_urgent);
+            let paint = resolve_ring_paint(&focus_ring, w.is_active, w.is_urgent);
             let z = if w.is_active { 3.0 } else { 1.5 };
             out.push(DesiredRing {
                 output_name: w.output_name.clone(),
@@ -417,7 +443,7 @@ fn compute_window_decorations(
                 local_rect: local,
                 width: rw,
                 radius: corner_radius + outer_pad * 0.5,
-                color,
+                paint,
                 z,
             });
         }
@@ -443,48 +469,32 @@ fn compute_insert_hint(
         hint.rect.size.h.max(1.0),
     );
     let clamped = clamp_rect(global, bounds);
-    let color = style
-        .insert_hint
-        .gradient
-        .map(|g| g.from)
-        .unwrap_or(style.insert_hint.color);
+    let paint = Paint::from_opt(style.insert_hint.gradient, style.insert_hint.color);
     Some(DesiredHint {
         output_name: hint.output_name.clone(),
         local_rect: to_local(clamped, bounds),
         radius: style.corner_radius.max(0.0),
-        color,
+        paint,
     })
 }
 
-fn resolve_ring_color(cfg: &FocusRing, is_active: bool, is_urgent: bool) -> Color {
+fn resolve_ring_paint(cfg: &FocusRing, is_active: bool, is_urgent: bool) -> Paint {
     if is_urgent {
-        cfg.urgent_gradient
-            .map(|g| g.from)
-            .unwrap_or(cfg.urgent_color)
+        Paint::from_opt(cfg.urgent_gradient, cfg.urgent_color)
     } else if is_active {
-        cfg.active_gradient
-            .map(|g| g.from)
-            .unwrap_or(cfg.active_color)
+        Paint::from_opt(cfg.active_gradient, cfg.active_color)
     } else {
-        cfg.inactive_gradient
-            .map(|g| g.from)
-            .unwrap_or(cfg.inactive_color)
+        Paint::from_opt(cfg.inactive_gradient, cfg.inactive_color)
     }
 }
 
-fn resolve_border_color(cfg: &Border, is_active: bool, is_urgent: bool) -> Color {
+fn resolve_border_paint(cfg: &Border, is_active: bool, is_urgent: bool) -> Paint {
     if is_urgent {
-        cfg.urgent_gradient
-            .map(|g| g.from)
-            .unwrap_or(cfg.urgent_color)
+        Paint::from_opt(cfg.urgent_gradient, cfg.urgent_color)
     } else if is_active {
-        cfg.active_gradient
-            .map(|g| g.from)
-            .unwrap_or(cfg.active_color)
+        Paint::from_opt(cfg.active_gradient, cfg.active_color)
     } else {
-        cfg.inactive_gradient
-            .map(|g| g.from)
-            .unwrap_or(cfg.inactive_color)
+        Paint::from_opt(cfg.inactive_gradient, cfg.inactive_color)
     }
 }
 
@@ -616,9 +626,9 @@ mod tests {
         ];
         let rings = compute_window_decorations(&wins, &displays_a(), &style);
         assert_eq!(rings.len(), 3);
-        assert_eq!(rings[0].color, style.border.active_color);
-        assert_eq!(rings[1].color, style.border.inactive_color);
-        assert_eq!(rings[2].color, style.border.urgent_color);
+        assert_eq!(rings[0].paint, Paint::Solid(style.border.active_color));
+        assert_eq!(rings[1].paint, Paint::Solid(style.border.inactive_color));
+        assert_eq!(rings[2].paint, Paint::Solid(style.border.urgent_color));
         assert_eq!(rings[0].width, 3.0);
     }
 
@@ -658,10 +668,34 @@ mod tests {
         let drawn = compute_insert_hint(Some(&hint), &displays_a(), &on_style).unwrap();
         assert_eq!(drawn.local_rect.origin.x, 0.0);
         assert_eq!(drawn.local_rect.size.width, 30.0);
-        assert_eq!(drawn.color, on_style.insert_hint.color);
+        assert_eq!(drawn.paint, Paint::Solid(on_style.insert_hint.color));
 
         let off_style = style_from("layout { insert-hint { off; }; }");
         assert!(compute_insert_hint(Some(&hint), &displays_a(), &off_style).is_none());
+
+        let grad_style = style_from(
+            r##"
+            layout {
+                focus-ring {
+                    active-gradient from="#ff00aa" to="#00aaff" angle=45
+                }
+                insert-hint {
+                    gradient from="#80c8ff80" to="#bbddff80" angle=90
+                }
+            }
+            "##,
+        );
+        let grad_hint = compute_insert_hint(Some(&hint), &displays_a(), &grad_style).unwrap();
+        assert_eq!(
+            grad_hint.paint,
+            Paint::Gradient(grad_style.insert_hint.gradient.unwrap())
+        );
+        let grad_rings =
+            compute_window_decorations(&[win(1, 20.0, true, false)], &displays_a(), &grad_style);
+        assert_eq!(
+            grad_rings[0].paint,
+            Paint::Gradient(grad_style.focus_ring.active_gradient.unwrap())
+        );
     }
 
     #[test]
@@ -770,8 +804,10 @@ mod tests {
         assert_eq!(kitty_border.width, 3.0);
         assert_eq!(kitty_border.radius, 17.5);
         assert_eq!(
-            kitty_border.color,
-            Color::from_rgba8_unpremul(0xff, 0x88, 0x00, 0xff)
+            kitty_border.paint,
+            Paint::Solid(niri_config::appearance::Color::from_rgba8_unpremul(
+                0xff, 0x88, 0x00, 0xff
+            ))
         );
 
         // floating window: custom focus ring (width 6, green), no border
@@ -783,8 +819,10 @@ mod tests {
         assert_eq!(float_ring.width, 6.0);
         assert_eq!(float_ring.radius, 8.0 + 3.0);
         assert_eq!(
-            float_ring.color,
-            Color::from_rgba8_unpremul(0x00, 0xff, 0x88, 0xff)
+            float_ring.paint,
+            Paint::Solid(niri_config::appearance::Color::from_rgba8_unpremul(
+                0x00, 0xff, 0x88, 0xff
+            ))
         );
 
         // plain window: global focus ring (width 4, blue), no border
@@ -793,6 +831,9 @@ mod tests {
             .find(|r| r.key == (3, RingKind::FocusRing))
             .expect("plain focus ring drawn");
         assert_eq!(plain_ring.width, 4.0);
-        assert_eq!(plain_ring.color, style.focus_ring.active_color);
+        assert_eq!(
+            plain_ring.paint,
+            Paint::Solid(style.focus_ring.active_color)
+        );
     }
 }

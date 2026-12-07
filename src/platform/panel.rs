@@ -3,18 +3,20 @@
 //! helpers for colors and text layers.
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGPoint as CfPoint, CGRect as CfRect, CGSize};
-use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_core_graphics::{CGColor, CGPath};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
-    kCAAlignmentCenter, kCAAlignmentLeft, kCATruncationEnd, CALayer, CATextLayer, CATransaction,
+    kCAAlignmentCenter, kCAAlignmentLeft, kCATruncationEnd, CAGradientLayer, CALayer, CAShapeLayer,
+    CATextLayer, CATransaction,
 };
 
-use niri_config::appearance::Color;
+use niri_config::appearance::{Color, Gradient, GradientRelativeTo};
 
 use super::ffi::CGRect;
 use super::focus_ring::cg_to_ns_rect;
@@ -150,6 +152,176 @@ pub fn rgba(r: f64, g: f64, b: f64, a: f64) -> CFRetained<CGColor> {
     CGColor::new_srgb(r, g, b, a)
 }
 
+/// A solid color or linear gradient resolved from niri's appearance config.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Paint {
+    Solid(Color),
+    Gradient(Gradient),
+}
+
+impl Paint {
+    pub fn from_opt(gradient: Option<Gradient>, fallback: Color) -> Self {
+        match gradient {
+            Some(g) => Self::Gradient(g),
+            None => Self::Solid(fallback),
+        }
+    }
+}
+
+/// Computes `CAGradientLayer` `(startPoint, endPoint)` in layer-local unit coordinates matching
+/// CSS/niri's `linear-gradient` angle (`0` = bottom→top, `90` = left→right, `180` = top→bottom)
+/// and `relative-to` (`window` vs `workspace-view`).
+pub fn gradient_points(
+    angle_deg: i16,
+    local_rect: CGRect,
+    view_size: (f64, f64),
+    relative_to: GradientRelativeTo,
+) -> (CfPoint, CfPoint) {
+    let rad = (angle_deg as f64).to_radians();
+    // Top-left coordinate system: +x right, +y down. 0° points up (0, -1); 90° points right (1, 0).
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let half_span = 0.5 * (dx.abs() + dy.abs());
+    let sx = 0.5 - dx * half_span;
+    let sy = 0.5 - dy * half_span;
+    let ex = 0.5 + dx * half_span;
+    let ey = 0.5 + dy * half_span;
+
+    match relative_to {
+        GradientRelativeTo::Window => (CfPoint::new(sx, sy), CfPoint::new(ex, ey)),
+        GradientRelativeTo::WorkspaceView => {
+            let (vw, vh) = (view_size.0.max(1.0), view_size.1.max(1.0));
+            let w = local_rect.size.width.max(1.0);
+            let h = local_rect.size.height.max(1.0);
+            let x0 = local_rect.origin.x;
+            let y0 = local_rect.origin.y;
+            (
+                CfPoint::new((sx * vw - x0) / w, (sy * vh - y0) / h),
+                CfPoint::new((ex * vw - x0) / w, (ey * vh - y0) / h),
+            )
+        }
+    }
+}
+
+/// Creates a `CAGradientLayer` covering `rect` with `grad`.
+fn make_gradient_layer(
+    rect: CGRect,
+    grad: Gradient,
+    view_size: (f64, f64),
+) -> Retained<CAGradientLayer> {
+    let layer = CAGradientLayer::new();
+    layer.setFrame(local_rect(
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ));
+    let from = cg_color(grad.from);
+    let to = cg_color(grad.to);
+    // SAFETY: `CGColor` is toll-free bridged to an Objective-C object and both `from` and `to`
+    // remain alive while `NSArray::from_slice` retains them.
+    let arr: Retained<NSArray<AnyObject>> = unsafe {
+        NSArray::from_slice(&[
+            &*(CFRetained::as_ptr(&from).as_ptr() as *const AnyObject),
+            &*(CFRetained::as_ptr(&to).as_ptr() as *const AnyObject),
+        ])
+    };
+    unsafe { layer.setColors(Some(&arr)) };
+    let (start, end) = gradient_points(grad.angle, rect, view_size, grad.relative_to);
+    layer.setStartPoint(start);
+    layer.setEndPoint(end);
+    layer
+}
+
+/// A filled, optionally rounded rectangle painted with either a solid color or a linear gradient.
+pub fn paint_fill_layer(
+    rect: CGRect,
+    paint: Paint,
+    view_size: (f64, f64),
+    radius: f64,
+) -> Retained<CALayer> {
+    match paint {
+        Paint::Solid(color) => {
+            let c = cg_color(color);
+            rect_layer(
+                local_rect(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ),
+                &c,
+                radius,
+            )
+        }
+        Paint::Gradient(grad) => {
+            let layer = make_gradient_layer(rect, grad, view_size);
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+            Retained::into_super(layer)
+        }
+    }
+}
+
+/// A stroked, rounded ring/border layer painted with either a solid color or a linear gradient
+/// (masked with a `CAShapeLayer` stroke).
+pub fn paint_ring_layer(
+    rect: CGRect,
+    paint: Paint,
+    view_size: (f64, f64),
+    width: f64,
+    radius: f64,
+) -> Retained<CALayer> {
+    match paint {
+        Paint::Solid(color) => {
+            let layer = CALayer::new();
+            layer.setBackgroundColor(None);
+            layer.setMasksToBounds(false);
+            layer.setFrame(local_rect(
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height,
+            ));
+            layer.setBorderWidth(width);
+            layer.setCornerRadius(radius);
+            let col = cg_color(color);
+            layer.setBorderColor(Some(&col));
+            layer
+        }
+        Paint::Gradient(grad) => {
+            let layer = make_gradient_layer(rect, grad, view_size);
+            let mask = CAShapeLayer::new();
+            mask.setFrame(local_rect(0.0, 0.0, rect.size.width, rect.size.height));
+            mask.setFillColor(None);
+            let white = rgba(1.0, 1.0, 1.0, 1.0);
+            mask.setStrokeColor(Some(&white));
+            mask.setLineWidth(width);
+
+            let half = width * 0.5;
+            let inner_w = (rect.size.width - width).max(0.0);
+            let inner_h = (rect.size.height - width).max(0.0);
+            let inner_r = (radius - half)
+                .max(0.0)
+                .min(inner_w * 0.5)
+                .min(inner_h * 0.5);
+            // SAFETY: `inner_r` is clamped to at most half the inset rect's width and height, and
+            // `mask` is freshly allocated and not shared with any other layer.
+            unsafe {
+                let path = CGPath::with_rounded_rect(
+                    local_rect(half, half, inner_w, inner_h),
+                    inner_r,
+                    inner_r,
+                    std::ptr::null(),
+                );
+                mask.setPath(Some(&path));
+                layer.setMask(Some(&mask));
+            }
+            Retained::into_super(layer)
+        }
+    }
+}
+
 /// A filled, optionally rounded rectangle.
 pub fn rect_layer(rect: CfRect, color: &CGColor, radius: f64) -> Retained<CALayer> {
     let layer = CALayer::new();
@@ -211,4 +383,60 @@ pub fn layer_size(layer: &CALayer) -> (f64, f64) {
 pub fn place(layer: &CALayer, x: f64, y: f64) {
     let (w, h) = layer_size(layer);
     layer.setFrame(local_rect(x, y, w, h));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn gradient_points_match_css_angles_for_window() {
+        let r = CGRect::new(100.0, 200.0, 400.0, 300.0);
+        let view = (1000.0, 800.0);
+
+        // 180° = top to bottom
+        let (s, e) = gradient_points(180, r, view, GradientRelativeTo::Window);
+        approx(s.x, 0.5);
+        approx(s.y, 0.0);
+        approx(e.x, 0.5);
+        approx(e.y, 1.0);
+
+        // 0° = bottom to top
+        let (s, e) = gradient_points(0, r, view, GradientRelativeTo::Window);
+        approx(s.x, 0.5);
+        approx(s.y, 1.0);
+        approx(e.x, 0.5);
+        approx(e.y, 0.0);
+
+        // 90° = left to right
+        let (s, e) = gradient_points(90, r, view, GradientRelativeTo::Window);
+        approx(s.x, 0.0);
+        approx(s.y, 0.5);
+        approx(e.x, 1.0);
+        approx(e.y, 0.5);
+
+        // 45° = bottom-left to top-right
+        let (s, e) = gradient_points(45, r, view, GradientRelativeTo::Window);
+        approx(s.x, 0.0);
+        approx(s.y, 1.0);
+        approx(e.x, 1.0);
+        approx(e.y, 0.0);
+    }
+
+    #[test]
+    fn gradient_points_map_workspace_view_into_layer_unit_space() {
+        // Window occupies the right half of a 1000x800 viewport.
+        let r = CGRect::new(500.0, 0.0, 500.0, 800.0);
+        let view = (1000.0, 800.0);
+        // 90° left-to-right across the full viewport: x=0 maps to u=-1.0, x=1000 maps to u=1.0.
+        let (s, e) = gradient_points(90, r, view, GradientRelativeTo::WorkspaceView);
+        approx(s.x, -1.0);
+        approx(s.y, 0.5);
+        approx(e.x, 1.0);
+        approx(e.y, 0.5);
+    }
 }

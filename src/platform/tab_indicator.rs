@@ -6,62 +6,58 @@
 use std::collections::HashMap;
 
 use makiwm_layout::TabIndicatorPlacement;
-use niri_config::appearance::Color;
 use niri_config::Layout;
 use objc2::MainThreadMarker;
 
 use super::displays::Display;
-use super::panel::{cg_color, local_rect, rect_layer, without_animation, OverlayWindow};
+use super::ffi::CGRect;
+use super::panel::{paint_fill_layer, without_animation, OverlayWindow, Paint};
 
 /// Just above normal windows, like the focus ring.
 const LEVEL: isize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabIndicatorStyle {
-    pub active: Color,
-    pub inactive: Color,
-    pub urgent: Color,
+    pub active: Paint,
+    pub inactive: Paint,
+    pub urgent: Paint,
     pub corner_radius: f64,
 }
 
 impl TabIndicatorStyle {
-    /// Resolves tab indicator colors and corner radius from `layout`, falling back to the
-    /// focus ring or border colors like niri when `tab-indicator` doesn't set its own.
+    /// Resolves tab indicator colors/gradients and corner radius from `layout`, falling back to
+    /// the focus ring or border like niri when `tab-indicator` doesn't set its own.
     pub fn from_layout(layout: &Layout) -> Self {
         let ti = &layout.tab_indicator;
         let (fallback_active, fallback_inactive, fallback_urgent) = if layout.focus_ring.off {
             let b = &layout.border;
             (
-                b.active_gradient.map(|g| g.from).unwrap_or(b.active_color),
-                b.inactive_gradient
-                    .map(|g| g.from)
-                    .unwrap_or(b.inactive_color),
-                b.urgent_gradient.map(|g| g.from).unwrap_or(b.urgent_color),
+                Paint::from_opt(b.active_gradient, b.active_color),
+                Paint::from_opt(b.inactive_gradient, b.inactive_color),
+                Paint::from_opt(b.urgent_gradient, b.urgent_color),
             )
         } else {
             let f = &layout.focus_ring;
             (
-                f.active_gradient.map(|g| g.from).unwrap_or(f.active_color),
-                f.inactive_gradient
-                    .map(|g| g.from)
-                    .unwrap_or(f.inactive_color),
-                f.urgent_gradient.map(|g| g.from).unwrap_or(f.urgent_color),
+                Paint::from_opt(f.active_gradient, f.active_color),
+                Paint::from_opt(f.inactive_gradient, f.inactive_color),
+                Paint::from_opt(f.urgent_gradient, f.urgent_color),
             )
         };
         let active = ti
             .active_gradient
-            .map(|g| g.from)
-            .or(ti.active_color)
+            .map(Paint::Gradient)
+            .or_else(|| ti.active_color.map(Paint::Solid))
             .unwrap_or(fallback_active);
         let inactive = ti
             .inactive_gradient
-            .map(|g| g.from)
-            .or(ti.inactive_color)
+            .map(Paint::Gradient)
+            .or_else(|| ti.inactive_color.map(Paint::Solid))
             .unwrap_or(fallback_inactive);
         let urgent = ti
             .urgent_gradient
-            .map(|g| g.from)
-            .or(ti.urgent_color)
+            .map(Paint::Gradient)
+            .or_else(|| ti.urgent_color.map(Paint::Solid))
             .unwrap_or(fallback_urgent);
         Self {
             active,
@@ -132,30 +128,30 @@ impl TabIndicatorOverlay {
                 window.set_frame(display.frame);
             }
             let origin = display.frame.origin;
-            let active = cg_color(style.active);
-            let inactive = cg_color(style.inactive);
-            let urgent = cg_color(style.urgent);
+            let view_size = (display.frame.size.width, display.frame.size.height);
             without_animation(|| {
                 window.clear();
                 for tab in tabs {
-                    let rect = local_rect(
+                    let rect = CGRect::new(
                         tab.rect.loc.x - origin.x,
                         tab.rect.loc.y - origin.y,
                         tab.rect.size.w,
                         tab.rect.size.h,
                     );
-                    let color = if tab.is_urgent {
-                        &urgent
+                    let paint = if tab.is_urgent {
+                        style.urgent
                     } else if tab.is_active_tab {
-                        &active
+                        style.active
                     } else {
-                        &inactive
+                        style.inactive
                     };
                     // The radius can't exceed half the bar's thickness.
                     let radius = style
                         .corner_radius
                         .min(tab.rect.size.w.min(tab.rect.size.h) / 2.0);
-                    window.root.addSublayer(&rect_layer(rect, color, radius));
+                    window
+                        .root
+                        .addSublayer(&paint_fill_layer(rect, paint, view_size, radius));
                 }
             });
             window.show();
@@ -187,8 +183,11 @@ mod tests {
     fn style_falls_back_to_focus_ring_or_border() {
         let default = parse_layout("");
         let style = TabIndicatorStyle::from_layout(&default);
-        assert_eq!(style.active, default.focus_ring.active_color);
-        assert_eq!(style.inactive, default.focus_ring.inactive_color);
+        assert_eq!(style.active, Paint::Solid(default.focus_ring.active_color));
+        assert_eq!(
+            style.inactive,
+            Paint::Solid(default.focus_ring.inactive_color)
+        );
         assert_eq!(style.corner_radius, 0.0);
 
         let border_only = parse_layout(
@@ -204,8 +203,11 @@ mod tests {
             "##,
         );
         let style = TabIndicatorStyle::from_layout(&border_only);
-        assert_eq!(style.active, border_only.border.active_color);
-        assert_eq!(style.inactive, border_only.border.inactive_color);
+        assert_eq!(style.active, Paint::Solid(border_only.border.active_color));
+        assert_eq!(
+            style.inactive,
+            Paint::Solid(border_only.border.inactive_color)
+        );
     }
 
     #[test]
@@ -227,9 +229,9 @@ mod tests {
         let style = TabIndicatorStyle::from_layout(&cfg);
         assert_eq!(
             style.active,
-            cfg.tab_indicator.active_gradient.unwrap().from
+            Paint::Gradient(cfg.tab_indicator.active_gradient.unwrap())
         );
-        assert_eq!(style.inactive, cfg.focus_ring.inactive_color);
+        assert_eq!(style.inactive, Paint::Solid(cfg.focus_ring.inactive_color));
         assert_eq!(style.corner_radius, 3.0);
     }
 }
