@@ -94,6 +94,12 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
             Unsupported::Unavailable("needs the Dock scripting addition").describe()
         ));
     }
+    if !sa && config.window_rules.iter().any(|r| r.shadow.off) {
+        warnings.push(format!(
+            "window-rule shadow off: {}",
+            Unsupported::Unavailable("needs the Dock scripting addition").describe()
+        ));
+    }
     let switches = &config.switch_events;
     let switch_names = [
         ("tablet-mode-on", switches.tablet_mode_on.is_some()),
@@ -263,7 +269,7 @@ mod tests {
                 Mod+O { toggle-window-rule-opacity; }
             }
             window-rule { opacity 0.9; }
-            window-rule { opacity 0.8; }
+            window-rule { opacity 0.8; shadow { off; }; }
             "#,
         );
         assert_eq!(
@@ -271,6 +277,7 @@ mod tests {
             vec![
                 "binds Mod+O { toggle-window-rule-opacity; }: not available on macOS: needs the Dock scripting addition",
                 "window-rule opacity: not available on macOS: needs the Dock scripting addition",
+                "window-rule shadow off: not available on macOS: needs the Dock scripting addition",
             ]
         );
 
@@ -280,7 +287,7 @@ mod tests {
             binds {
                 Mod+O { toggle-window-rule-opacity; }
             }
-            window-rule { opacity 0.9; }
+            window-rule { opacity 0.9; shadow { off; }; }
             "#,
         );
         assert_eq!(config_warnings(&with_sa), Vec::<String>::new());

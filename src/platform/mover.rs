@@ -96,6 +96,8 @@ pub struct MoveRequest {
     pub frame_changed: bool,
     pub size_changed: bool,
     pub opacity: f32,
+    pub shadow: bool,
+    pub shadow_changed: bool,
 }
 
 #[derive(Default)]
@@ -154,9 +156,9 @@ pub struct WindowMover {
     sa: Arc<ScriptingAddition>,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
-    /// Last submitted target frame and opacity per window so we don't re-send identical updates
-    /// on every tick.
-    last_submitted: HashMap<CGWindowID, (CGRect, f32)>,
+    /// Last submitted target frame, opacity, and shadow flag per window so we don't re-send
+    /// identical updates on every tick.
+    last_submitted: HashMap<CGWindowID, (CGRect, f32, bool)>,
 }
 
 impl WindowMover {
@@ -169,8 +171,8 @@ impl WindowMover {
         }
     }
 
-    /// Submits a target frame and opacity for `(pid, wid)`. No-op if both match the last
-    /// submitted values.
+    /// Submits a target frame, opacity, and shadow flag for `(pid, wid)`. No-op if all match the
+    /// last submitted values.
     pub fn set_frame(
         &mut self,
         pid: pid_t,
@@ -178,22 +180,24 @@ impl WindowMover {
         element: AxElement,
         target: CGRect,
         opacity: f32,
+        shadow: bool,
     ) {
         let opacity = opacity.clamp(0.0, 1.0);
-        let (frame_changed, size_changed) = match self.last_submitted.get(&wid) {
-            Some(&(prev_rect, prev_opacity)) => {
+        let (frame_changed, size_changed, shadow_changed) = match self.last_submitted.get(&wid) {
+            Some(&(prev_rect, prev_opacity, prev_shadow)) => {
                 let frame_changed = !rects_close(prev_rect, target);
                 let opacity_changed = (prev_opacity - opacity).abs() > 0.001;
-                if !frame_changed && !opacity_changed {
+                let shadow_changed = prev_shadow != shadow;
+                if !frame_changed && !opacity_changed && !shadow_changed {
                     return;
                 }
                 let size_changed = (prev_rect.size.width - target.size.width).abs() > 0.5
                     || (prev_rect.size.height - target.size.height).abs() > 0.5;
-                (frame_changed, size_changed)
+                (frame_changed, size_changed, shadow_changed)
             }
-            None => (true, true),
+            None => (true, true, !shadow),
         };
-        self.last_submitted.insert(wid, (target, opacity));
+        self.last_submitted.insert(wid, (target, opacity, shadow));
 
         let worker = self.workers.entry(pid).or_insert_with(|| {
             AppWorker::spawn(pid, Arc::clone(&self.sa), Arc::clone(&self.last_applied))
@@ -205,6 +209,8 @@ impl WindowMover {
             frame_changed,
             size_changed,
             opacity,
+            shadow,
+            shadow_changed,
         });
     }
 
@@ -284,10 +290,13 @@ fn worker_loop(
 fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
     let target = req.target;
 
-    // Opacity-only update (e.g. toggle-window-rule-opacity or focus-rule opacity change).
+    // Opacity / shadow-only update (e.g. toggle-window-rule-opacity or focus-rule change).
     if !req.frame_changed {
         if sa.is_active() {
             let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
+            if req.shadow_changed {
+                let _ = sa.set_shadow(req.wid, req.shadow);
+            }
         }
         return;
     }
@@ -303,6 +312,9 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
         )
     {
         let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
+        if req.shadow_changed {
+            let _ = sa.set_shadow(req.wid, req.shadow);
+        }
         return;
     }
 
@@ -329,6 +341,9 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
     let moved_via_sa = sa.is_active() && sa.move_window(req.wid, pos.x as i32, pos.y as i32);
     if moved_via_sa {
         let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
+        if req.shadow_changed {
+            let _ = sa.set_shadow(req.wid, req.shadow);
+        }
     } else {
         req.element.set_position(pos);
     }

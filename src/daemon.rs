@@ -363,7 +363,7 @@ impl DaemonState {
             .map(|m| m.active_workspace_ref().id())
             .collect();
 
-        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, f32)> = Vec::new();
+        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, f32, bool)> = Vec::new();
         for p in placements {
             if self.other_spaces.managed.contains(&p.id) {
                 continue;
@@ -396,11 +396,20 @@ impl DaemonState {
             } else {
                 win.effective_opacity()
             };
-            targets.push((win.pid, win.wid, win.element.clone(), target_rect, opacity));
+            let shadow = win.effective_shadow();
+            targets.push((
+                win.pid,
+                win.wid,
+                win.element.clone(),
+                target_rect,
+                opacity,
+                shadow,
+            ));
         }
 
-        for (pid, wid, element, rect, opacity) in targets {
-            self.mover.set_frame(pid, wid, element, rect, opacity);
+        for (pid, wid, element, rect, opacity, shadow) in targets {
+            self.mover
+                .set_frame(pid, wid, element, rect, opacity, shadow);
         }
     }
 

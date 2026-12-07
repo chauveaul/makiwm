@@ -134,7 +134,7 @@ binds {
 
 Without the Dock scripting addition, macOS's WindowServer clamps Accessibility moves so at least 1px of a window stays on-screen; makiwm tucks scrolled columns cleanly on their left/right edge and parks inactive workspaces in `hide-corner`.
 
-If you have SIP partially disabled and want true off-screen columns, zero-AX-latency moves, and `window-rule { opacity ... }` / `toggle-window-rule-opacity`, run `makiwm sa-status` for the exact commands to load a yabai-compatible Dock scripting addition, then uncomment `scripting-addition` in `config.kdl`. makiwm automatically detects and attaches to the socket without restarting.
+If you have SIP partially disabled and want true off-screen columns, zero-AX-latency moves, `window-rule { opacity ... }` / `toggle-window-rule-opacity`, and `window-rule { shadow { off; } }`, run `makiwm sa-status` for the exact commands to load a yabai-compatible Dock scripting addition, then uncomment `scripting-addition` in `config.kdl`. makiwm automatically detects and attaches to the socket without restarting.
 
 ## Troubleshooting
 
