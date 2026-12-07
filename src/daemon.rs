@@ -1528,6 +1528,15 @@ impl DaemonState {
                 return;
             }
             Action::CloseWindowById(id) => self.close_window_by_id(id),
+            Action::SwitchLayout(target) => {
+                if let Some((idx, name)) = crate::platform::keymap::switch_keyboard_layout(target) {
+                    tracing::debug!("switched keyboard layout to [{idx}] {name:?}");
+                    if let Some(ref srv) = self.ipc_server {
+                        srv.broadcast_event(&IpcEvent::KeyboardLayoutSwitched { idx });
+                    }
+                }
+                return;
+            }
             Action::LoadConfigFile(path) => {
                 let res = if let Some(p) = path {
                     Config::load(std::path::Path::new(&p))
@@ -1682,6 +1691,9 @@ impl DaemonState {
             Request::OverviewState => Ok(Response::OverviewState(IpcOverview {
                 is_open: self.wm.layout.is_overview_open(),
             })),
+            Request::KeyboardLayouts => Ok(Response::KeyboardLayouts(
+                crate::platform::keymap::current_keyboard_layouts(),
+            )),
             Request::Action(ipc_action) => {
                 self.dispatch_action(Action::from(ipc_action));
                 Ok(Response::Handled)
@@ -1854,6 +1866,9 @@ impl DaemonState {
                     },
                     IpcEvent::OverviewOpenedOrClosed {
                         is_open: self.wm.layout.is_overview_open(),
+                    },
+                    IpcEvent::KeyboardLayoutsChanged {
+                        keyboard_layouts: crate::platform::keymap::current_keyboard_layouts(),
                     },
                 ];
                 if let Some(ref srv) = self.ipc_server {

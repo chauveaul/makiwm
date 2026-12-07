@@ -249,11 +249,26 @@ unsafe extern "C" {
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
+    pub fn TISCreateInputSourceList(
+        properties: CFDictionaryRef,
+        include_all_installed: bool,
+    ) -> CFArrayRef;
+    pub fn TISCopyCurrentKeyboardInputSource() -> TISInputSourceRef;
     pub fn TISCopyCurrentKeyboardLayoutInputSource() -> TISInputSourceRef;
     pub fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> TISInputSourceRef;
     pub fn TISGetInputSourceProperty(source: TISInputSourceRef, key: CFStringRef) -> CFTypeRef;
+    pub fn TISSelectInputSource(source: TISInputSourceRef) -> OSStatus;
     pub static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
     pub static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
+    pub static kTISPropertyInputSourceCategory: CFStringRef;
+    pub static kTISCategoryKeyboardInputSource: CFStringRef;
+    pub static kTISPropertyInputSourceIsSelectCapable: CFStringRef;
+    pub static kTISPropertyInputSourceIsEnabled: CFStringRef;
+    pub static kTISPropertyInputSourceType: CFStringRef;
+    pub static kTISTypeKeyboardLayout: CFStringRef;
+    pub static kTISTypeKeyboardInputMode: CFStringRef;
+    pub static kTISPropertyInputSourceID: CFStringRef;
+    pub static kTISPropertyLocalizedName: CFStringRef;
     pub fn LMGetKbdType() -> u8;
     pub fn UCKeyTranslate(
         key_layout_ptr: *const c_void,

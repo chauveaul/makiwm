@@ -10,12 +10,18 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::Instant;
 
-use core_foundation_sys::base::CFRelease;
+use core_foundation::base::TCFType;
+use core_foundation::string::CFString;
+use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
+use core_foundation_sys::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use core_foundation_sys::data::CFDataRef;
+use core_foundation_sys::number::kCFBooleanTrue;
+use core_foundation_sys::string::CFStringRef;
 use niri_config::binds::{Action, Bind, Binds, BoundAction, Key, Modifiers, Trigger};
 use niri_config::compat::Keysym;
 use niri_config::input::ModKey;
 use niri_config::{Config, MruDirection, MruScope};
+use niri_ipc::{KeyboardLayouts, LayoutSwitchTarget};
 
 use super::ffi::*;
 
@@ -532,6 +538,147 @@ fn uc_translate(keycode: u16, modifier_state: u32) -> Option<char> {
     }
 }
 
+/// Computes the next keyboard layout index for `target` in a list of length `len`.
+pub fn resolve_layout_target(
+    len: usize,
+    current: usize,
+    target: LayoutSwitchTarget,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = current.min(len - 1);
+    match target {
+        LayoutSwitchTarget::Next => Some((current + 1) % len),
+        LayoutSwitchTarget::Prev => Some((current + len - 1) % len),
+        LayoutSwitchTarget::Index(idx) => {
+            let idx = usize::from(idx);
+            (idx < len).then_some(idx)
+        }
+    }
+}
+
+struct OwnedInputSource {
+    raw: TISInputSourceRef,
+    id: String,
+    name: String,
+}
+
+impl Drop for OwnedInputSource {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { CFRelease(self.raw) };
+        }
+    }
+}
+
+unsafe fn tis_string_prop(source: TISInputSourceRef, key: CFStringRef) -> Option<String> {
+    let ptr = unsafe { TISGetInputSourceProperty(source, key) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { CFString::wrap_under_get_rule(ptr as CFStringRef) }.to_string())
+}
+
+/// Lists enabled, selectable keyboard layouts and input modes in macOS System Settings order.
+fn selectable_keyboard_sources() -> Vec<OwnedInputSource> {
+    let mut out = Vec::new();
+    unsafe {
+        let list = TISCreateInputSourceList(std::ptr::null(), false);
+        if list.is_null() {
+            return out;
+        }
+        let count = CFArrayGetCount(list);
+        for i in 0..count {
+            let src = CFArrayGetValueAtIndex(list, i) as TISInputSourceRef;
+            if src.is_null() {
+                continue;
+            }
+            let cat = TISGetInputSourceProperty(src, kTISPropertyInputSourceCategory);
+            if cat.is_null() || CFEqual(cat, kTISCategoryKeyboardInputSource as CFTypeRef) == 0 {
+                continue;
+            }
+            let selectable = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsSelectCapable);
+            if selectable.is_null() || CFEqual(selectable, kCFBooleanTrue as CFTypeRef) == 0 {
+                continue;
+            }
+            let enabled = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsEnabled);
+            if enabled.is_null() || CFEqual(enabled, kCFBooleanTrue as CFTypeRef) == 0 {
+                continue;
+            }
+            let kind = TISGetInputSourceProperty(src, kTISPropertyInputSourceType);
+            let is_layout_or_mode = !kind.is_null()
+                && (CFEqual(kind, kTISTypeKeyboardLayout as CFTypeRef) != 0
+                    || CFEqual(kind, kTISTypeKeyboardInputMode as CFTypeRef) != 0);
+            if !is_layout_or_mode {
+                continue;
+            }
+            let Some(id) = tis_string_prop(src, kTISPropertyInputSourceID) else {
+                continue;
+            };
+            let name = tis_string_prop(src, kTISPropertyLocalizedName).unwrap_or_else(|| id.clone());
+            CFRetain(src);
+            out.push(OwnedInputSource { raw: src, id, name });
+        }
+        CFRelease(list as CFTypeRef);
+    }
+    out
+}
+
+fn current_source_id() -> Option<String> {
+    unsafe {
+        let current = TISCopyCurrentKeyboardInputSource();
+        if current.is_null() {
+            return None;
+        }
+        let id = tis_string_prop(current, kTISPropertyInputSourceID);
+        CFRelease(current);
+        id
+    }
+}
+
+/// Returns enabled keyboard input sources and the currently selected index for IPC.
+pub fn current_keyboard_layouts() -> KeyboardLayouts {
+    let sources = selectable_keyboard_sources();
+    let current_id = current_source_id();
+    let current_idx = current_id
+        .as_deref()
+        .and_then(|cid| sources.iter().position(|s| s.id == cid))
+        .unwrap_or(0)
+        .min(u8::MAX as usize) as u8;
+    KeyboardLayouts {
+        names: sources.iter().map(|s| s.name.clone()).collect(),
+        current_idx,
+    }
+}
+
+/// Switches the active macOS keyboard input source according to `target`.
+///
+/// Keybinds keep working immediately after switching because `translate_keycode` queries
+/// `TISCopyCurrentKeyboardLayoutInputSource` dynamically on every key event.
+///
+/// Returns `(new_idx, localized_name)` on success.
+pub fn switch_keyboard_layout(target: LayoutSwitchTarget) -> Option<(u8, String)> {
+    let sources = selectable_keyboard_sources();
+    let current_id = current_source_id();
+    let current_idx = current_id
+        .as_deref()
+        .and_then(|cid| sources.iter().position(|s| s.id == cid))
+        .unwrap_or(0);
+    let next_idx = resolve_layout_target(sources.len(), current_idx, target)?;
+    let chosen = &sources[next_idx];
+    let status = unsafe { TISSelectInputSource(chosen.raw) };
+    if status == 0 {
+        Some((next_idx.min(u8::MAX as usize) as u8, chosen.name.clone()))
+    } else {
+        tracing::warn!(
+            "TISSelectInputSource({:?}) failed with OSStatus {status}",
+            chosen.id
+        );
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +852,33 @@ mod tests {
             matcher.modifiers_changed(Modifiers::empty()),
             Some(Action::MruConfirm)
         );
+    }
+
+    #[test]
+    fn resolve_layout_target_cycles_and_bounds_checks() {
+        assert_eq!(resolve_layout_target(0, 0, LayoutSwitchTarget::Next), None);
+        assert_eq!(resolve_layout_target(3, 0, LayoutSwitchTarget::Next), Some(1));
+        assert_eq!(resolve_layout_target(3, 2, LayoutSwitchTarget::Next), Some(0));
+        assert_eq!(resolve_layout_target(3, 0, LayoutSwitchTarget::Prev), Some(2));
+        assert_eq!(resolve_layout_target(3, 1, LayoutSwitchTarget::Prev), Some(0));
+        assert_eq!(
+            resolve_layout_target(3, 0, LayoutSwitchTarget::Index(2)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_layout_target(3, 0, LayoutSwitchTarget::Index(3)),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "queries the live macOS Text Input Sources session"]
+    fn reads_current_macos_keyboard_layouts() {
+        let layouts = current_keyboard_layouts();
+        assert!(
+            !layouts.names.is_empty(),
+            "macOS should report at least one enabled keyboard input source"
+        );
+        assert!(usize::from(layouts.current_idx) < layouts.names.len());
     }
 }

@@ -66,8 +66,7 @@ pub fn action_support(action: &Action) -> Option<Unsupported> {
         | Action::GlobalShortcutDeactivateAction(_)
         | Action::TestAction => Unavailable("makiwm doesn't composite the screen itself"),
 
-        Action::SwitchLayout(_)
-        | Action::SetWindowUrgent(_)
+        Action::SetWindowUrgent(_)
         | Action::UnsetWindowUrgent(_)
         | Action::ToggleWindowUrgent(_)
         | Action::ToggleWindowRuleOpacity
@@ -216,6 +215,10 @@ mod tests {
         assert_eq!(action_support(&Action::FocusColumnLeft), None);
         assert_eq!(action_support(&Action::MoveWorkspaceToMonitorNext), None);
         assert_eq!(action_support(&Action::MoveColumnToMonitorPrevious), None);
+        assert_eq!(
+            action_support(&Action::SwitchLayout(niri_ipc::LayoutSwitchTarget::Next)),
+            None
+        );
     }
 
     #[test]
