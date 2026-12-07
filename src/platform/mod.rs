@@ -1,6 +1,7 @@
 //! macOS platform integration layer for makiwm.
 
 pub mod ax;
+pub mod banner;
 pub mod displays;
 pub mod event_tap;
 pub mod ffi;

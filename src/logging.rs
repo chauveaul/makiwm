@@ -136,6 +136,14 @@ fn install_panic_hook(path: PathBuf) {
     }));
 }
 
+static CRASHED_SINCE_LAST_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether macOS wrote a crash report for makiwm since the previous daemon start.
+pub fn crashed_since_last_start() -> bool {
+    CRASHED_SINCE_LAST_START.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Logs any macOS crash report for makiwm written since the previous daemon start.
 fn report_previous_crashes() {
     let Some(dir) = log_dir() else { return };
@@ -162,6 +170,7 @@ fn report_previous_crashes() {
         })
         .collect();
     for report in crash_reports_since(&reports, previous_start) {
+        CRASHED_SINCE_LAST_START.store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             "makiwm crashed since it last started; macOS crash report: {}",
             report.display()

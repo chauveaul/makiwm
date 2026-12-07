@@ -30,6 +30,7 @@ use objc2::MainThreadMarker;
 use crate::config_loader::{resolve_config_path, ConfigWatcher};
 use crate::ipc::{self, IpcServer, MAKIWM_SOCKET_ENV};
 use crate::platform::ax::{self, AxElement, WindowKind};
+use crate::platform::banner::{self, Banner, BannerKind};
 use crate::platform::displays::{self, Display};
 use crate::platform::event_tap::{EventTap, TapEvent};
 use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
@@ -419,6 +420,10 @@ struct DaemonState {
     switcher_drawn: Option<SwitcherDrawn>,
     /// "Important Hotkeys" overlay (None in dry-run).
     hotkey_overlay: Option<HotkeyOverlay>,
+    /// Config errors and other short notices at the top of the screen.
+    banner: Option<Banner>,
+    /// A config error banner is up; the next successful reload says so.
+    config_error_shown: bool,
     /// Shared flag read by `CGEventTap`, which reports the next input so the overlay can close.
     hotkey_overlay_flag: Rc<Cell<bool>>,
     /// Cached placements for hit-testing (focus-follows-mouse & drag start).
@@ -476,12 +481,13 @@ impl DaemonState {
         let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
 
         let corner_radius = resolve_corner_radius(&config);
-        let (switcher_overlay, hotkey_overlay) = if dry_run {
-            (None, None)
+        let (switcher_overlay, hotkey_overlay, banner) = if dry_run {
+            (None, None, None)
         } else {
             (
                 Some(SwitcherOverlay::new(mtm)),
                 Some(HotkeyOverlay::new(mtm)),
+                Some(Banner::new(mtm)),
             )
         };
         let (focus_ring, overview, menubar) = if dry_run {
@@ -549,6 +555,8 @@ impl DaemonState {
             switcher_overlay,
             switcher_drawn: None,
             hotkey_overlay,
+            banner,
+            config_error_shown: false,
             hotkey_overlay_flag: Rc::new(Cell::new(false)),
             last_placements: Vec::new(),
             last_ipc_workspaces: Vec::new(),
@@ -1485,7 +1493,7 @@ impl DaemonState {
                 };
                 match res {
                     Ok(cfg) => self.apply_reloaded_config(cfg),
-                    Err(err) => tracing::error!("failed to reload config: {err}"),
+                    Err(err) => self.config_load_failed(&err),
                 }
             }
             other => {
@@ -1510,9 +1518,56 @@ impl DaemonState {
         }
     }
 
+    /// Shows a notice on the active display (nothing in dry-run mode or without displays).
+    fn show_banner(&mut self, kind: BannerKind, title: &str, detail: Option<&str>, secs: u64) {
+        let display = self
+            .wm
+            .layout
+            .active_output()
+            .and_then(|o| self.displays.get(&o.name()))
+            .or_else(|| self.displays.values().find(|d| d.is_main))
+            .cloned();
+        if let (Some(banner), Some(display)) = (&mut self.banner, display) {
+            banner.show(&display, kind, title, detail, Duration::from_secs(secs));
+        }
+    }
+
+    /// The edited config didn't load: the old one stays, and the user is told (niri's
+    /// config notification, unless `config-notification { disable-failed }`).
+    fn config_load_failed(&mut self, err: &anyhow::Error) {
+        tracing::error!("failed to load the config, keeping the previous one: {err}");
+        if self.config.config_notification.disable_failed {
+            return;
+        }
+        let text = err.to_string();
+        let detail = format!(
+            "{} (`makiwm validate` shows more)",
+            banner::config_error_summary(&text)
+        );
+        self.show_banner(
+            BannerKind::Error,
+            "Failed to load the config file; keeping the previous one",
+            Some(&detail),
+            10,
+        );
+        self.config_error_shown = true;
+    }
+
     fn apply_reloaded_config(&mut self, cfg: Config) {
         tracing::info!("reloading configuration");
         log_config_warnings(&cfg);
+        let ignored = crate::compat::config_warnings(&cfg).len();
+        let ignored_before = crate::compat::config_warnings(&self.config).len();
+        if ignored > ignored_before {
+            let title = format!(
+                "Config reloaded; {ignored} setting(s) don't work on macOS and are ignored"
+            );
+            let detail = crate::logging::log_file().map(|p| format!("Details in {}", p.display()));
+            self.show_banner(BannerKind::Info, &title, detail.as_deref(), 5);
+        } else if self.config_error_shown {
+            self.show_banner(BannerKind::Info, "Config reloaded", None, 2);
+        }
+        self.config_error_shown = false;
         self.sa.set_enabled(cfg.macos.scripting_addition);
         *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
         // Redraw open overlays with the new binds and style on the next sync.
@@ -1770,6 +1825,10 @@ impl DaemonState {
         self.drain_ipc();
         self.drain_gestures();
 
+        if let Some(banner) = &mut self.banner {
+            banner.tick();
+        }
+
         // Thumbnails captured in the background since the last frame.
         if let Some(ov) = self.overview.as_mut().filter(|ov| ov.is_open()) {
             ov.poll_thumbnails();
@@ -1831,7 +1890,7 @@ impl DaemonState {
             if let Some(res) = self.config_watcher.poll_reload() {
                 match res {
                     Ok(cfg) => self.apply_reloaded_config(cfg),
-                    Err(err) => tracing::error!("config hot-reload error: {err}"),
+                    Err(err) => self.config_load_failed(&err),
                 }
             }
         }
@@ -2357,6 +2416,15 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         "makiwm running after {} ms (animation target: {fps:.0} fps)",
         started.elapsed().as_millis()
     );
+    if crate::logging::crashed_since_last_start() {
+        let detail = crate::logging::log_file().map(|p| format!("Details in {}", p.display()));
+        state.borrow_mut().show_banner(
+            BannerKind::Error,
+            "makiwm crashed and was restarted",
+            detail.as_deref(),
+            6,
+        );
+    }
     crate::platform::run_loop();
 
     // The run loop only returns when makiwm was asked to quit.
