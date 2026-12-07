@@ -62,6 +62,8 @@ Setup checks **Accessibility**, **Input Monitoring**, and **Screen Recording** p
 
 If you toggle permissions while `makiwm` is already running, it hot-attaches automatically—no restart required.
 
+> **Keep permissions across upgrades (optional):** Because public pre-releases are ad-hoc signed, macOS resets Accessibility/Input Monitoring on upgrade unless the app is signed with a persistent certificate. Create a self-signed Code Signing certificate named `makiwm-cert` once in **Keychain Access** (`Certificate Assistant → Create a Certificate…`, Self-Signed Root, Code Signing), and `brew upgrade --cask chauveaul/tap/makiwm` will automatically re-sign `/Applications/makiwm.app` for you on every upgrade.
+
 Start `makiwm` in the foreground, or run it on login via Homebrew:
 
 ```bash

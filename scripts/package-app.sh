@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Packages a compiled release binary into a standalone macOS `makiwm.app` bundle
-# (with LSUIElement=true and stable bundle ID `ca.lucaschauveau.makiwm`) so TCC
+# (with LSUIElement=true and stable bundle ID `dev.chauveau.makiwm`) so TCC
 # permissions stay tied to `/Applications/makiwm.app` across Homebrew Cask upgrades.
 #
 # Usage:
@@ -34,7 +34,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key>
   <string>makiwm</string>
   <key>CFBundleIdentifier</key>
-  <string>ca.lucaschauveau.makiwm</string>
+  <string>dev.chauveau.makiwm</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -66,7 +66,7 @@ EOF
 # Sign with Developer ID if provided, otherwise ad-hoc sign with a stable designated requirement
 # anchored to the bundle identifier so macOS recognizes the app bundle cleanly.
 SIGN_ID="${CODESIGN_IDENTITY:--}"
-codesign --force --deep --sign "$SIGN_ID" --identifier "ca.lucaschauveau.makiwm" "$APP_DIR"
+codesign --force --deep --sign "$SIGN_ID" --identifier "dev.chauveau.makiwm" "$APP_DIR"
 
 mkdir -p "$OUT_DIR"
 ZIP_PATH="$OUT_DIR/makiwm_${VERSION}_darwin_arm64.app.zip"

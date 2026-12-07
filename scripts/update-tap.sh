@@ -72,12 +72,26 @@ cask "makiwm" do
   app "makiwm.app"
   binary "#{appdir}/makiwm.app/Contents/MacOS/makiwm"
 
+  postflight do
+    cert_check = system_command "/usr/bin/security",
+                                args: ["find-identity", "-v", "-p", "codesigning"],
+                                print_stderr: false
+    if cert_check.success? && cert_check.stdout.include?('"makiwm-cert"')
+      system_command "/usr/bin/codesign",
+                     args: ["--force", "--deep", "--sign", "makiwm-cert",
+                            "--identifier", "dev.chauveau.makiwm",
+                            "#{appdir}/makiwm.app"]
+    end
+  end
+
   caveats <<~EOS
     Run once to check/grant macOS permissions and create ~/.config/makiwm/config.kdl:
       makiwm setup
 
     Launch makiwm.app from Spotlight/Applications or run \`makiwm\` in a terminal.
-    Because it lives at /Applications/makiwm.app, macOS permissions stay tied to a stable path.
+    Tip: Create a self-signed Code Signing certificate named \`makiwm-cert\` in
+    Keychain Access once and Homebrew will automatically re-sign makiwm.app on
+    every upgrade so macOS TCC permissions persist permanently.
   EOS
 end
 EOF
