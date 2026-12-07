@@ -280,19 +280,36 @@ impl Overlays {
         let windows: Vec<DecoratedWindow> = placements
             .iter()
             .filter(|p| p.visible && !other_space_windows.contains(&p.id))
-            .map(|p| DecoratedWindow {
-                id: p.id,
-                output_name: p.output_name.clone(),
-                rect: CGRect::new(
-                    p.rect.loc.x,
-                    p.rect.loc.y,
-                    p.rect.size.w.max(1.0),
-                    p.rect.size.h.max(1.0),
-                ),
-                is_active: p.is_active,
-                is_floating: p.is_floating,
-                is_fullscreen: p.is_fullscreen,
-                is_urgent: wm.is_urgent(p.id),
+            .map(|p| {
+                let (focus_ring_rule, border_rule, corner_radius) = wm
+                    .layout
+                    .find_window_and_output(&p.id)
+                    .map(|(w, _)| {
+                        let rules = w.rules();
+                        (
+                            rules.focus_ring,
+                            rules.border,
+                            rules.geometry_corner_radius.map(|cr| cr.top_left as f64),
+                        )
+                    })
+                    .unwrap_or_default();
+                DecoratedWindow {
+                    id: p.id,
+                    output_name: p.output_name.clone(),
+                    rect: CGRect::new(
+                        p.rect.loc.x,
+                        p.rect.loc.y,
+                        p.rect.size.w.max(1.0),
+                        p.rect.size.h.max(1.0),
+                    ),
+                    is_active: p.is_active,
+                    is_floating: p.is_floating,
+                    is_fullscreen: p.is_fullscreen,
+                    is_urgent: wm.is_urgent(p.id),
+                    focus_ring_rule,
+                    border_rule,
+                    corner_radius,
+                }
             })
             .collect();
         let insert_hint = wm.layout.insert_hint_placement();

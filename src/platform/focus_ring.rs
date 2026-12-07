@@ -10,7 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use makiwm_layout::InsertHintPlacement;
-use niri_config::appearance::{Border, Color, FocusRing, InsertHint};
+use niri_config::appearance::{Border, BorderRule, Color, FocusRing, InsertHint};
+use niri_config::utils::MergeWith as _;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
@@ -35,6 +36,9 @@ pub struct DecoratedWindow {
     pub is_floating: bool,
     pub is_fullscreen: bool,
     pub is_urgent: bool,
+    pub focus_ring_rule: BorderRule,
+    pub border_rule: BorderRule,
+    pub corner_radius: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -360,20 +364,26 @@ fn compute_window_decorations(
     style: &DecorationsStyle,
 ) -> Vec<DesiredRing> {
     let mut out = Vec::new();
-    let corner_radius = style.corner_radius.max(0.0);
-    let border_on = !style.border.off && style.border.width > 0.0;
-    let ring_on = !style.focus_ring.off && style.focus_ring.width > 0.0;
 
     for w in windows {
         let Some(&bounds) = display_frames.get(&w.output_name) else {
             continue;
         };
+        let mut border = style.border;
+        border.merge_with(&w.border_rule);
+        let mut focus_ring = style.focus_ring;
+        focus_ring.merge_with(&w.focus_ring_rule);
+        let corner_radius = w.corner_radius.unwrap_or(style.corner_radius).max(0.0);
+
+        let border_on = !border.off && border.width > 0.0;
+        let ring_on = !focus_ring.off && focus_ring.width > 0.0;
+
         let draw_border = border_on && !w.is_fullscreen;
         if draw_border {
-            let bw = style.border.width;
+            let bw = border.width;
             let outer = clamp_rect(expand_rect(w.rect, bw), bounds);
             let local = to_local(outer, bounds);
-            let color = resolve_border_color(&style.border, w.is_active, w.is_urgent);
+            let color = resolve_border_color(&border, w.is_active, w.is_urgent);
             let z = if w.is_active {
                 2.0
             } else if w.is_floating {
@@ -395,11 +405,11 @@ fn compute_window_decorations(
         // Focus ring frames the active window (and urgent inactive windows, matching niri).
         let draw_ring = ring_on && (w.is_active || w.is_urgent);
         if draw_ring {
-            let rw = style.focus_ring.width;
-            let outer_pad = rw + if draw_border { style.border.width } else { 0.0 };
+            let rw = focus_ring.width;
+            let outer_pad = rw + if draw_border { border.width } else { 0.0 };
             let outer = clamp_rect(expand_rect(w.rect, outer_pad), bounds);
             let local = to_local(outer, bounds);
-            let color = resolve_ring_color(&style.focus_ring, w.is_active, w.is_urgent);
+            let color = resolve_ring_color(&focus_ring, w.is_active, w.is_urgent);
             let z = if w.is_active { 3.0 } else { 1.5 };
             out.push(DesiredRing {
                 output_name: w.output_name.clone(),
@@ -558,6 +568,9 @@ mod tests {
             is_floating: false,
             is_fullscreen: false,
             is_urgent,
+            focus_ring_rule: BorderRule::default(),
+            border_rule: BorderRule::default(),
+            corner_radius: None,
         }
     }
 
@@ -649,5 +662,137 @@ mod tests {
 
         let off_style = style_from("layout { insert-hint { off; }; }");
         assert!(compute_insert_hint(Some(&hint), &displays_a(), &off_style).is_none());
+    }
+
+    #[test]
+    fn per_window_rules_override_border_focus_ring_and_corner_radius() {
+        let cfg = Config::parse_mem(
+            r##"
+            layout {
+                focus-ring { width 4; active-color "#7fc8ff"; }
+                border { off; }
+            }
+            window-rule {
+                match app-id="kitty"
+                focus-ring { off; }
+                border {
+                    on
+                    width 3
+                    active-color "#ff8800"
+                }
+                geometry-corner-radius 16
+            }
+            window-rule {
+                match is-floating=true
+                focus-ring {
+                    width 6
+                    active-color "#00ff88"
+                }
+            }
+            "##,
+        )
+        .expect("test config parses");
+
+        let style = DecorationsStyle {
+            focus_ring: cfg.layout.focus_ring,
+            border: cfg.layout.border,
+            insert_hint: cfg.layout.insert_hint,
+            corner_radius: 8.0,
+        };
+
+        let kitty_rules = crate::wm::compute_window_rules(
+            &cfg,
+            crate::wm::WindowRuleInput {
+                app_id: "kitty",
+                title: "term",
+                is_active: true,
+                is_active_in_column: true,
+                is_floating: false,
+                is_urgent: false,
+                is_at_startup: false,
+            },
+        );
+        let float_rules = crate::wm::compute_window_rules(
+            &cfg,
+            crate::wm::WindowRuleInput {
+                app_id: "other",
+                title: "dialog",
+                is_active: true,
+                is_active_in_column: true,
+                is_floating: true,
+                is_urgent: false,
+                is_at_startup: false,
+            },
+        );
+        let plain_rules = crate::wm::compute_window_rules(
+            &cfg,
+            crate::wm::WindowRuleInput {
+                app_id: "other",
+                title: "normal",
+                is_active: true,
+                is_active_in_column: true,
+                is_floating: false,
+                is_urgent: false,
+                is_at_startup: false,
+            },
+        );
+
+        let mut w_kitty = win(1, 20.0, true, false);
+        w_kitty.focus_ring_rule = kitty_rules.focus_ring;
+        w_kitty.border_rule = kitty_rules.border;
+        w_kitty.corner_radius = kitty_rules
+            .geometry_corner_radius
+            .map(|cr| cr.top_left as f64);
+
+        let mut w_float = win(2, 200.0, true, false);
+        w_float.is_floating = true;
+        w_float.focus_ring_rule = float_rules.focus_ring;
+        w_float.border_rule = float_rules.border;
+        w_float.corner_radius = float_rules
+            .geometry_corner_radius
+            .map(|cr| cr.top_left as f64);
+
+        let mut w_plain = win(3, 400.0, true, false);
+        w_plain.focus_ring_rule = plain_rules.focus_ring;
+        w_plain.border_rule = plain_rules.border;
+        w_plain.corner_radius = plain_rules
+            .geometry_corner_radius
+            .map(|cr| cr.top_left as f64);
+
+        let rings = compute_window_decorations(&[w_kitty, w_float, w_plain], &displays_a(), &style);
+
+        // kitty: focus ring off, border on (width 3, radius 16 + 1.5, orange)
+        assert!(rings.iter().all(|r| r.key != (1, RingKind::FocusRing)));
+        let kitty_border = rings
+            .iter()
+            .find(|r| r.key == (1, RingKind::Border))
+            .expect("kitty border drawn");
+        assert_eq!(kitty_border.width, 3.0);
+        assert_eq!(kitty_border.radius, 17.5);
+        assert_eq!(
+            kitty_border.color,
+            Color::from_rgba8_unpremul(0xff, 0x88, 0x00, 0xff)
+        );
+
+        // floating window: custom focus ring (width 6, green), no border
+        assert!(rings.iter().all(|r| r.key != (2, RingKind::Border)));
+        let float_ring = rings
+            .iter()
+            .find(|r| r.key == (2, RingKind::FocusRing))
+            .expect("floating focus ring drawn");
+        assert_eq!(float_ring.width, 6.0);
+        assert_eq!(float_ring.radius, 8.0 + 3.0);
+        assert_eq!(
+            float_ring.color,
+            Color::from_rgba8_unpremul(0x00, 0xff, 0x88, 0xff)
+        );
+
+        // plain window: global focus ring (width 4, blue), no border
+        let plain_ring = rings
+            .iter()
+            .find(|r| r.key == (3, RingKind::FocusRing))
+            .expect("plain focus ring drawn");
+        assert_eq!(plain_ring.width, 4.0);
+        assert_eq!(plain_ring.color, style.focus_ring.active_color);
     }
 }
