@@ -249,10 +249,6 @@ binds {
     // Most actions that you can bind here can also be invoked programmatically with
     // `makiwm msg action <action>`.
 
-    // Mod-Shift-/, which is usually the same as Mod-?,
-    // shows a list of important hotkeys.
-    Mod+Shift+Slash { show-hotkey-overlay; }
-
     // Suggested binds for running macOS applications.
     // Replace Terminal / Finder with your preferred terminal (e.g. Ghostty, WezTerm, iTerm2)
     // or launcher (e.g. Raycast, Alfred).
@@ -459,9 +455,6 @@ binds {
     Print      { spawn "screencapture" "-i" "-c"; }
     Ctrl+Print { spawn "screencapture" "-c"; }
     Alt+Print  { spawn "screencapture" "-i" "-W" "-c"; }
-
-    // Toggle keyboard shortcuts inhibitor (useful for remote desktop / VM apps).
-    Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
 
     // Quit makiwm.
     Mod+Shift+E { quit; }

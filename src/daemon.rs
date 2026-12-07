@@ -1548,6 +1548,18 @@ impl DaemonState {
                     self.layout.move_column_to_workspace(idx, focus);
                 }
             }
+            Action::MoveWindowToNewWorkspaceBelow(reference, focus) => {
+                self.move_to_new_workspace(reference, true, focus, false)
+            }
+            Action::MoveWindowToNewWorkspaceAbove(reference, focus) => {
+                self.move_to_new_workspace(reference, false, focus, false)
+            }
+            Action::MoveColumnToNewWorkspaceBelow(reference, focus) => {
+                self.move_to_new_workspace(reference, true, focus, true)
+            }
+            Action::MoveColumnToNewWorkspaceAbove(reference, focus) => {
+                self.move_to_new_workspace(reference, false, focus, true)
+            }
             Action::MoveWorkspaceDown => self.layout.move_workspace_down(),
             Action::MoveWorkspaceUp => self.layout.move_workspace_up(),
             Action::MoveWorkspaceToIndex(idx) => {
@@ -1555,18 +1567,7 @@ impl DaemonState {
                     .move_workspace_to_idx(None, idx.saturating_sub(1));
             }
             Action::MoveWorkspaceToIndexByRef { new_idx, reference } => {
-                let target_ref = match reference {
-                    WorkspaceReference::Index(i) => Some((None, usize::from(i).saturating_sub(1))),
-                    WorkspaceReference::Name(name) => self
-                        .layout
-                        .find_workspace_by_name(&name)
-                        .map(|(i, ws)| (ws.current_output().cloned(), i)),
-                    WorkspaceReference::Id(id) => self
-                        .layout
-                        .find_workspace_by_id(WorkspaceId::specific(id))
-                        .map(|(i, ws)| (ws.current_output().cloned(), i)),
-                };
-                if let Some(r) = target_ref {
+                if let Some(r) = self.resolve_workspace_ref(&reference) {
                     self.layout
                         .move_workspace_to_idx(Some(r), new_idx.saturating_sub(1));
                 }
@@ -1636,6 +1637,8 @@ impl DaemonState {
             Action::MoveWindowToMonitorRight => self.move_window_to_dir(None, 1, 0),
             Action::MoveWindowToMonitorUp => self.move_window_to_dir(None, 0, -1),
             Action::MoveWindowToMonitorDown => self.move_window_to_dir(None, 0, 1),
+            Action::MoveWindowToMonitorNext => self.move_window_to_cycled(1),
+            Action::MoveWindowToMonitorPrevious => self.move_window_to_cycled(-1),
             Action::MoveWindowToMonitor(name) => {
                 if let Some((_, out)) = self.outputs.get(&name).cloned() {
                     self.layout
@@ -1652,6 +1655,8 @@ impl DaemonState {
             Action::MoveColumnToMonitorRight => self.move_column_to_dir(1, 0),
             Action::MoveColumnToMonitorUp => self.move_column_to_dir(0, -1),
             Action::MoveColumnToMonitorDown => self.move_column_to_dir(0, 1),
+            Action::MoveColumnToMonitorNext => self.move_column_to_cycled(1),
+            Action::MoveColumnToMonitorPrevious => self.move_column_to_cycled(-1),
             Action::MoveColumnToMonitor(name) => {
                 if let Some((_, out)) = self.outputs.get(&name).cloned() {
                     self.layout.move_column_to_output(&out, None, true);
@@ -1660,6 +1665,32 @@ impl DaemonState {
             Action::MoveWorkspaceToMonitor(name) => {
                 if let Some((_, out)) = self.outputs.get(&name).cloned() {
                     self.layout.move_workspace_to_output(&out);
+                }
+            }
+            Action::MoveWorkspaceToMonitorLeft => self.move_workspace_to_dir(-1, 0),
+            Action::MoveWorkspaceToMonitorRight => self.move_workspace_to_dir(1, 0),
+            Action::MoveWorkspaceToMonitorUp => self.move_workspace_to_dir(0, -1),
+            Action::MoveWorkspaceToMonitorDown => self.move_workspace_to_dir(0, 1),
+            Action::MoveWorkspaceToMonitorNext => {
+                if let Some(out) = self.cycled_output(1) {
+                    self.layout.move_workspace_to_output(&out);
+                }
+            }
+            Action::MoveWorkspaceToMonitorPrevious => {
+                if let Some(out) = self.cycled_output(-1) {
+                    self.layout.move_workspace_to_output(&out);
+                }
+            }
+            Action::MoveWorkspaceToMonitorByRef {
+                output_name,
+                reference,
+            } => {
+                let target = self.outputs.get(&output_name).map(|(_, o)| o.clone());
+                if let (Some((old_output, old_idx)), Some(new_output)) =
+                    (self.resolve_workspace_ref(&reference), target)
+                {
+                    self.layout
+                        .move_workspace_to_output_by_id(old_idx, old_output, &new_output);
                 }
             }
 
@@ -1688,7 +1719,14 @@ impl DaemonState {
             }
 
             other => {
-                tracing::debug!("action not applicable on macOS (ignored): {other:?}");
+                match crate::compat::action_support(&other) {
+                    Some(reason) => tracing::debug!(
+                        "ignoring {}: {}",
+                        crate::compat::action_name(&other),
+                        reason.describe()
+                    ),
+                    None => tracing::warn!("action has no handler (ignored): {other:?}"),
+                }
                 return;
             }
         }
@@ -1746,11 +1784,13 @@ impl DaemonState {
         }
     }
 
-    fn cycle_monitor(&mut self, step: isize) {
+    /// The monitor `step` places away from the active one, ordered left-to-right then
+    /// top-to-bottom and wrapping around. `None` with fewer than two monitors.
+    fn cycled_output(&self, step: isize) -> Option<Output> {
         let mut outs: Vec<Output> = self.outputs.values().map(|(_, o)| o.clone()).collect();
         outs.sort_by_key(|o| (o.geometry().loc.x, o.geometry().loc.y));
         if outs.len() <= 1 {
-            return;
+            return None;
         }
         let cur_idx = self
             .layout
@@ -1758,7 +1798,74 @@ impl DaemonState {
             .and_then(|a| outs.iter().position(|o| o == a))
             .unwrap_or(0);
         let next = (cur_idx as isize + step).rem_euclid(outs.len() as isize) as usize;
-        self.layout.focus_output(&outs[next]);
+        Some(outs.swap_remove(next))
+    }
+
+    fn cycle_monitor(&mut self, step: isize) {
+        if let Some(out) = self.cycled_output(step) {
+            self.layout.focus_output(&out);
+        }
+    }
+
+    fn move_window_to_cycled(&mut self, step: isize) {
+        if let Some(out) = self.cycled_output(step) {
+            self.layout
+                .move_to_output(None, &out, None, ActivateWindow::Yes);
+        }
+    }
+
+    fn move_column_to_cycled(&mut self, step: isize) {
+        if let Some(out) = self.cycled_output(step) {
+            self.layout.move_column_to_output(&out, None, true);
+        }
+    }
+
+    fn move_workspace_to_dir(&mut self, dx: i32, dy: i32) {
+        if let Some(out) = self.neighbor_output(dx, dy) {
+            self.layout.move_workspace_to_output(&out);
+        }
+    }
+
+    /// Resolves a workspace reference to its output and index on that output, the shape the
+    /// layout's by-reference APIs take. An index reference means the active output (`None`).
+    fn resolve_workspace_ref(
+        &self,
+        reference: &WorkspaceReference,
+    ) -> Option<(Option<Output>, usize)> {
+        match reference {
+            WorkspaceReference::Index(i) => Some((None, usize::from(*i).saturating_sub(1))),
+            WorkspaceReference::Name(name) => self
+                .layout
+                .find_workspace_by_name(name)
+                .map(|(i, ws)| (ws.current_output().cloned(), i)),
+            WorkspaceReference::Id(id) => self
+                .layout
+                .find_workspace_by_id(WorkspaceId::specific(*id))
+                .map(|(i, ws)| (ws.current_output().cloned(), i)),
+        }
+    }
+
+    fn move_to_new_workspace(
+        &mut self,
+        reference: Option<WorkspaceReference>,
+        below: bool,
+        focus: bool,
+        column: bool,
+    ) {
+        let reference = match reference {
+            Some(r) => match self.resolve_workspace_ref(&r) {
+                Some(resolved) => Some(resolved),
+                // niri ignores the action when the reference doesn't match a workspace.
+                None => return,
+            },
+            None => None,
+        };
+        if column {
+            self.layout
+                .move_column_to_new_workspace(reference, below, focus);
+        } else {
+            self.layout.move_to_new_workspace(reference, below, focus);
+        }
     }
 
     fn move_window_to_dir(&mut self, id: Option<&u64>, dx: i32, dy: i32) {
@@ -1776,6 +1883,7 @@ impl DaemonState {
 
     fn apply_reloaded_config(&mut self, cfg: Config) {
         tracing::info!("reloading configuration");
+        log_config_warnings(&cfg);
         self.sa.set_enabled(cfg.macos.scripting_addition);
         let compositor_mod = cfg.input.mod_key.unwrap_or(ModKey::Alt);
         *self.bind_matcher.borrow_mut() = BindMatcher::from_config(&cfg.binds, compositor_mod);
@@ -2166,6 +2274,7 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
 
     let cfg_path = resolve_config_path(config_path);
     let (config, watcher) = ConfigWatcher::load(cfg_path, false)?;
+    log_config_warnings(&config);
     println!(
         "  Mod key:                 {:?}",
         config.input.mod_key.unwrap_or(ModKey::Alt)
@@ -2248,6 +2357,7 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
 
     let cfg_path = resolve_config_path(config_path);
     let (config, config_watcher) = ConfigWatcher::load(cfg_path, true)?;
+    log_config_warnings(&config);
     let fps = config.macos.animation_fps.max(1) as f64;
     let ffm = config.input.focus_follows_mouse.is_some();
     let socket_path = socket_override.unwrap_or_else(ipc::default_socket_path);
@@ -2313,4 +2423,12 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     crate::platform::run_loop();
 
     Ok(())
+}
+
+/// Logs each bind or config section makiwm will ignore, so a config brought over from niri
+/// doesn't fail silently.
+fn log_config_warnings(config: &Config) {
+    for warning in crate::compat::config_warnings(config) {
+        tracing::warn!("config: {warning}");
+    }
 }

@@ -1,4 +1,5 @@
 mod cli;
+mod compat;
 mod config_loader;
 mod daemon;
 mod ipc;
@@ -28,8 +29,19 @@ fn main() -> Result<()> {
             let path = resolve_config_path(config);
             let res = path.load();
             match res.config {
-                Ok(_) => {
-                    println!("makiwm: config is valid.");
+                Ok(config) => {
+                    let warnings = compat::config_warnings(&config);
+                    if warnings.is_empty() {
+                        println!("makiwm: config is valid.");
+                    } else {
+                        println!(
+                            "makiwm: config is valid, but makiwm will ignore {} of its settings:",
+                            warnings.len()
+                        );
+                        for warning in &warnings {
+                            println!("  - {warning}");
+                        }
+                    }
                     Ok(())
                 }
                 Err(err) => {

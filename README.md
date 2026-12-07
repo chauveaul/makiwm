@@ -17,7 +17,7 @@ It is a single native Rust binary with zero Electron or scripting-runtime overhe
 ## Features
 
 - **Faithful niri layout engine.** Infinite horizontal strip of columns per workspace, dynamic vertical workspaces per monitor, `center-focused-column` (`never` / `always` / `on-overflow`), preset widths and heights, tabbed columns, consume/expel, floating windows, fullscreen/maximized modes, and spring/easing animations.
-- **100% niri KDL config compatibility.** Bring your existing Linux `niri/config.kdl` directly to macOS, customize every keybind, mouse button, and scroll-wheel action, and save to hot-reload without restarting.
+- **niri KDL config compatibility.** Bring your existing Linux `niri/config.kdl` directly to macOS, customize every keybind, mouse button, and scroll-wheel action, and save to hot-reload without restarting. Binds that can't work on macOS (screenshots, VT switching, screencasting) are listed by `makiwm validate` and logged on load, never silently dropped.
 - **Proportional seam resizing.** Includes `adjust-column-seam` to slide the divider between two visible columns while keeping their combined width locked to the viewport.
 - **Layout-aware global keybinds.** `CGEventTap` with Carbon `UCKeyTranslate` translates macOS virtual keycodes to X11 keysyms on any keyboard layout (QWERTY, AZERTY, QWERTZ, Dvorak, Colemak).
 - **Visual focus ring.** Transparent, click-through CoreAnimation overlay tracking the active window at 120fps, respecting your `focus-ring` width, color, and `geometry-corner-radius`.
@@ -81,7 +81,7 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | `makiwm` | Run the window manager daemon |
 | `makiwm setup` | Interactive first-run permission check, System Settings prompts, and default config creation |
 | `makiwm --dry-run` | Enumerate real displays & windows and print computed placements without moving anything |
-| `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) |
+| `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) and list any binds makiwm will ignore on macOS |
 | `makiwm default-config` | Print the built-in macOS default KDL config to stdout |
 | `makiwm sa-status` | Check SIP status, Dock scripting addition handshake, and setup instructions |
 | `makiwm msg outputs` / `workspaces` / `windows` | Query live state (add `--json` for machine-readable output) |
