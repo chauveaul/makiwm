@@ -68,10 +68,13 @@ jobs:
           fi
 
       - name: Update chauveaul/homebrew-tap (if HOMEBREW_TAP_TOKEN is configured)
-        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret not set; skipping automatic Homebrew tap update."
+            exit 0
+          fi
           VERSION="${{ steps.meta.outputs.version }}"
           TAG="${{ steps.meta.outputs.tag }}"
           TAR_SHA=$(awk '/\.tar\.gz$/ {print $1}' dist/checksums.txt)
