@@ -105,8 +105,10 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
         if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
             continue;
         }
-        let pid = app.processIdentifier();
-        if pid <= 0 || pid == my_pid {
+        let Some(pid) = resolve_pid(&app) else {
+            continue;
+        };
+        if pid == my_pid {
             continue;
         }
         let app_id = app
@@ -126,7 +128,19 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
 pub fn enumerate_app_windows(pid: pid_t, app_id: &str, app_name: &str) -> Vec<DiscoveredWindow> {
     let app_el = AxElement::application(pid);
     let mut out = Vec::new();
-    let windows = app_el.windows();
+    let mut windows = app_el.windows();
+    if windows.is_empty() {
+        // Some apps (Discord's Electron build) leave AXWindows empty but still expose their
+        // window as the main or focused window.
+        for el in [app_el.element("AXMainWindow"), app_el.focused_window()]
+            .into_iter()
+            .flatten()
+        {
+            if !windows.iter().any(|w| w.window_id() == el.window_id()) {
+                windows.push(el);
+            }
+        }
+    }
     tracing::debug!("{app_name}: {} AX window(s)", windows.len());
     for win_el in windows {
         if let Some(w) = inspect_window(pid, app_id, app_name, win_el) {
@@ -219,7 +233,7 @@ pub fn inspect_window(
 
 /// Looks up `(bundle_id, localized_name)` for a running PID.
 pub fn app_info_for_pid(pid: pid_t) -> (String, String) {
-    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+    if let Some(app) = running_app_for_pid(pid) {
         let app_id = app
             .bundleIdentifier()
             .map(|s| s.to_string())
@@ -232,6 +246,74 @@ pub fn app_info_for_pid(pid: pid_t) -> (String, String) {
     } else {
         (String::new(), String::new())
     }
+}
+
+/// The `NSRunningApplication` for a pid, including apps LaunchServices lists without a pid
+/// (see [`resolve_pid`]), which `runningApplicationWithProcessIdentifier` can't find.
+fn running_app_for_pid(pid: pid_t) -> Option<Retained<NSRunningApplication>> {
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        return Some(app);
+    }
+    let exe = executable_path(pid)?;
+    NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .find(|app| {
+            app.processIdentifier() <= 0
+                && app_executable(app)
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    .is_some_and(|p| p == exe)
+        })
+}
+
+/// The real pid of a running app. NSWorkspace normally knows it, but some apps start through a
+/// launcher that runs the real binary from elsewhere (Discord: `/Applications/Discord.app`
+/// starts `~/Library/Application Support/discord/app-*/Discord.app`), and LaunchServices then
+/// lists them with pid -1. Find the process running the app's executable instead.
+fn resolve_pid(app: &NSRunningApplication) -> Option<pid_t> {
+    let pid = app.processIdentifier();
+    if pid > 0 {
+        return Some(pid);
+    }
+    let exe = std::fs::canonicalize(app_executable(app)?).ok()?;
+    let found = all_pids()
+        .into_iter()
+        .find(|&pid| executable_path(pid).is_some_and(|p| p == exe));
+    tracing::debug!(
+        "NSWorkspace has no pid for {}; found {found:?}",
+        exe.display()
+    );
+    found
+}
+
+fn app_executable(app: &NSRunningApplication) -> Option<std::path::PathBuf> {
+    Some(app.executableURL()?.path()?.to_string().into())
+}
+
+fn all_pids() -> Vec<pid_t> {
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    // Room for processes started between the two calls.
+    let mut pids = vec![0 as pid_t; count as usize + 64];
+    let size = (pids.len() * std::mem::size_of::<pid_t>()) as libc::c_int;
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(count.max(0) as usize);
+    pids.retain(|&pid| pid > 0);
+    pids
+}
+
+/// The resolved path of the executable a process is running.
+fn executable_path(pid: pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some(std::ffi::OsString::from_vec(buf).into())
 }
 
 /// Returns the currently focused window's `(pid, CGWindowID)`, if any.
@@ -403,8 +485,7 @@ impl WindowWatcher {
         let ws = NSWorkspace::sharedWorkspace();
         for app in ws.runningApplications().iter() {
             if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
-                let pid = app.processIdentifier();
-                if pid > 0 {
+                if let Some(pid) = resolve_pid(&app) {
                     self.watch_app(pid);
                 }
             }
@@ -483,8 +564,7 @@ fn pid_from_workspace_notification(notif: &NSNotification) -> Option<pid_t> {
     let key = unsafe { NSWorkspaceApplicationKey };
     let val = info.objectForKey(key)?;
     let app = val.downcast::<NSRunningApplication>().ok()?;
-    let pid = app.processIdentifier();
-    (pid > 0).then_some(pid)
+    resolve_pid(&app)
 }
 
 unsafe extern "C" fn ax_observer_callback(
