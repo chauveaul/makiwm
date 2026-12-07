@@ -224,9 +224,8 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             Action::MoveColumnRight(focus) => self.layout.move_right(focus),
             Action::MoveColumnToFirst(focus) => self.layout.move_column_to_first(focus),
             Action::MoveColumnToLast(focus) => self.layout.move_column_to_last(focus),
-            Action::MoveColumnToIndex(idx, focus) => self
-                .layout
-                .move_column_to_index(idx.saturating_sub(1), focus),
+            // The index is 1-based, and the layout converts it itself.
+            Action::MoveColumnToIndex(idx, focus) => self.layout.move_column_to_index(idx, focus),
             Action::MoveWindowDown(focus) => self.layout.move_down(focus),
             Action::MoveWindowUp(focus) => self.layout.move_up(focus),
             Action::MoveWindowDownOrToWorkspaceDown => self.layout.move_down_or_to_workspace_down(),
@@ -1293,5 +1292,25 @@ mod tests {
         h.run(Action::MruConfirm);
         assert_eq!(h.focused(), Some(2));
         assert_eq!(first_workspace_view(&h), before);
+    }
+
+    #[test]
+    fn move_column_to_index_is_one_based() {
+        let mut h = Harness::new("", &["A"]);
+        for id in 1..=4 {
+            h.open(id, "term");
+        }
+        let order = |h: &Harness| -> Vec<u64> {
+            let ws = h.wm.layout.active_workspace().unwrap();
+            ws.scrolling()
+                .columns()
+                .flat_map(|c| c.tiles().map(|(t, _)| *t.window().id()).collect::<Vec<_>>())
+                .collect()
+        };
+        h.wm.layout.activate_window(&1);
+        h.run(Action::MoveColumnToIndex(3, true));
+        assert_eq!(order(&h), vec![2, 3, 1, 4]);
+        h.run(Action::MoveColumnToIndex(1, true));
+        assert_eq!(order(&h), vec![1, 2, 3, 4]);
     }
 }
