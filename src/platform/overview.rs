@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use makiwm_layout::WindowPlacement;
 use niri_config::appearance::Color;
+use niri_ipc::Workspace as IpcWorkspace;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -26,12 +27,26 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use super::displays::Display;
 use super::ffi::{CGPoint, CGRect};
 use super::focus_ring::cg_to_ns_rect;
+use super::panel::{layer_size, local_rect, place, rect_layer, rgba, text_layer, Align, UI_FONT};
 use super::thumbnails::{CapturedImage, ThumbnailCapturer};
+
+#[derive(Debug, Clone, PartialEq)]
+struct WorkspaceLabel {
+    output_name: String,
+    text: String,
+    is_active: bool,
+    /// Display-local X center and top Y where the pill should sit.
+    center_x: f64,
+    top_y: f64,
+}
 
 struct OutputBackdrop {
     frame: CGRect,
+    scale: f64,
     window: Retained<NSWindow>,
     root_layer: Retained<CALayer>,
+    label_layer: Retained<CALayer>,
+    last_labels: Vec<WorkspaceLabel>,
     cards: HashMap<u64, CardLayers>,
 }
 
@@ -41,7 +56,8 @@ struct CardLayers {
     border: Retained<CALayer>,
 }
 
-/// Manages per-monitor Overview backdrop windows, captured thumbnails, and hit-testing.
+/// Manages per-monitor Overview backdrop windows, captured thumbnails, hover state, workspace
+/// labels, and hit-testing.
 pub struct OverviewOverlay {
     mtm: MainThreadMarker,
     open: bool,
@@ -52,8 +68,9 @@ pub struct OverviewOverlay {
     backdrops: HashMap<String, OutputBackdrop>,
     thumbnails: HashMap<u64, CapturedImage>,
     capturer: ThumbnailCapturer,
-    /// Last rendered cards in global CG coordinates for click hit-testing.
+    /// Last rendered cards in global CG coordinates for click/hover/drag hit-testing.
     hit_cards: Vec<(u64, CGRect)>,
+    hovered_id: Option<u64>,
 }
 
 impl OverviewOverlay {
@@ -75,6 +92,7 @@ impl OverviewOverlay {
             thumbnails: HashMap::new(),
             capturer: ThumbnailCapturer::new(),
             hit_cards: Vec::new(),
+            hovered_id: None,
         }
     }
 
@@ -117,8 +135,25 @@ impl OverviewOverlay {
         self.open = true;
     }
 
-    /// Updates card positions/sizes/active-border from `makiwm-layout`'s zoomed `placements`.
-    pub fn sync(&mut self, displays: &[Display], placements: &[WindowPlacement<u64>]) {
+    /// Updates the hovered Overview card from global pointer coordinates. Returns `true` when the
+    /// hovered card changed so the caller can refresh border highlights.
+    pub fn set_hover(&mut self, pt: CGPoint) -> bool {
+        let hit = self.hit_test(pt);
+        if hit == self.hovered_id {
+            return false;
+        }
+        self.hovered_id = hit;
+        true
+    }
+
+    /// Updates card positions/sizes/borders and workspace strip labels from `makiwm-layout`'s
+    /// zoomed `placements`.
+    pub fn sync(
+        &mut self,
+        displays: &[Display],
+        placements: &[WindowPlacement<u64>],
+        workspaces: &[IpcWorkspace],
+    ) {
         if !self.open {
             return;
         }
@@ -131,9 +166,11 @@ impl OverviewOverlay {
             self.ring_color.b as f64,
             1.0,
         );
+        let hover_border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.72);
         let inactive_border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.14);
         let card_fallback_bg = CGColor::new_srgb(0.16, 0.17, 0.20, 0.96);
         let shadow_color = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
+        let hovered_id = self.hovered_id;
 
         // Track which card IDs remain present on each output so closed windows are removed.
         let mut seen_per_out: HashMap<String, Vec<u64>> = HashMap::new();
@@ -205,7 +242,14 @@ impl OverviewOverlay {
             card.image.setFrame(local_bounds);
             card.image.setCornerRadius(radius);
 
-            let pad = if p.is_active { self.ring_width } else { 1.0 };
+            let is_hovered = hovered_id == Some(p.id);
+            let pad = if p.is_active {
+                self.ring_width
+            } else if is_hovered {
+                2.5
+            } else {
+                1.0
+            };
             card.border.setFrame(objc2_core_foundation::CGRect::new(
                 objc2_core_foundation::CGPoint::new(-pad, -pad),
                 objc2_core_foundation::CGSize::new(w + pad * 2.0, h + pad * 2.0),
@@ -214,6 +258,8 @@ impl OverviewOverlay {
             card.border.setBorderWidth(pad);
             card.border.setBorderColor(Some(if p.is_active {
                 &active_border
+            } else if is_hovered {
+                &hover_border
             } else {
                 &inactive_border
             }));
@@ -229,6 +275,65 @@ impl OverviewOverlay {
                 }
                 alive
             });
+        }
+
+        // Draw subtle workspace strip labels above each visible workspace strip.
+        let display_frames: HashMap<String, CGRect> = self
+            .backdrops
+            .iter()
+            .map(|(name, bd)| (name.clone(), bd.frame))
+            .collect();
+        let all_labels = compute_workspace_labels(placements, workspaces, &display_frames);
+        let mut labels_by_out: HashMap<String, Vec<WorkspaceLabel>> = HashMap::new();
+        for lbl in all_labels {
+            labels_by_out
+                .entry(lbl.output_name.clone())
+                .or_default()
+                .push(lbl);
+        }
+
+        for (out_name, bd) in &mut self.backdrops {
+            let desired = labels_by_out.remove(out_name.as_str()).unwrap_or_default();
+            if bd.last_labels != desired {
+                unsafe { bd.label_layer.setSublayers(None) };
+                let active_bg = rgba(0.16, 0.18, 0.24, 0.88);
+                let inactive_bg = rgba(0.10, 0.11, 0.14, 0.72);
+                let active_fg = rgba(1.0, 1.0, 1.0, 0.94);
+                let inactive_fg = rgba(1.0, 1.0, 1.0, 0.68);
+                let pill_border = rgba(1.0, 1.0, 1.0, 0.16);
+
+                for lbl in &desired {
+                    let fg = if lbl.is_active {
+                        &active_fg
+                    } else {
+                        &inactive_fg
+                    };
+                    let bg = if lbl.is_active {
+                        &active_bg
+                    } else {
+                        &inactive_bg
+                    };
+                    let text =
+                        text_layer(&lbl.text, UI_FONT, 12.0, fg, bd.scale, Align::Center, None);
+                    let (tw, th) = layer_size(&text);
+                    let pad_x = 10.0;
+                    let pad_y = 4.0;
+                    let pw = tw + pad_x * 2.0;
+                    let ph = th + pad_y * 2.0;
+                    let px = (lbl.center_x - pw / 2.0)
+                        .clamp(12.0, (bd.frame.size.width - pw - 12.0).max(12.0))
+                        .round();
+                    let py = lbl.top_y.round();
+                    let pill = rect_layer(local_rect(px, py, pw, ph), bg, ph * 0.5);
+                    pill.setBorderWidth(1.0);
+                    pill.setBorderColor(Some(&pill_border));
+                    bd.label_layer.addSublayer(&pill);
+
+                    place(&text, px + pad_x, py + pad_y);
+                    bd.label_layer.addSublayer(&text);
+                }
+                bd.last_labels = desired;
+            }
         }
 
         CATransaction::commit();
@@ -264,12 +369,15 @@ impl OverviewOverlay {
             for (_, card) in bd.cards.drain() {
                 card.container.removeFromSuperlayer();
             }
+            unsafe { bd.label_layer.setSublayers(None) };
+            bd.last_labels.clear();
             bd.window.orderOut(None);
         }
         CATransaction::commit();
         self.thumbnails.clear();
         self.capturer.reset();
         self.hit_cards.clear();
+        self.hovered_id = None;
         self.open = false;
     }
 
@@ -302,10 +410,23 @@ impl OverviewOverlay {
 
         for disp in displays {
             if let Some(bd) = self.backdrops.get_mut(&disp.name) {
+                bd.scale = disp.scale;
                 if bd.frame != disp.frame {
                     bd.frame = disp.frame;
                     let ns_rect = cg_to_ns_rect(self.mtm, disp.frame);
                     bd.window.setFrame_display(ns_rect, false);
+                    bd.root_layer.setFrame(local_rect(
+                        0.0,
+                        0.0,
+                        disp.frame.size.width,
+                        disp.frame.size.height,
+                    ));
+                    bd.label_layer.setFrame(local_rect(
+                        0.0,
+                        0.0,
+                        disp.frame.size.width,
+                        disp.frame.size.height,
+                    ));
                 }
                 continue;
             }
@@ -342,10 +463,22 @@ impl OverviewOverlay {
 
             let root_layer = CALayer::new();
             root_layer.setGeometryFlipped(true);
-            root_layer.setFrame(objc2_core_foundation::CGRect::new(
-                objc2_core_foundation::CGPoint::new(0.0, 0.0),
-                objc2_core_foundation::CGSize::new(disp.frame.size.width, disp.frame.size.height),
+            root_layer.setFrame(local_rect(
+                0.0,
+                0.0,
+                disp.frame.size.width,
+                disp.frame.size.height,
             ));
+
+            let label_layer = CALayer::new();
+            label_layer.setFrame(local_rect(
+                0.0,
+                0.0,
+                disp.frame.size.width,
+                disp.frame.size.height,
+            ));
+            label_layer.setZPosition(10.0);
+            root_layer.addSublayer(&label_layer);
 
             if let Some(view_layer) = content_view.layer() {
                 view_layer.setBackgroundColor(None);
@@ -358,8 +491,11 @@ impl OverviewOverlay {
                 disp.name.clone(),
                 OutputBackdrop {
                     frame: disp.frame,
+                    scale: disp.scale,
                     window,
                     root_layer,
+                    label_layer,
+                    last_labels: Vec::new(),
                     cards: HashMap::new(),
                 },
             );
@@ -379,5 +515,147 @@ fn set_image(layer: &CALayer, img: &CapturedImage) {
             let obj = &*(img.0 as *const AnyObject);
             layer.setContents(Some(obj));
         }
+    }
+}
+
+/// Computes display-local workspace label positions above each visible workspace strip in Overview.
+fn compute_workspace_labels(
+    placements: &[WindowPlacement<u64>],
+    workspaces: &[IpcWorkspace],
+    display_frames: &HashMap<String, CGRect>,
+) -> Vec<WorkspaceLabel> {
+    let ws_by_id: HashMap<u64, &IpcWorkspace> = workspaces.iter().map(|w| (w.id, w)).collect();
+    // Keyed by (output_name, workspace_id) -> (min_y, min_x, max_x) in display-local coords.
+    let mut strips: HashMap<(&str, u64), (f64, f64, f64)> = HashMap::new();
+
+    for p in placements {
+        if !p.visible {
+            continue;
+        }
+        let Some(&frame) = display_frames.get(&p.output_name) else {
+            continue;
+        };
+        let lx0 = p.rect.loc.x - frame.origin.x;
+        let lx1 = lx0 + p.rect.size.w.max(20.0);
+        let ly0 = p.rect.loc.y - frame.origin.y;
+        strips
+            .entry((p.output_name.as_str(), p.workspace_id.get()))
+            .and_modify(|(min_y, min_x, max_x)| {
+                *min_y = min_y.min(ly0);
+                *min_x = min_x.min(lx0);
+                *max_x = max_x.max(lx1);
+            })
+            .or_insert((ly0, lx0, lx1));
+    }
+
+    let mut labels = Vec::new();
+    for ((out_name, ws_id), (min_y, min_x, max_x)) in strips {
+        let Some(&frame) = display_frames.get(out_name) else {
+            continue;
+        };
+        let (text, is_active) = match ws_by_id.get(&ws_id) {
+            Some(ws) => {
+                let text = match ws.name.as_deref() {
+                    Some(name) => format!("{} · {name}", ws.idx),
+                    None => format!("Workspace {}", ws.idx),
+                };
+                (text, ws.is_focused || ws.is_active)
+            }
+            None => (format!("Workspace {ws_id}"), false),
+        };
+        let center_x = ((min_x + max_x) * 0.5).clamp(0.0, frame.size.width);
+        let top_y = (min_y - 30.0).max(10.0);
+        labels.push(WorkspaceLabel {
+            output_name: out_name.to_string(),
+            text,
+            is_active,
+            center_x,
+            top_y,
+        });
+    }
+    labels.sort_by(|a, b| {
+        a.output_name
+            .cmp(&b.output_name)
+            .then_with(|| a.top_y.total_cmp(&b.top_y))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makiwm_layout::geometry::Rectangle;
+    use makiwm_layout::WorkspaceId;
+
+    #[test]
+    fn computes_workspace_strip_labels_above_visible_cards() {
+        let frames = HashMap::from([("A".to_string(), CGRect::new(0.0, 0.0, 1440.0, 900.0))]);
+        let ws = vec![
+            IpcWorkspace {
+                id: 1,
+                idx: 1,
+                name: Some("code".into()),
+                output: Some("A".into()),
+                is_urgent: false,
+                is_active: true,
+                is_focused: true,
+                active_window_id: Some(10),
+            },
+            IpcWorkspace {
+                id: 2,
+                idx: 2,
+                name: None,
+                output: Some("A".into()),
+                is_urgent: false,
+                is_active: false,
+                is_focused: false,
+                active_window_id: Some(20),
+            },
+        ];
+        let placements = vec![
+            WindowPlacement {
+                id: 10,
+                output_name: "A".into(),
+                workspace_id: WorkspaceId::specific(1),
+                rect: Rectangle::new((100.0, 200.0).into(), (400.0, 300.0).into()),
+                scale: 0.5,
+                visible: true,
+                is_active: true,
+                is_floating: false,
+                is_fullscreen: false,
+            },
+            WindowPlacement {
+                id: 11,
+                output_name: "A".into(),
+                workspace_id: WorkspaceId::specific(1),
+                rect: Rectangle::new((520.0, 200.0).into(), (400.0, 300.0).into()),
+                scale: 0.5,
+                visible: true,
+                is_active: false,
+                is_floating: false,
+                is_fullscreen: false,
+            },
+            WindowPlacement {
+                id: 20,
+                output_name: "A".into(),
+                workspace_id: WorkspaceId::specific(2),
+                rect: Rectangle::new((200.0, 600.0).into(), (400.0, 250.0).into()),
+                scale: 0.5,
+                visible: true,
+                is_active: false,
+                is_floating: false,
+                is_fullscreen: false,
+            },
+        ];
+        let labels = compute_workspace_labels(&placements, &ws, &frames);
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].text, "1 · code");
+        assert!(labels[0].is_active);
+        assert_eq!(labels[0].top_y, 170.0);
+        assert_eq!(labels[0].center_x, (100.0 + 920.0) * 0.5);
+        assert_eq!(labels[1].text, "Workspace 2");
+        assert!(!labels[1].is_active);
+        assert_eq!(labels[1].top_y, 570.0);
     }
 }

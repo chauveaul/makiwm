@@ -239,7 +239,8 @@ impl Overlays {
                 wm.layout.with_windows(|w, _, _, _| ids.push(w.id));
                 self.overview.open(&display_list, &ids);
             }
-            self.overview.sync(&display_list, placements);
+            let workspaces = crate::ipc::ipc_workspaces(wm);
+            self.overview.sync(&display_list, placements, &workspaces);
             return FrameSync {
                 overview_open: true,
                 just_closed_overview: false,
@@ -423,6 +424,10 @@ impl Overlays {
 
     pub fn hit_test_overview(&self, pt: CGPoint) -> Option<u64> {
         self.overview.hit_test(pt)
+    }
+
+    pub fn set_overview_hover(&mut self, pt: CGPoint) -> bool {
+        self.overview.set_hover(pt)
     }
 
     pub fn hit_test_switcher(&self, pt: CGPoint) -> Option<u64> {

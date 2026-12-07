@@ -677,6 +677,15 @@ impl DaemonState {
     fn handle_tap_event(&mut self, ev: TapEvent) {
         match ev {
             TapEvent::BindTriggered(action) => self.dispatch_action(action),
+            TapEvent::OverviewHover(pt) => {
+                if self
+                    .overlays
+                    .as_mut()
+                    .is_some_and(|o| o.set_overview_hover(pt))
+                {
+                    self.commit_and_sync(false);
+                }
+            }
             TapEvent::OverviewClick(pt) => {
                 let hit = self.overlays.as_ref().and_then(|o| o.hit_test_overview(pt));
                 if let Some(id) = hit {
@@ -686,6 +695,32 @@ impl DaemonState {
                 }
                 self.wm.layout.close_overview();
                 self.commit_and_sync(true);
+            }
+            TapEvent::OverviewMiddleClick(pt) => {
+                if let Some(id) = self.overlays.as_ref().and_then(|o| o.hit_test_overview(pt)) {
+                    self.dispatch_action(Action::CloseWindowById(id));
+                }
+            }
+            TapEvent::OverviewDragBegin(pt) => {
+                if let Some(win_id) = self.overlays.as_ref().and_then(|o| o.hit_test_overview(pt)) {
+                    if let Some((out, local_pt)) = self.output_at_point(pt) {
+                        if self.wm.begin_move(win_id, &out, local_pt, pt.x, pt.y) {
+                            self.commit_and_sync(false);
+                        }
+                    }
+                }
+            }
+            TapEvent::OverviewDragUpdate(pt) => {
+                if let Some((out, local_pt)) = self.output_at_point(pt) {
+                    if self.wm.update_move(out, local_pt, pt.x, pt.y) {
+                        self.commit_and_sync(false);
+                    }
+                }
+            }
+            TapEvent::OverviewDragEnd => {
+                if self.wm.end_move() {
+                    self.commit_and_sync(false);
+                }
             }
             TapEvent::OverviewClose => {
                 self.wm.layout.close_overview();

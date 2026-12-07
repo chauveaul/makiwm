@@ -30,7 +30,12 @@ use super::keymap::{modifiers_from_cg_flags, translate_keycode, BindMatcher};
 pub enum TapEvent {
     BindTriggered(niri_config::Action),
     MouseMoved(CGPoint),
+    OverviewHover(CGPoint),
     OverviewClick(CGPoint),
+    OverviewMiddleClick(CGPoint),
+    OverviewDragBegin(CGPoint),
+    OverviewDragUpdate(CGPoint),
+    OverviewDragEnd,
     OverviewClose,
     SwitcherHover(CGPoint),
     SwitcherClick(CGPoint),
@@ -51,6 +56,7 @@ pub enum TapEvent {
 enum DragMode {
     Move,
     Resize,
+    OverviewMove,
 }
 
 struct TapContext {
@@ -65,6 +71,7 @@ struct TapContext {
     picker_active: Rc<Cell<bool>>,
     swallow_switcher_up: bool,
     swallow_picker_up: bool,
+    overview_press: Option<CGPoint>,
     drag_mode: Option<DragMode>,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
@@ -119,6 +126,7 @@ impl EventTap {
             picker_active: flags.picker_active,
             swallow_switcher_up: false,
             swallow_picker_up: false,
+            overview_press: None,
             drag_mode: None,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
@@ -262,6 +270,9 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
         if ctx.switcher_open.get() {
             let loc = unsafe { CGEventGetLocation(event) };
             (ctx.on_event)(TapEvent::SwitcherHover(loc));
+        } else if ctx.overview_open.get() {
+            let loc = unsafe { CGEventGetLocation(event) };
+            (ctx.on_event)(TapEvent::OverviewHover(loc));
         } else if ctx.focus_follows_mouse {
             let loc = unsafe { CGEventGetLocation(event) };
             (ctx.on_event)(TapEvent::MouseMoved(loc));
@@ -316,6 +327,49 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
                     return std::ptr::null();
                 }
             }
+            (DragMode::OverviewMove, kCGEventLeftMouseDragged) => {
+                let loc = unsafe { CGEventGetLocation(event) };
+                (ctx.on_event)(TapEvent::OverviewDragUpdate(loc));
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            (DragMode::OverviewMove, kCGEventLeftMouseUp) => {
+                ctx.drag_mode = None;
+                ctx.overview_press = None;
+                (ctx.on_event)(TapEvent::OverviewDragEnd);
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Upgrade a pressed Overview card into a drag once the pointer moves past the drag threshold,
+    // or finalize it as a plain click on mouse-up.
+    if let Some(origin) = ctx.overview_press {
+        match etype {
+            kCGEventLeftMouseDragged => {
+                let loc = unsafe { CGEventGetLocation(event) };
+                let dist = (loc.x - origin.x).hypot(loc.y - origin.y);
+                if dist >= 6.0 {
+                    ctx.drag_mode = Some(DragMode::OverviewMove);
+                    (ctx.on_event)(TapEvent::OverviewDragBegin(origin));
+                    (ctx.on_event)(TapEvent::OverviewDragUpdate(loc));
+                }
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            kCGEventLeftMouseUp => {
+                ctx.overview_press = None;
+                let loc = unsafe { CGEventGetLocation(event) };
+                (ctx.on_event)(TapEvent::OverviewClick(loc));
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
             _ => {}
         }
     }
@@ -323,20 +377,30 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
     let flags = unsafe { CGEventGetFlags(event) };
     let mods = modifiers_from_cg_flags(flags);
 
-    // While Overview is open, intercept plain left clicks (to pick a window) and bare
-    // Escape / Return (to close Overview and focus the selected window).
+    // While Overview is open, intercept plain left press (click or drag-to-reorder), middle click
+    // (close card), and bare Escape / Return (close Overview).
     if ctx.overview_open.get() {
         if etype == kCGEventLeftMouseDown && mods.is_empty() {
             let loc = unsafe { CGEventGetLocation(event) };
-            (ctx.on_event)(TapEvent::OverviewClick(loc));
+            ctx.overview_press = Some(loc);
             if !ctx.listen_only {
                 return std::ptr::null();
+            }
+        } else if etype == kCGEventOtherMouseDown && mods.is_empty() {
+            let btn = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) };
+            if btn == 2 {
+                let loc = unsafe { CGEventGetLocation(event) };
+                (ctx.on_event)(TapEvent::OverviewMiddleClick(loc));
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
             }
         } else if etype == kCGEventKeyDown && mods.is_empty() {
             let keycode =
                 unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
             // 0x35 = Escape, 0x24 = Return
             if keycode == 0x35 || keycode == 0x24 {
+                ctx.overview_press = None;
                 (ctx.on_event)(TapEvent::OverviewClose);
                 if !ctx.listen_only {
                     return std::ptr::null();
