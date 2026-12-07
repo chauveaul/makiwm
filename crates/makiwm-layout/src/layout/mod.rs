@@ -137,6 +137,14 @@ pub struct TabIndicatorPlacement {
     pub is_active_tab: bool,
 }
 
+/// makiwm: drop target hint shown during an interactive window drag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertHintPlacement {
+    pub output_name: String,
+    /// In global logical coordinates.
+    pub rect: Rectangle<f64, Logical>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizingMode {
     Normal,
@@ -2575,6 +2583,22 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
         out
+    }
+
+    // makiwm: the active interactive-move insert hint in global logical coordinates, if any.
+    pub fn insert_hint_placement(&self) -> Option<InsertHintPlacement> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return None;
+        };
+        let mon = self.monitor_for_output(&move_.output)?;
+        let in_output = mon.insert_hint_rect_for(move_.pointer_pos_within_output, move_.is_floating)?;
+        let output_geo = Rectangle::from_size(mon.view_size());
+        in_output.intersection(output_geo)?;
+        let output_loc = mon.output.current_location().to_f64();
+        Some(InsertHintPlacement {
+            output_name: mon.output.name(),
+            rect: Rectangle::new(output_loc + in_output.loc, in_output.size),
+        })
     }
 
     pub fn focus_with_output(&self) -> Option<(&W, &Output)> {

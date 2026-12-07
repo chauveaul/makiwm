@@ -1180,6 +1180,62 @@ impl<W: LayoutElement> Monitor<W> {
         }
     }
 
+    // makiwm: computes the insert hint rectangle in output-local logical coordinates for an
+    // active interactive move at `pointer_pos` without requiring `update_render_elements`.
+    pub(super) fn insert_hint_rect_for(
+        &self,
+        pointer_pos: Point<f64, Logical>,
+        is_floating: bool,
+    ) -> Option<Rectangle<f64, Logical>> {
+        if self.options.layout.insert_hint.off {
+            return None;
+        }
+        let zoom = self.overview_zoom();
+        let (insert_ws, geo) = self.insert_position(pointer_pos);
+        match insert_ws {
+            InsertWorkspace::Existing(ws_id) => {
+                let idx = self.idx_of_ws(ws_id)?;
+                let ws = &self.workspaces[idx];
+                let pos_within_ws = (pointer_pos - geo.loc).downscale(zoom);
+                let position = if is_floating {
+                    InsertPosition::Floating
+                } else {
+                    ws.scrolling_insert_position(pos_within_ws)
+                };
+                let mut area = ws.insert_hint_area(position)?;
+                let scale = ws.scale().fractional_scale();
+                if matches!(position, InsertPosition::NewColumn(_)) {
+                    let unzoomed = geo.downscale(zoom);
+                    area.loc.x = area.loc.x.max(-unzoomed.loc.x - area.size.w / 2.);
+                    area.loc.x = area
+                        .loc
+                        .x
+                        .min(unzoomed.loc.x + unzoomed.size.w - area.size.w / 2.);
+                }
+                area = area.to_physical_precise_round(scale).to_logical(scale);
+                Some(Rectangle::new(
+                    geo.loc + area.loc.upscale(zoom),
+                    area.size.upscale(zoom),
+                ))
+            }
+            InsertWorkspace::NewAt(ws_idx) => {
+                let scale = self.scale.fractional_scale();
+                let gap = self.workspace_gap(zoom);
+                let hint_gap = round_logical_in_physical(scale, gap * 0.1);
+                let hint_height = gap - hint_gap * 2.;
+                let next_ws_geo = self.workspaces_render_geo().nth(ws_idx)?;
+                let hint_width = round_logical_in_physical(scale, next_ws_geo.size.w * 0.75);
+                let hint_x =
+                    round_logical_in_physical(scale, (next_ws_geo.size.w - hint_width) / 2.);
+                let hint_loc = next_ws_geo.loc - Point::from((-hint_x, hint_height + hint_gap));
+                Some(Rectangle::new(
+                    hint_loc,
+                    Size::from((hint_width, hint_height)),
+                ))
+            }
+        }
+    }
+
     pub fn update_config(&mut self, base_options: Rc<Options>) {
         let options =
             Rc::new(Options::clone(&base_options).with_merged_layout(self.layout_config.as_ref()));

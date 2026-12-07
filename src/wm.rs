@@ -1481,4 +1481,33 @@ pub(crate) mod tests {
         h.run(Action::SetColumnDisplay(niri_ipc::ColumnDisplay::Tabbed));
         assert!(h.wm.layout.tab_indicator_placements().is_empty());
     }
+
+    #[test]
+    fn interactive_move_produces_an_insert_hint_placement() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        assert!(h.wm.layout.insert_hint_placement().is_none());
+
+        let out = h.wm.outputs.get("A").unwrap().clone();
+        assert!(h
+            .wm
+            .layout
+            .interactive_move_begin(2, &out, (600.0, 400.0).into()));
+        h.wm
+            .layout
+            .interactive_move_update(&2, (200.0, 400.0).into(), out, (200.0, 400.0).into());
+        h.settle();
+        let hint = h
+            .wm
+            .layout
+            .insert_hint_placement()
+            .expect("dragging a tiled window produces an insert hint");
+        assert_eq!(hint.output_name, "A");
+        assert!(hint.rect.size.w > 0.0 && hint.rect.size.h > 0.0);
+
+        h.wm.layout.interactive_move_end(&2);
+        h.settle();
+        assert!(h.wm.layout.insert_hint_placement().is_none());
+    }
 }

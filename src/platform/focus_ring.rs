@@ -1,194 +1,507 @@
-//! Visual focus-ring overlay drawn with a lightweight transparent, click-through `NSWindow`
-//! backed by a CoreAnimation `CALayer`.
+//! Visual window decorations overlay drawn with one lightweight transparent, click-through
+//! `NSWindow` per display, holding reusable CoreAnimation `CALayer`s keyed by window id.
 //!
-//! Honors `layout { focus-ring { off; width; active-color; active-gradient; } }` and
-//! `window-rule { geometry-corner-radius ... }` from the user's niri KDL config.
+//! Honors:
+//! - `layout { focus-ring { off; width; active-color; active-gradient; urgent-color; ... } }`
+//! - `layout { border { on; width; active-color; inactive-color; urgent-color; ... } }`
+//! - `layout { insert-hint { off; color; gradient; } }` (shown during `Mod+Drag` interactive move)
+//! - `window-rule { geometry-corner-radius ... }`
 
-use niri_config::appearance::{Color, FocusRing};
+use std::collections::{HashMap, HashSet};
+
+use makiwm_layout::InsertHintPlacement;
+use niri_config::appearance::{Border, Color, FocusRing, InsertHint};
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
-};
-use objc2_core_graphics::CGColor;
+use objc2::MainThreadMarker;
+use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_quartz_core::{CALayer, CATransaction};
+use objc2_quartz_core::CALayer;
 
+use super::displays::Display;
 use super::ffi::CGRect;
+use super::panel::{cg_color, local_rect, without_animation, OverlayWindow};
 
-/// Click-through floating rounded-rectangle border tracking the active tiled/floating window.
-pub struct FocusRingOverlay {
-    mtm: MainThreadMarker,
-    window: Retained<NSWindow>,
-    ring_layer: Retained<CALayer>,
-    visible: bool,
-    last_frame: Option<CGRect>,
-    width: f64,
-    corner_radius: f64,
-    color: Color,
-    enabled: bool,
+/// Float slightly above standard windows (level 3 = NSFloatingWindowLevel) so rings, borders,
+/// and insert hints frame windows cleanly without stealing focus or clicks.
+const LEVEL: isize = 3;
+
+/// Per-window geometry and state needed to draw borders and focus rings.
+#[derive(Debug, Clone)]
+pub struct DecoratedWindow {
+    pub id: u64,
+    pub output_name: String,
+    pub rect: CGRect,
+    pub is_active: bool,
+    pub is_floating: bool,
+    pub is_fullscreen: bool,
+    pub is_urgent: bool,
 }
 
-impl FocusRingOverlay {
-    pub fn new(mtm: MainThreadMarker, cfg: &FocusRing, corner_radius: f64) -> Self {
-        let initial = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                initial,
-                NSWindowStyleMask::Borderless,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecorationsStyle {
+    pub focus_ring: FocusRing,
+    pub border: Border,
+    pub insert_hint: InsertHint,
+    pub corner_radius: f64,
+}
 
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
-        window.setHasShadow(false);
-        window.setIgnoresMouseEvents(true);
-        // Float slightly above standard windows (level 3 = NSFloatingWindowLevel) so the ring
-        // frames the active window cleanly without ever stealing focus or clicks.
-        window.setLevel(3);
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        unsafe { window.setReleasedWhenClosed(false) };
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RingKind {
+    Border,
+    FocusRing,
+}
 
-        let content_view = NSView::initWithFrame(NSView::alloc(mtm), initial);
-        content_view.setWantsLayer(true);
+#[derive(Debug, Clone, PartialEq)]
+struct DesiredRing {
+    output_name: String,
+    key: (u64, RingKind),
+    /// Display-local top-left coordinates.
+    local_rect: CGRect,
+    width: f64,
+    radius: f64,
+    color: Color,
+    z: f64,
+}
 
-        let ring_layer = CALayer::new();
-        ring_layer.setBackgroundColor(None);
-        ring_layer.setMasksToBounds(false);
+#[derive(Debug, Clone, PartialEq)]
+struct DesiredHint {
+    output_name: String,
+    /// Display-local top-left coordinates.
+    local_rect: CGRect,
+    radius: f64,
+    color: Color,
+}
 
-        if let Some(root) = content_view.layer() {
-            root.setBackgroundColor(None);
-            root.addSublayer(&ring_layer);
-        }
-        window.setContentView(Some(&content_view));
-        window.orderOut(None);
+struct CachedRing {
+    layer: Retained<CALayer>,
+    rect: CGRect,
+    width: f64,
+    radius: f64,
+    color: Color,
+    z: f64,
+}
 
-        let color = resolve_ring_color(cfg);
-        let overlay = Self {
+struct CachedHint {
+    layer: Retained<CALayer>,
+    rect: CGRect,
+    radius: f64,
+    color: Color,
+}
+
+struct DisplayDecorations {
+    window: OverlayWindow,
+    visible: bool,
+    rings: HashMap<(u64, RingKind), CachedRing>,
+    hint: Option<CachedHint>,
+}
+
+/// Click-through per-display overlay drawing focus rings, window borders, and drag insert hints.
+pub struct DecorationsOverlay {
+    mtm: MainThreadMarker,
+    displays: HashMap<String, DisplayDecorations>,
+    style: DecorationsStyle,
+}
+
+impl DecorationsOverlay {
+    pub fn new(mtm: MainThreadMarker, style: DecorationsStyle) -> Self {
+        Self {
             mtm,
-            window,
-            ring_layer,
-            visible: false,
-            last_frame: None,
-            width: cfg.width.max(1.0),
-            corner_radius: corner_radius.max(0.0),
-            color,
-            enabled: !cfg.off && cfg.width > 0.0,
-        };
-        overlay.apply_style();
-        overlay
-    }
-
-    pub fn update_config(&mut self, cfg: &FocusRing, corner_radius: f64) {
-        self.enabled = !cfg.off && cfg.width > 0.0;
-        self.width = cfg.width.max(1.0);
-        self.corner_radius = corner_radius.max(0.0);
-        self.color = resolve_ring_color(cfg);
-        self.last_frame = None;
-        self.apply_style();
-        if !self.enabled {
-            self.hide();
+            displays: HashMap::new(),
+            style,
         }
     }
 
-    fn apply_style(&self) {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        self.ring_layer.setBorderWidth(self.width);
-        self.ring_layer
-            .setCornerRadius(self.corner_radius + self.width * 0.5);
-        let cg_color = CGColor::new_srgb(
-            self.color.r as f64,
-            self.color.g as f64,
-            self.color.b as f64,
-            self.color.a as f64,
-        );
-        self.ring_layer.setBorderColor(Some(&cg_color));
-        CATransaction::commit();
+    pub fn update_config(&mut self, style: DecorationsStyle) {
+        self.style = style;
     }
 
-    /// Moves and shows the focus ring around `window_rect` (in global CoreGraphics top-left coords),
-    /// or hides it if `window_rect` is `None` or the focus ring is disabled.
-    ///
-    /// The ring is kept inside `bounds` (the window's display), so for a window filling the
-    /// display, such as a fullscreen one, it draws just inside the edges instead of off-screen.
-    pub fn update(&mut self, window_rect: Option<CGRect>, bounds: Option<CGRect>) {
-        if !self.enabled {
-            self.hide();
-            return;
-        }
-        let Some(r) = window_rect else {
-            self.hide();
-            return;
-        };
+    /// Updates focus rings, window borders, and the interactive-move insert hint across all
+    /// displays, reusing existing `CALayer`s and only touching layers whose geometry or style
+    /// actually changed.
+    pub fn update(
+        &mut self,
+        displays: &HashMap<String, Display>,
+        windows: &[DecoratedWindow],
+        insert_hint: Option<&InsertHintPlacement>,
+    ) {
+        let display_frames: HashMap<String, CGRect> = displays
+            .iter()
+            .map(|(k, d)| (k.clone(), d.frame))
+            .collect();
+        let desired_rings = compute_window_decorations(windows, &display_frames, &self.style);
+        let desired_hint = compute_insert_hint(insert_hint, &display_frames, &self.style);
 
-        // Expand outward by ring width so the stroke wraps the outside of the window.
-        let pad = self.width;
-        let mut outer = CGRect::new(
-            r.origin.x - pad,
-            r.origin.y - pad,
-            r.size.width + pad * 2.0,
-            r.size.height + pad * 2.0,
-        );
-        if let Some(b) = bounds {
-            outer = clamp_rect(outer, b);
+        let mut rings_by_output: HashMap<&str, Vec<&DesiredRing>> = HashMap::new();
+        for ring in &desired_rings {
+            rings_by_output
+                .entry(ring.output_name.as_str())
+                .or_default()
+                .push(ring);
         }
 
-        let moved = self.last_frame.is_none_or(|prev| {
-            (prev.origin.x - outer.origin.x).abs() > 0.25
-                || (prev.origin.y - outer.origin.y).abs() > 0.25
-                || (prev.size.width - outer.size.width).abs() > 0.25
-                || (prev.size.height - outer.size.height).abs() > 0.25
-        });
+        // Drop overlays for disconnected displays (Drop hides their NSWindow).
+        self.displays.retain(|name, _| displays.contains_key(name));
 
-        if moved || !self.visible {
-            self.last_frame = Some(outer);
-            let ns_rect = cg_to_ns_rect(self.mtm, outer);
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            self.window.setFrame_display(ns_rect, false);
-            self.ring_layer.setFrame(objc2_core_foundation::CGRect::new(
-                objc2_core_foundation::CGPoint::new(0.0, 0.0),
-                objc2_core_foundation::CGSize::new(outer.size.width, outer.size.height),
-            ));
-            CATransaction::commit();
+        // Hide displays with nothing to draw.
+        for (name, dd) in &mut self.displays {
+            let has_rings = rings_by_output.contains_key(name.as_str());
+            let has_hint = desired_hint
+                .as_ref()
+                .is_some_and(|h| h.output_name == *name);
+            if !has_rings && !has_hint {
+                if dd.visible {
+                    dd.window.hide();
+                    dd.visible = false;
+                }
+                if !dd.rings.is_empty() || dd.hint.is_some() {
+                    without_animation(|| {
+                        for (_, ring) in dd.rings.drain() {
+                            ring.layer.removeFromSuperlayer();
+                        }
+                        if let Some(h) = dd.hint.take() {
+                            h.layer.removeFromSuperlayer();
+                        }
+                    });
+                }
+            }
         }
 
-        if !self.visible {
-            self.window.orderFrontRegardless();
-            self.visible = true;
+        // Collect all outputs that have at least one ring or insert hint.
+        let mut active_outputs: HashSet<&str> = rings_by_output.keys().copied().collect();
+        if let Some(ref h) = desired_hint {
+            active_outputs.insert(h.output_name.as_str());
+        }
+
+        for name in active_outputs {
+            let Some(display) = displays.get(name) else {
+                continue;
+            };
+            let dd = self.displays.entry(name.to_owned()).or_insert_with(|| {
+                DisplayDecorations {
+                    window: OverlayWindow::new(self.mtm, display.frame, LEVEL),
+                    visible: false,
+                    rings: HashMap::new(),
+                    hint: None,
+                }
+            });
+            if dd.window.frame() != display.frame {
+                dd.window.set_frame(display.frame);
+            }
+
+            let want_rings = rings_by_output.get(name).map(Vec::as_slice).unwrap_or(&[]);
+            let want_keys: HashSet<(u64, RingKind)> = want_rings.iter().map(|r| r.key).collect();
+            let want_hint = desired_hint.as_ref().filter(|h| h.output_name == name);
+
+            let stale_keys: Vec<(u64, RingKind)> = dd
+                .rings
+                .keys()
+                .copied()
+                .filter(|k| !want_keys.contains(k))
+                .collect();
+
+            let rings_dirty = !stale_keys.is_empty()
+                || want_rings.iter().any(|r| match dd.rings.get(&r.key) {
+                    None => true,
+                    Some(c) => {
+                        !rects_close(c.rect, r.local_rect)
+                            || (c.width - r.width).abs() > 0.01
+                            || (c.radius - r.radius).abs() > 0.01
+                            || c.color != r.color
+                            || (c.z - r.z).abs() > 0.01
+                    }
+                });
+
+            let hint_dirty = match (&dd.hint, want_hint) {
+                (None, None) => false,
+                (Some(c), Some(w)) => {
+                    !rects_close(c.rect, w.local_rect)
+                        || (c.radius - w.radius).abs() > 0.01
+                        || c.color != w.color
+                }
+                _ => true,
+            };
+
+            if rings_dirty || hint_dirty {
+                without_animation(|| {
+                    for key in stale_keys {
+                        if let Some(old) = dd.rings.remove(&key) {
+                            old.layer.removeFromSuperlayer();
+                        }
+                    }
+
+                    for r in want_rings {
+                        if let Some(c) = dd.rings.get_mut(&r.key) {
+                            if !rects_close(c.rect, r.local_rect) {
+                                c.layer.setFrame(local_rect(
+                                    r.local_rect.origin.x,
+                                    r.local_rect.origin.y,
+                                    r.local_rect.size.width,
+                                    r.local_rect.size.height,
+                                ));
+                                c.rect = r.local_rect;
+                            }
+                            if (c.width - r.width).abs() > 0.01 {
+                                c.layer.setBorderWidth(r.width);
+                                c.width = r.width;
+                            }
+                            if (c.radius - r.radius).abs() > 0.01 {
+                                c.layer.setCornerRadius(r.radius);
+                                c.radius = r.radius;
+                            }
+                            if c.color != r.color {
+                                let col = cg_color(r.color);
+                                c.layer.setBorderColor(Some(&col));
+                                c.color = r.color;
+                            }
+                            if (c.z - r.z).abs() > 0.01 {
+                                c.layer.setZPosition(r.z);
+                                c.z = r.z;
+                            }
+                        } else {
+                            let layer = CALayer::new();
+                            layer.setBackgroundColor(None);
+                            layer.setMasksToBounds(false);
+                            layer.setFrame(local_rect(
+                                r.local_rect.origin.x,
+                                r.local_rect.origin.y,
+                                r.local_rect.size.width,
+                                r.local_rect.size.height,
+                            ));
+                            layer.setBorderWidth(r.width);
+                            layer.setCornerRadius(r.radius);
+                            let col = cg_color(r.color);
+                            layer.setBorderColor(Some(&col));
+                            layer.setZPosition(r.z);
+                            dd.window.root.addSublayer(&layer);
+                            dd.rings.insert(
+                                r.key,
+                                CachedRing {
+                                    layer,
+                                    rect: r.local_rect,
+                                    width: r.width,
+                                    radius: r.radius,
+                                    color: r.color,
+                                    z: r.z,
+                                },
+                            );
+                        }
+                    }
+
+                    match want_hint {
+                        Some(w) => {
+                            if let Some(c) = dd.hint.as_mut() {
+                                if !rects_close(c.rect, w.local_rect) {
+                                    c.layer.setFrame(local_rect(
+                                        w.local_rect.origin.x,
+                                        w.local_rect.origin.y,
+                                        w.local_rect.size.width,
+                                        w.local_rect.size.height,
+                                    ));
+                                    c.rect = w.local_rect;
+                                }
+                                if (c.radius - w.radius).abs() > 0.01 {
+                                    c.layer.setCornerRadius(w.radius);
+                                    c.radius = w.radius;
+                                }
+                                if c.color != w.color {
+                                    let col = cg_color(w.color);
+                                    c.layer.setBackgroundColor(Some(&col));
+                                    c.color = w.color;
+                                }
+                            } else {
+                                let layer = CALayer::new();
+                                layer.setFrame(local_rect(
+                                    w.local_rect.origin.x,
+                                    w.local_rect.origin.y,
+                                    w.local_rect.size.width,
+                                    w.local_rect.size.height,
+                                ));
+                                layer.setCornerRadius(w.radius);
+                                let col = cg_color(w.color);
+                                layer.setBackgroundColor(Some(&col));
+                                layer.setZPosition(-1.0);
+                                dd.window.root.addSublayer(&layer);
+                                dd.hint = Some(CachedHint {
+                                    layer,
+                                    rect: w.local_rect,
+                                    radius: w.radius,
+                                    color: w.color,
+                                });
+                            }
+                        }
+                        None => {
+                            if let Some(old) = dd.hint.take() {
+                                old.layer.removeFromSuperlayer();
+                            }
+                        }
+                    }
+                });
+            }
+
+            if !dd.visible {
+                dd.window.show();
+                dd.visible = true;
+            }
         }
     }
 
     pub fn hide(&mut self) {
-        if self.visible {
-            self.window.orderOut(None);
-            self.visible = false;
-            self.last_frame = None;
+        for dd in self.displays.values_mut() {
+            if dd.visible {
+                dd.window.hide();
+                dd.visible = false;
+            }
         }
     }
 }
 
-impl Drop for FocusRingOverlay {
-    fn drop(&mut self) {
-        self.window.orderOut(None);
+fn compute_window_decorations(
+    windows: &[DecoratedWindow],
+    display_frames: &HashMap<String, CGRect>,
+    style: &DecorationsStyle,
+) -> Vec<DesiredRing> {
+    let mut out = Vec::new();
+    let corner_radius = style.corner_radius.max(0.0);
+    let border_on = !style.border.off && style.border.width > 0.0;
+    let ring_on = !style.focus_ring.off && style.focus_ring.width > 0.0;
+
+    for w in windows {
+        let Some(&bounds) = display_frames.get(&w.output_name) else {
+            continue;
+        };
+        let draw_border = border_on && !w.is_fullscreen;
+        if draw_border {
+            let bw = style.border.width;
+            let outer = clamp_rect(expand_rect(w.rect, bw), bounds);
+            let local = to_local(outer, bounds);
+            let color = resolve_border_color(&style.border, w.is_active, w.is_urgent);
+            let z = if w.is_active {
+                2.0
+            } else if w.is_floating {
+                1.0
+            } else {
+                0.0
+            };
+            out.push(DesiredRing {
+                output_name: w.output_name.clone(),
+                key: (w.id, RingKind::Border),
+                local_rect: local,
+                width: bw,
+                radius: corner_radius + bw * 0.5,
+                color,
+                z,
+            });
+        }
+
+        // Focus ring frames the active window (and urgent inactive windows, matching niri).
+        let draw_ring = ring_on && (w.is_active || w.is_urgent);
+        if draw_ring {
+            let rw = style.focus_ring.width;
+            let outer_pad = rw + if draw_border { style.border.width } else { 0.0 };
+            let outer = clamp_rect(expand_rect(w.rect, outer_pad), bounds);
+            let local = to_local(outer, bounds);
+            let color = resolve_ring_color(&style.focus_ring, w.is_active, w.is_urgent);
+            let z = if w.is_active { 3.0 } else { 1.5 };
+            out.push(DesiredRing {
+                output_name: w.output_name.clone(),
+                key: (w.id, RingKind::FocusRing),
+                local_rect: local,
+                width: rw,
+                radius: corner_radius + outer_pad * 0.5,
+                color,
+                z,
+            });
+        }
+    }
+
+    out
+}
+
+fn compute_insert_hint(
+    hint: Option<&InsertHintPlacement>,
+    display_frames: &HashMap<String, CGRect>,
+    style: &DecorationsStyle,
+) -> Option<DesiredHint> {
+    if style.insert_hint.off {
+        return None;
+    }
+    let hint = hint?;
+    let &bounds = display_frames.get(&hint.output_name)?;
+    let global = CGRect::new(
+        hint.rect.loc.x,
+        hint.rect.loc.y,
+        hint.rect.size.w.max(1.0),
+        hint.rect.size.h.max(1.0),
+    );
+    let clamped = clamp_rect(global, bounds);
+    let color = style
+        .insert_hint
+        .gradient
+        .map(|g| g.from)
+        .unwrap_or(style.insert_hint.color);
+    Some(DesiredHint {
+        output_name: hint.output_name.clone(),
+        local_rect: to_local(clamped, bounds),
+        radius: style.corner_radius.max(0.0),
+        color,
+    })
+}
+
+fn resolve_ring_color(cfg: &FocusRing, is_active: bool, is_urgent: bool) -> Color {
+    if is_urgent {
+        cfg.urgent_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.urgent_color)
+    } else if is_active {
+        cfg.active_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.active_color)
+    } else {
+        cfg.inactive_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.inactive_color)
     }
 }
 
-fn resolve_ring_color(cfg: &FocusRing) -> Color {
-    if let Some(grad) = cfg.active_gradient {
-        grad.from
+fn resolve_border_color(cfg: &Border, is_active: bool, is_urgent: bool) -> Color {
+    if is_urgent {
+        cfg.urgent_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.urgent_color)
+    } else if is_active {
+        cfg.active_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.active_color)
     } else {
-        cfg.active_color
+        cfg.inactive_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.inactive_color)
     }
+}
+
+fn expand_rect(r: CGRect, pad: f64) -> CGRect {
+    CGRect::new(
+        r.origin.x - pad,
+        r.origin.y - pad,
+        r.size.width + pad * 2.0,
+        r.size.height + pad * 2.0,
+    )
+}
+
+fn to_local(r: CGRect, bounds: CGRect) -> CGRect {
+    CGRect::new(
+        r.origin.x - bounds.origin.x,
+        r.origin.y - bounds.origin.y,
+        r.size.width,
+        r.size.height,
+    )
+}
+
+fn rects_close(a: CGRect, b: CGRect) -> bool {
+    (a.origin.x - b.origin.x).abs() <= 0.25
+        && (a.origin.y - b.origin.y).abs() <= 0.25
+        && (a.size.width - b.size.width).abs() <= 0.25
+        && (a.size.height - b.size.height).abs() <= 0.25
 }
 
 /// Converts a CoreGraphics global top-left `CGRect` into Cocoa bottom-left `NSRect`.
@@ -220,6 +533,34 @@ fn clamp_rect(r: CGRect, bounds: CGRect) -> CGRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makiwm_layout::geometry::Rectangle;
+    use niri_config::Config;
+
+    fn displays_a() -> HashMap<String, CGRect> {
+        HashMap::from([("A".to_string(), CGRect::new(0.0, 0.0, 1000.0, 800.0))])
+    }
+
+    fn style_from(kdl: &str) -> DecorationsStyle {
+        let cfg = Config::parse_mem(kdl).expect("test config parses");
+        DecorationsStyle {
+            focus_ring: cfg.layout.focus_ring,
+            border: cfg.layout.border,
+            insert_hint: cfg.layout.insert_hint,
+            corner_radius: 8.0,
+        }
+    }
+
+    fn win(id: u64, x: f64, is_active: bool, is_urgent: bool) -> DecoratedWindow {
+        DecoratedWindow {
+            id,
+            output_name: "A".to_string(),
+            rect: CGRect::new(x, 100.0, 400.0, 600.0),
+            is_active,
+            is_floating: false,
+            is_fullscreen: false,
+            is_urgent,
+        }
+    }
 
     #[test]
     fn clamps_ring_to_display() {
@@ -238,5 +579,76 @@ mod tests {
             (96.0, 208.0),
             "rings inside are untouched"
         );
+    }
+
+    #[test]
+    fn borders_frame_every_visible_window_with_active_inactive_and_urgent_colors() {
+        let style = style_from(
+            r##"
+            layout {
+                focus-ring { off; }
+                border {
+                    on
+                    width 3
+                    active-color "#00ff00"
+                    inactive-color "#555555"
+                    urgent-color "#ff0000"
+                }
+            }
+            "##,
+        );
+        let wins = vec![
+            win(1, 20.0, true, false),
+            win(2, 440.0, false, false),
+            win(3, 500.0, false, true),
+        ];
+        let rings = compute_window_decorations(&wins, &displays_a(), &style);
+        assert_eq!(rings.len(), 3);
+        assert_eq!(rings[0].color, style.border.active_color);
+        assert_eq!(rings[1].color, style.border.inactive_color);
+        assert_eq!(rings[2].color, style.border.urgent_color);
+        assert_eq!(rings[0].width, 3.0);
+    }
+
+    #[test]
+    fn focus_ring_wraps_outside_border_when_both_are_on() {
+        let style = style_from(
+            r##"
+            layout {
+                focus-ring { width 4; }
+                border { on; width 2; }
+            }
+            "##,
+        );
+        let wins = vec![win(1, 100.0, true, false), win(2, 520.0, false, false)];
+        let rings = compute_window_decorations(&wins, &displays_a(), &style);
+        // Active window gets both border (pad=2) and focus ring (pad=6); inactive gets border only.
+        assert_eq!(rings.len(), 3);
+        let border = rings
+            .iter()
+            .find(|r| r.key == (1, RingKind::Border))
+            .unwrap();
+        let ring = rings
+            .iter()
+            .find(|r| r.key == (1, RingKind::FocusRing))
+            .unwrap();
+        assert_eq!(border.local_rect.origin.x, 98.0);
+        assert_eq!(ring.local_rect.origin.x, 94.0);
+    }
+
+    #[test]
+    fn insert_hint_clamps_to_display_and_respects_off() {
+        let hint = InsertHintPlacement {
+            output_name: "A".to_string(),
+            rect: Rectangle::new((-10.0, 20.0).into(), (40.0, 760.0).into()),
+        };
+        let on_style = style_from("");
+        let drawn = compute_insert_hint(Some(&hint), &displays_a(), &on_style).unwrap();
+        assert_eq!(drawn.local_rect.origin.x, 0.0);
+        assert_eq!(drawn.local_rect.size.width, 30.0);
+        assert_eq!(drawn.color, on_style.insert_hint.color);
+
+        let off_style = style_from("layout { insert-hint { off; }; }");
+        assert!(compute_insert_hint(Some(&hint), &displays_a(), &off_style).is_none());
     }
 }

@@ -35,7 +35,7 @@ use crate::platform::displays::{self, Display};
 use crate::platform::event_tap::{EventTap, TapEvent};
 use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
-use crate::platform::focus_ring::FocusRingOverlay;
+use crate::platform::focus_ring::{DecoratedWindow, DecorationsOverlay, DecorationsStyle};
 use crate::platform::gestures::{GestureEvent, TrackpadGestures};
 use crate::platform::hotkey_overlay::HotkeyOverlay;
 use crate::platform::keymap::BindMatcher;
@@ -432,8 +432,8 @@ struct DaemonState {
     watcher: Option<WindowWatcher>,
     /// Global CGEventTap (stored on state so it can hot-attach as soon as permissions are granted).
     event_tap: Option<EventTap>,
-    /// Visual focus ring overlay (None in dry-run).
-    focus_ring: Option<FocusRingOverlay>,
+    /// Visual focus ring, window borders, and drag insert hint overlay (None in dry-run).
+    focus_ring: Option<DecorationsOverlay>,
     /// Tab indicators for tabbed columns (None in dry-run).
     tab_indicator: Option<TabIndicatorOverlay>,
     /// Interactive live Overview overlay (None in dry-run).
@@ -530,10 +530,14 @@ impl DaemonState {
                 .map(|g| g.from)
                 .unwrap_or(config.layout.focus_ring.active_color);
             (
-                Some(FocusRingOverlay::new(
+                Some(DecorationsOverlay::new(
                     mtm,
-                    &config.layout.focus_ring,
-                    corner_radius,
+                    DecorationsStyle {
+                        focus_ring: config.layout.focus_ring,
+                        border: config.layout.border,
+                        insert_hint: config.layout.insert_hint,
+                        corner_radius,
+                    },
                 )),
                 Some(TabIndicatorOverlay::new(mtm)),
                 Some(OverviewOverlay::new(
@@ -956,24 +960,38 @@ impl DaemonState {
             return;
         };
         // A window in macOS native fullscreen (e.g. a video the user made fullscreen in the
-        // browser) gets no ring. makiwm's own `fullscreen-window` keeps it.
+        // browser) gets no ring/borders. makiwm's own `fullscreen-window` keeps the ring.
         if self.native_fullscreen_focused {
-            fr.update(None, None);
+            fr.hide();
             return;
         }
-        let active = placements.iter().find(|p| p.is_active && p.visible);
-        let active_rect = active.map(|p| {
-            CGRect::new(
-                p.rect.loc.x,
-                p.rect.loc.y,
-                p.rect.size.w.max(1.0),
-                p.rect.size.h.max(1.0),
-            )
-        });
-        let bounds = active
-            .and_then(|p| self.displays.get(&p.output_name))
-            .map(|d| d.frame);
-        fr.update(active_rect, bounds);
+        let windows: Vec<DecoratedWindow> = placements
+            .iter()
+            .filter(|p| p.visible && !self.other_space_windows.contains(&p.id))
+            .map(|p| {
+                let is_urgent = self
+                    .wm
+                    .layout
+                    .find_window_and_output(&p.id)
+                    .is_some_and(|(w, _)| w.is_urgent());
+                DecoratedWindow {
+                    id: p.id,
+                    output_name: p.output_name.clone(),
+                    rect: CGRect::new(
+                        p.rect.loc.x,
+                        p.rect.loc.y,
+                        p.rect.size.w.max(1.0),
+                        p.rect.size.h.max(1.0),
+                    ),
+                    is_active: p.is_active,
+                    is_floating: p.is_floating,
+                    is_fullscreen: p.is_fullscreen,
+                    is_urgent,
+                }
+            })
+            .collect();
+        let insert_hint = self.wm.layout.insert_hint_placement();
+        fr.update(&self.displays, &windows, insert_hint.as_ref());
     }
 
     fn update_tab_indicators(&mut self) {
@@ -1694,7 +1712,12 @@ impl DaemonState {
         self.wm.apply_config(&cfg, self.layout_sa_active);
         let corner_radius = resolve_corner_radius(&cfg);
         if let Some(ref mut fr) = self.focus_ring {
-            fr.update_config(&cfg.layout.focus_ring, corner_radius);
+            fr.update_config(DecorationsStyle {
+                focus_ring: cfg.layout.focus_ring,
+                border: cfg.layout.border,
+                insert_hint: cfg.layout.insert_hint,
+                corner_radius,
+            });
         }
         if let Some(ref mut ov) = self.overview {
             let ring_color = cfg
