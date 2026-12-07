@@ -131,16 +131,17 @@ impl AxElement {
         unsafe { AxElement::from_get(v.as_CFTypeRef()) }
     }
 
-    pub fn elements(&self, name: &'static str) -> Vec<AxElement> {
-        let Ok(v) = self.copy_attr(name) else {
-            return Vec::new();
-        };
+    /// The elements of an array attribute. An error means the request failed (e.g. the app
+    /// didn't answer), which callers may want to tell apart from an empty list.
+    pub fn try_elements(&self, name: &'static str) -> Result<Vec<AxElement>, AXError> {
+        let v = self.copy_attr(name)?;
         let Some(arr) = v.downcast::<CFArray>() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        arr.iter()
+        Ok(arr
+            .iter()
             .filter_map(|item| unsafe { AxElement::from_get(*item as AXUIElementRef) })
-            .collect()
+            .collect())
     }
 
     fn ax_value<T: Default>(&self, name: &'static str, ty: u32) -> Option<T> {
@@ -215,10 +216,6 @@ impl AxElement {
 
     pub fn title(&self) -> Option<String> {
         self.string("AXTitle")
-    }
-
-    pub fn windows(&self) -> Vec<AxElement> {
-        self.elements("AXWindows")
     }
 
     pub fn focused_window(&self) -> Option<AxElement> {

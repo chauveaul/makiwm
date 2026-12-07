@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 
@@ -125,10 +126,31 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
 }
 
 /// Enumerates manageable windows for a single application PID.
+/// How long to wait for an app's answer while setting it up. An app that doesn't answer
+/// accessibility requests (busy or hung) otherwise holds up each call for the system default
+/// (1.5 s or more), and there are a dozen calls per app.
+const SETUP_TIMEOUT: f32 = 0.25;
+
+/// First wait before retrying an app that didn't answer; doubles up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Timeout of the single call that checks whether an app answers again before retrying it,
+/// so a still-hung app costs the main thread at most this long per retry.
+const PROBE_TIMEOUT: f32 = 0.1;
+
 pub fn enumerate_app_windows(pid: pid_t, app_id: &str, app_name: &str) -> Vec<DiscoveredWindow> {
     let app_el = AxElement::application(pid);
+    app_el.set_timeout(SETUP_TIMEOUT);
     let mut out = Vec::new();
-    let mut windows = app_el.windows();
+    let mut windows = match app_el.try_elements("AXWindows") {
+        Ok(windows) => windows,
+        Err(err) if err == kAXErrorCannotComplete => {
+            tracing::debug!("{app_name} (pid {pid}) didn't answer for its windows");
+            return out;
+        }
+        Err(_) => Vec::new(),
+    };
     if windows.is_empty() {
         // Some apps (Discord's Electron build) leave AXWindows empty but still expose their
         // window as the main or focused window.
@@ -383,6 +405,8 @@ impl Drop for AppObserver {
 pub struct WindowWatcher {
     sender: Rc<dyn Fn(WindowEvent)>,
     app_observers: HashMap<pid_t, AppObserver>,
+    /// Apps that didn't answer when we tried to observe them: when to retry, and the wait after.
+    unresponsive: HashMap<pid_t, (Instant, Duration)>,
     ws_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     default_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
@@ -393,6 +417,7 @@ impl WindowWatcher {
         let mut watcher = Self {
             sender,
             app_observers: HashMap::new(),
+            unresponsive: HashMap::new(),
             ws_tokens: Vec::new(),
             default_tokens: Vec::new(),
         };
@@ -492,23 +517,27 @@ impl WindowWatcher {
         }
     }
 
-    pub fn watch_app(&mut self, pid: pid_t) {
+    /// Starts observing an app's windows. Returns false if the app didn't answer; it's then
+    /// retried by [`Self::retry_unresponsive`].
+    pub fn watch_app(&mut self, pid: pid_t) -> bool {
         if self.app_observers.contains_key(&pid) || pid <= 0 || pid == std::process::id() as pid_t {
-            return;
+            return true;
         }
         let mut observer: AXObserverRef = ptr::null();
         let err = unsafe { AXObserverCreate(pid, ax_observer_callback, &mut observer) };
         if err != kAXErrorSuccess || observer.is_null() {
             tracing::debug!("AXObserverCreate failed for pid {pid}: err={err}");
-            return;
+            return true;
         }
 
         let app_el = AxElement::application(pid);
+        app_el.set_timeout(SETUP_TIMEOUT);
         let ctx = Box::into_raw(Box::new(AxCallbackState {
             pid,
             sender: Rc::clone(&self.sender),
         }));
 
+        let mut timed_out = 0;
         unsafe {
             for &notif in APP_NOTIFICATIONS {
                 let cf = ax::attr(notif);
@@ -518,10 +547,36 @@ impl WindowWatcher {
                     cf.as_concrete_TypeRef(),
                     ctx as *mut c_void,
                 );
-                if e != kAXErrorSuccess && e != kAXErrorNotificationAlreadyRegistered {
+                if e == kAXErrorCannotComplete {
+                    timed_out += 1;
+                    if timed_out == 2 {
+                        // Not answering: don't wait out the remaining notifications.
+                        break;
+                    }
+                } else if e != kAXErrorSuccess && e != kAXErrorNotificationAlreadyRegistered {
                     tracing::trace!("AXObserverAddNotification({notif}) pid={pid}: err={e}");
                 }
             }
+        }
+        if timed_out > 0 {
+            unsafe {
+                drop(Box::from_raw(ctx));
+                CFRelease(observer);
+            }
+            let wait = self
+                .unresponsive
+                .get(&pid)
+                .map_or(RETRY_FIRST, |&(_, last)| (last * 2).min(RETRY_MAX));
+            tracing::debug!(
+                "pid {pid} isn't answering accessibility requests; retrying in {wait:?}"
+            );
+            self.unresponsive.insert(pid, (Instant::now() + wait, wait));
+            return false;
+        }
+        self.unresponsive.remove(&pid);
+        // Back to the default timeout for everything else done with this element.
+        app_el.set_timeout(0.0);
+        unsafe {
             let src = AXObserverGetRunLoopSource(observer);
             if !src.is_null() {
                 CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
@@ -536,9 +591,43 @@ impl WindowWatcher {
                 ctx,
             },
         );
+        true
+    }
+
+    /// Retries the apps that didn't answer earlier and are due. Returns the ones now watched,
+    /// so their windows can be adopted.
+    pub fn retry_unresponsive(&mut self) -> Vec<pid_t> {
+        let now = Instant::now();
+        let due: Vec<pid_t> = self
+            .unresponsive
+            .iter()
+            .filter(|(_, &(at, _))| at <= now)
+            .map(|(&pid, _)| pid)
+            .collect();
+        let mut ready = Vec::new();
+        for pid in due {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                self.unresponsive.remove(&pid);
+                continue;
+            }
+            let app_el = AxElement::application(pid);
+            app_el.set_timeout(PROBE_TIMEOUT);
+            if app_el.copy_attr("AXRole") == Err(kAXErrorCannotComplete) {
+                let wait = self.unresponsive[&pid].1;
+                let wait = (wait * 2).min(RETRY_MAX);
+                self.unresponsive.insert(pid, (now + wait, wait));
+                continue;
+            }
+            if self.watch_app(pid) {
+                tracing::info!("pid {pid} answers accessibility requests again; watching it");
+                ready.push(pid);
+            }
+        }
+        ready
     }
 
     pub fn unwatch_app(&mut self, pid: pid_t) {
+        self.unresponsive.remove(&pid);
         self.app_observers.remove(&pid);
     }
 }

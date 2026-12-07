@@ -1015,13 +1015,7 @@ impl DaemonState {
                 if let Some(ref mut watcher) = self.watcher {
                     watcher.watch_app(pid);
                 }
-                let (app_id, app_name) = windows::app_info_for_pid(pid);
-                for w in windows::enumerate_app_windows(pid, &app_id, &app_name) {
-                    if !w.is_minimized && !w.is_native_fullscreen {
-                        self.add_discovered_window(w, false);
-                    }
-                }
-                self.commit_and_sync(false);
+                self.adopt_app_windows(pid);
             }
             WindowEvent::AppTerminated(pid) => {
                 if let Some(ref mut watcher) = self.watcher {
@@ -1796,6 +1790,16 @@ impl DaemonState {
         }
 
         if self.ax_ready && self.last_vanished_check.elapsed() >= Duration::from_secs(2) {
+            // Apps that didn't answer when we first tried to observe them.
+            let ready = self
+                .watcher
+                .as_mut()
+                .map(|w| w.retry_unresponsive())
+                .unwrap_or_default();
+            for pid in ready {
+                self.adopt_app_windows(pid);
+            }
+
             self.last_vanished_check = Instant::now();
             self.remove_vanished_windows();
         }
@@ -1809,6 +1813,16 @@ impl DaemonState {
         if self.wm.layout.are_animations_ongoing(None) {
             self.commit_and_sync(false);
         }
+    }
+
+    fn adopt_app_windows(&mut self, pid: pid_t) {
+        let (app_id, app_name) = windows::app_info_for_pid(pid);
+        for w in windows::enumerate_app_windows(pid, &app_id, &app_name) {
+            if !w.is_minimized && !w.is_native_fullscreen {
+                self.add_discovered_window(w, false);
+            }
+        }
+        self.commit_and_sync(false);
     }
 
     /// Saves the layout for the next start, if it changed since the last save. Skipped while
@@ -2138,6 +2152,7 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
 /// Runs the live `makiwm` daemon on the main `CFRunLoop`.
 pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>) -> Result<()> {
     let mtm = MainThreadMarker::new().expect("makiwm must run on the main thread");
+    let started = Instant::now();
     crate::platform::init_app(mtm);
 
     if !ax::is_trusted(false) {
@@ -2230,7 +2245,10 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
 
     // 5. Run startup commands and enter CFRunLoop.
     state.borrow().spawn_startup_commands();
-    tracing::info!("makiwm running (animation target: {fps:.0} fps)");
+    tracing::info!(
+        "makiwm running after {} ms (animation target: {fps:.0} fps)",
+        started.elapsed().as_millis()
+    );
     crate::platform::run_loop();
 
     Ok(())
