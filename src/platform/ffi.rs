@@ -137,6 +137,7 @@ pub const kCGHeadInsertEventTap: u32 = 0;
 pub const kCGEventTapOptionDefault: u32 = 0;
 pub const kCGEventTapOptionListenOnly: u32 = 1;
 
+pub const kCGWindowListOptionAll: u32 = 0;
 pub const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
 pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
 pub const kCGNullWindowID: u32 = 0;

@@ -372,6 +372,10 @@ struct DaemonState {
     last_config_poll: Instant,
     /// Last SA reprobe timestamp (when SA is enabled in config but not yet loaded).
     last_sa_poll: Instant,
+    /// Last check for managed windows that vanished without a destroyed notification.
+    last_vanished_check: Instant,
+    /// Managed windows missing from the window server at the last check.
+    missing_windows: HashSet<u64>,
     /// Whether Accessibility permission was granted and initial window discovery ran.
     ax_ready: bool,
     /// Active Mod+Drag interactive move or resize.
@@ -474,6 +478,8 @@ impl DaemonState {
             ignore_focus_until: Instant::now(),
             last_config_poll: Instant::now(),
             last_sa_poll: Instant::now(),
+            last_vanished_check: Instant::now(),
+            missing_windows: HashSet::new(),
             ax_ready: ax::is_trusted(false),
             active_drag: None,
             ipc_server: None,
@@ -592,6 +598,12 @@ impl DaemonState {
         let id = w.wid as u64;
         if self.wm.layout.has_window(&id) {
             return;
+        }
+        // Windows can arrive through app activation for processes we never saw launch (agents
+        // don't post NSWorkspace launch notifications). Without an observer we'd never hear that
+        // such a window closed. `watch_app` does nothing if the app is already watched.
+        if let Some(ref mut watcher) = self.watcher {
+            watcher.watch_app(w.pid);
         }
         let mac_win = MacWindow::from_discovered(w, &self.config, is_at_startup);
         let rules = mac_win.rules().clone();
@@ -1746,6 +1758,11 @@ impl DaemonState {
             }
         }
 
+        if self.ax_ready && self.last_vanished_check.elapsed() >= Duration::from_secs(2) {
+            self.last_vanished_check = Instant::now();
+            self.remove_vanished_windows();
+        }
+
         // Apply debounced focus stamps, and show the switcher once its open delay has passed.
         self.wm.track_focus(&self.config, Instant::now());
         if self.wm.switcher.is_some() {
@@ -1755,6 +1772,49 @@ impl DaemonState {
         if self.wm.layout.are_animations_ongoing(None) {
             self.commit_and_sync(false);
         }
+    }
+
+    /// Removes managed windows the window server no longer has. Closing normally reaches us as
+    /// an AX destroyed notification, but some processes close windows or exit without one,
+    /// which leaves an empty column that can still take focus. A window has to be missing on two
+    /// checks in a row, so one that is still being set up can't be dropped by a race.
+    fn remove_vanished_windows(&mut self) {
+        let Some(existing) = windows::existing_window_ids() else {
+            return;
+        };
+        let previously_missing = std::mem::take(&mut self.missing_windows);
+        let mut gone = Vec::new();
+        self.wm.layout.with_windows(|w, _, _, _| {
+            if existing.contains(&w.wid) {
+                return;
+            }
+            if previously_missing.contains(&w.id) {
+                gone.push((w.id, w.pid, w.app_id.clone(), w.title.clone()));
+            } else {
+                self.missing_windows.insert(w.id);
+            }
+        });
+        if gone.is_empty() {
+            return;
+        }
+        for (id, pid, app_id, title) in gone {
+            tracing::info!("removing window {id} ({app_id} {title:?}): it no longer exists");
+            self.mover.forget_window(id as CGWindowID);
+            self.wm.remove_window(id);
+            if self.last_focused_wid == Some(id) {
+                self.last_focused_wid = None;
+            }
+            // The app may have exited without a termination notification.
+            if unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                if let Some(ref mut watcher) = self.watcher {
+                    watcher.unwatch_app(pid);
+                }
+                self.mover.remove_app(pid);
+            }
+        }
+        self.commit_and_sync(true);
     }
 
     /// Shows, redraws or hides the switcher and hotkey overlays to match `wm`, and tells the

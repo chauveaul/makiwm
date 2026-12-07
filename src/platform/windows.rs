@@ -4,7 +4,7 @@
 //! `AXObserver`s to the main `CFRunLoop`, and watches `NSWorkspace` notifications for app launch,
 //! termination, activation, hiding, and screen parameter changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
@@ -137,6 +137,42 @@ pub fn enumerate_app_windows(pid: pid_t, app_id: &str, app_name: &str) -> Vec<Di
 }
 
 /// Inspects a single AX window element and classifies it.
+/// System authentication prompts: Touch ID (coreautha) and password/keychain dialogs. They're
+/// short-lived modals that macOS positions itself, so tiling one only squeezes it into a column.
+/// Their processes also close windows (or exit) without the usual notifications, which used to
+/// leave an empty column behind.
+const SYSTEM_PROMPT_APP_IDS: &[&str] = &[
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.SecurityAgent",
+];
+
+/// Ids of every window the window server knows about, on any Space and on or off screen.
+/// `None` if the query fails or returns nothing, so a failure is never read as "all closed".
+pub fn existing_window_ids() -> Option<HashSet<CGWindowID>> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID) };
+    if raw.is_null() {
+        return None;
+    }
+    let list: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let key = CFString::from_static_string("kCGWindowNumber");
+    let ids: HashSet<CGWindowID> = list
+        .iter()
+        .filter_map(|info| {
+            info.find(&key)?
+                .downcast::<CFNumber>()?
+                .to_i64()
+                .map(|n| n as CGWindowID)
+        })
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
 pub fn inspect_window(
     pid: pid_t,
     app_id: &str,
@@ -144,6 +180,9 @@ pub fn inspect_window(
     element: AxElement,
 ) -> Option<DiscoveredWindow> {
     if pid == std::process::id() as pid_t {
+        return None;
+    }
+    if SYSTEM_PROMPT_APP_IDS.contains(&app_id) {
         return None;
     }
     let kind = ax::classify(&element);
@@ -509,4 +548,27 @@ unsafe fn ax_notification(
     };
 
     (state.sender)(ev);
+}
+
+#[cfg(test)]
+mod tests {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+
+    use super::*;
+
+    /// Needs a logged-in GUI session, so it doesn't run in CI: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn existing_window_ids_includes_on_screen_windows() {
+        let all = existing_window_ids().expect("window server query failed");
+        let on_screen = unsafe {
+            CFArray::<CFType>::wrap_under_create_rule(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly,
+                kCGNullWindowID,
+            ))
+        };
+        assert!(!on_screen.is_empty());
+        assert!(all.len() >= on_screen.len() as usize);
+    }
 }
