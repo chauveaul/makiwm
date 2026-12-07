@@ -1728,6 +1728,17 @@ impl DaemonState {
         self.drain_ipc();
         self.drain_gestures();
 
+        // Thumbnails captured in the background since the last frame.
+        if let Some(ov) = self.overview.as_mut().filter(|ov| ov.is_open()) {
+            ov.poll_thumbnails();
+        }
+        if let Some(overlay) = &mut self.switcher_overlay {
+            if overlay.poll_thumbnails() && self.switcher_drawn.is_some() {
+                self.switcher_drawn = None;
+                self.sync_overlays();
+            }
+        }
+
         // The scripting addition can attach or detach while makiwm runs, which changes how
         // workspace switches should look.
         if self.sa.is_active() != self.layout_sa_active {

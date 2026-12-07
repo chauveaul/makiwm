@@ -1,7 +1,7 @@
 //! Interactive live Overview overlay (`Mod+O`).
 //!
-//! When Overview opens, captures window thumbnails synchronously (see `capture_thumbnails`),
-//! displays a full-screen dimmed backdrop `NSWindow` per monitor
+//! When Overview opens, starts capturing window thumbnails in the background (see
+//! `thumbnails`), displays a full-screen dimmed backdrop `NSWindow` per monitor
 //! (matching niri's `overview { backdrop-color ... }`), and renders every window at its exact
 //! zoomed `WindowPlacement` coordinates from `makiwm-layout`.
 //!
@@ -10,10 +10,7 @@
 //! closes Overview.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 
-use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
-use core_foundation_sys::base::{CFRelease, CFRetain};
 use makiwm_layout::WindowPlacement;
 use niri_config::appearance::Color;
 use objc2::rc::Retained;
@@ -27,19 +24,9 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use super::displays::Display;
-use super::ffi::{skylight, CGPoint, CGRect, CGWindowID};
+use super::ffi::{CGPoint, CGRect};
 use super::focus_ring::cg_to_ns_rect;
-
-/// Retained raw `CGImageRef` captured for a window thumbnail.
-pub(super) struct CapturedImage(pub(super) *const c_void);
-
-impl Drop for CapturedImage {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CFRelease(self.0) };
-        }
-    }
-}
+use super::thumbnails::{CapturedImage, ThumbnailCapturer};
 
 struct OutputBackdrop {
     frame: CGRect,
@@ -64,6 +51,7 @@ pub struct OverviewOverlay {
     corner_radius: f64,
     backdrops: HashMap<String, OutputBackdrop>,
     thumbnails: HashMap<u64, CapturedImage>,
+    capturer: ThumbnailCapturer,
     /// Last rendered cards in global CG coordinates for click hit-testing.
     hit_cards: Vec<(u64, CGRect)>,
 }
@@ -85,6 +73,7 @@ impl OverviewOverlay {
             corner_radius: corner_radius.max(4.0),
             backdrops: HashMap::new(),
             thumbnails: HashMap::new(),
+            capturer: ThumbnailCapturer::new(),
             hit_cards: Vec::new(),
         }
     }
@@ -106,9 +95,9 @@ impl OverviewOverlay {
         self.open
     }
 
-    /// Captures live window thumbnails and shows per-monitor overview backdrop windows.
+    /// Starts capturing window thumbnails and shows per-monitor overview backdrop windows.
     pub fn open(&mut self, displays: &[Display], window_ids: &[u64]) {
-        self.thumbnails = capture_thumbnails(window_ids);
+        self.capturer.request(window_ids.iter().copied());
         self.ensure_backdrops(displays);
 
         let bg = CGColor::new_srgb(
@@ -185,12 +174,7 @@ impl OverviewOverlay {
                 image.setMasksToBounds(true);
                 image.setGeometryFlipped(false);
                 if let Some(cap) = self.thumbnails.get(&p.id) {
-                    if !cap.0.is_null() {
-                        unsafe {
-                            let obj = &*(cap.0 as *const AnyObject);
-                            image.setContents(Some(obj));
-                        }
-                    }
+                    set_image(&image, cap);
                 }
                 container.addSublayer(&image);
 
@@ -250,6 +234,25 @@ impl OverviewOverlay {
         CATransaction::commit();
     }
 
+    /// Shows thumbnails captured since the last call on their cards.
+    pub fn poll_thumbnails(&mut self) {
+        let new = self.capturer.poll();
+        if new.is_empty() {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        for (id, img) in new {
+            for bd in self.backdrops.values() {
+                if let Some(card) = bd.cards.get(&id) {
+                    set_image(&card.image, &img);
+                }
+            }
+            self.thumbnails.insert(id, img);
+        }
+        CATransaction::commit();
+    }
+
     /// Closes the overview overlay and frees captured thumbnails.
     pub fn close(&mut self) {
         if !self.open {
@@ -265,6 +268,7 @@ impl OverviewOverlay {
         }
         CATransaction::commit();
         self.thumbnails.clear();
+        self.capturer.reset();
         self.hit_cards.clear();
         self.open = false;
     }
@@ -369,78 +373,11 @@ impl Drop for OverviewOverlay {
     }
 }
 
-/// Captures `CGImageRef` thumbnails for the given window IDs. Uses `CGWindowListCreateImage`,
-/// which captures whole windows even when makiwm has parked them off-screen, and falls back to
-/// SkyLight's `SLSHWCaptureWindowList`, which only captures the part of a window that is on
-/// screen. Windows that can't be captured (e.g. without Screen Recording permission) are left out.
-pub(super) fn capture_thumbnails(window_ids: &[u64]) -> HashMap<u64, CapturedImage> {
-    let mut out = HashMap::new();
-    let sl = skylight();
-    for &id in window_ids {
-        let wid = id as CGWindowID;
-        let img = sl
-            .window_list_create_image
-            .map(|create| unsafe { capture_whole_window(create, wid) })
-            .filter(|img| !img.is_null())
-            .or_else(|| unsafe { capture_visible_part(sl, wid) });
-        match img {
-            Some(img) => {
-                out.insert(id, CapturedImage(img));
-            }
-            None => tracing::debug!("capture of window {id} returned nothing"),
+fn set_image(layer: &CALayer, img: &CapturedImage) {
+    if !img.0.is_null() {
+        unsafe {
+            let obj = &*(img.0 as *const AnyObject);
+            layer.setContents(Some(obj));
         }
-    }
-    let permitted = unsafe { super::ffi::CGPreflightScreenCaptureAccess() };
-    tracing::debug!(
-        "captured {} of {} window thumbnails (screen recording permitted: {permitted})",
-        out.len(),
-        window_ids.len()
-    );
-    out
-}
-
-/// `CGWindowListCreateImage` for one window: its own bounds, without the shadow, at nominal
-/// (1x) resolution, which is plenty for a thumbnail and keeps the capture fast.
-unsafe fn capture_whole_window(
-    create: unsafe extern "C" fn(CGRect, u32, CGWindowID, u32) -> *const c_void,
-    wid: CGWindowID,
-) -> *const c_void {
-    const INCLUDING_WINDOW: u32 = 1 << 3;
-    const BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
-    const NOMINAL_RESOLUTION: u32 = 1 << 4;
-    // CGRectNull: capture the window's own bounds.
-    let null_rect = CGRect::new(f64::INFINITY, f64::INFINITY, 0.0, 0.0);
-    unsafe {
-        create(
-            null_rect,
-            INCLUDING_WINDOW,
-            wid,
-            BOUNDS_IGNORE_FRAMING | NOMINAL_RESOLUTION,
-        )
-    }
-}
-
-/// `SLSHWCaptureWindowList` for one window; returns an owned `CGImageRef`.
-unsafe fn capture_visible_part(
-    sl: &super::ffi::SkyLight,
-    wid: CGWindowID,
-) -> Option<*const c_void> {
-    let (conn_fn, cap_fn) = (sl.main_connection_id?, sl.hw_capture_window_list?);
-    // 0x200 = kCGSWindowCaptureNominalResolution.
-    let arr = unsafe { cap_fn(conn_fn(), &wid, 1, 0x200) };
-    if arr.is_null() {
-        return None;
-    }
-    unsafe {
-        let mut out = None;
-        if CFArrayGetCount(arr) > 0 {
-            let img = CFArrayGetValueAtIndex(arr, 0);
-            if !img.is_null() {
-                CFRetain(img);
-                out = Some(img);
-            }
-        }
-        CFRelease(arr as *const c_void);
-        out
     }
 }

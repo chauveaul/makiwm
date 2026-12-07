@@ -9,11 +9,11 @@ use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 
 use super::displays::Display;
-use super::overview::{capture_thumbnails, CapturedImage};
 use super::panel::{
     cg_color, layer_size, local_rect, place, rect_layer, rgba, text_layer, without_animation,
     Align, OverlayWindow, UI_FONT,
 };
+use super::thumbnails::{CapturedImage, ThumbnailCapturer};
 
 /// Gap between thumbnails.
 const GAP: f64 = 16.0;
@@ -49,6 +49,7 @@ pub struct SwitcherOverlay {
     mtm: MainThreadMarker,
     window: Option<OverlayWindow>,
     thumbnails: HashMap<u64, CapturedImage>,
+    capturer: ThumbnailCapturer,
 }
 
 impl SwitcherOverlay {
@@ -57,6 +58,7 @@ impl SwitcherOverlay {
             mtm,
             window: None,
             thumbnails: HashMap::new(),
+            capturer: ThumbnailCapturer::new(),
         }
     }
 
@@ -69,15 +71,9 @@ impl SwitcherOverlay {
         scope_label: &str,
         style: SwitcherStyle,
     ) {
-        // Capture each window once per opening; later redraws reuse the images.
-        let missing: Vec<u64> = cards
-            .iter()
-            .map(|c| c.id)
-            .filter(|id| !self.thumbnails.contains_key(id))
-            .collect();
-        if !missing.is_empty() {
-            self.thumbnails.extend(capture_thumbnails(&missing));
-        }
+        // Capture each window once per opening, in the background and in switcher order (the
+        // selected and nearest cards first). Cards show the app name until their image arrives.
+        self.capturer.request(cards.iter().map(|c| c.id));
 
         let window = self
             .window
@@ -216,5 +212,15 @@ impl SwitcherOverlay {
             without_animation(|| window.clear());
         }
         self.thumbnails.clear();
+        self.capturer.reset();
+    }
+
+    /// Takes thumbnails captured since the last call. Returns true if there were any, in which
+    /// case the switcher should be drawn again.
+    pub fn poll_thumbnails(&mut self) -> bool {
+        let new = self.capturer.poll();
+        let any = !new.is_empty();
+        self.thumbnails.extend(new);
+        any
     }
 }

@@ -16,6 +16,7 @@ pub mod overview;
 pub mod panel;
 pub mod sa;
 pub mod switcher;
+pub mod thumbnails;
 pub mod windows;
 
 use objc2::MainThreadMarker;
