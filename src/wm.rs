@@ -104,6 +104,43 @@ pub enum ActiveDrag {
     },
 }
 
+/// Whether `focus-follows-mouse` may focus a window whose activation scrolls the view by
+/// `scroll_amount` (a fraction of the view width), given `max-scroll-amount`. As in niri.
+pub fn focus_follows_mouse_allows(
+    ffm: &niri_config::input::FocusFollowsMouse,
+    scroll_amount: f64,
+) -> bool {
+    ffm.max_scroll_amount
+        .is_none_or(|max| scroll_amount <= max.0)
+}
+
+/// Where `warp-mouse-to-focus` moves the pointer for a newly focused window at `rect`, or
+/// `None` to leave it. As in niri: by default only the axes on which the pointer is outside
+/// the window are centered; `center-xy` centers both when the pointer is outside;
+/// `center-xy-always` always centers.
+pub fn warp_target(
+    mode: Option<niri_config::input::WarpMouseToFocusMode>,
+    rect: Rectangle<f64, Logical>,
+    pointer: (f64, f64),
+) -> Option<(f64, f64)> {
+    use niri_config::input::WarpMouseToFocusMode as Mode;
+    let center = (
+        rect.loc.x + rect.size.w / 2.0,
+        rect.loc.y + rect.size.h / 2.0,
+    );
+    let (px, py) = pointer;
+    let outside_x = px < rect.loc.x || px >= rect.loc.x + rect.size.w;
+    let outside_y = py < rect.loc.y || py >= rect.loc.y + rect.size.h;
+    match mode {
+        Some(Mode::CenterXyAlways) => Some(center),
+        Some(Mode::CenterXy) => (outside_x || outside_y).then_some(center),
+        None => (outside_x || outside_y).then_some((
+            if outside_x { center.0 } else { px },
+            if outside_y { center.1 } else { py },
+        )),
+    }
+}
+
 /// Finds the topmost visible window placement containing `(x, y)`.
 pub fn hit_placement(
     placements: &[WindowPlacement<u64>],
@@ -2156,5 +2193,62 @@ pub(crate) mod tests {
             p.rect.loc.y + p.rect.size.h - 5.0,
         );
         assert_eq!(br, ResizeEdge::RIGHT | ResizeEdge::BOTTOM);
+    }
+
+    #[test]
+    fn warp_mouse_to_focus_modes() {
+        use niri_config::input::WarpMouseToFocusMode as Mode;
+        let rect = Rectangle::new((100.0, 100.0).into(), (400.0, 300.0).into());
+        let inside = (150.0, 120.0);
+        // Default: inside stays; outside only horizontally centers x and keeps y.
+        assert_eq!(warp_target(None, rect, inside), None);
+        assert_eq!(
+            warp_target(None, rect, (900.0, 120.0)),
+            Some((300.0, 120.0))
+        );
+        assert_eq!(
+            warp_target(None, rect, (900.0, 900.0)),
+            Some((300.0, 250.0))
+        );
+        // center-xy: inside stays, outside centers both axes.
+        assert_eq!(warp_target(Some(Mode::CenterXy), rect, inside), None);
+        assert_eq!(
+            warp_target(Some(Mode::CenterXy), rect, (900.0, 120.0)),
+            Some((300.0, 250.0))
+        );
+        // center-xy-always: always centers.
+        assert_eq!(
+            warp_target(Some(Mode::CenterXyAlways), rect, inside),
+            Some((300.0, 250.0))
+        );
+    }
+
+    #[test]
+    fn focus_follows_mouse_max_scroll_amount() {
+        let parse = |kdl: &str| {
+            Config::parse_mem(kdl)
+                .unwrap()
+                .input
+                .focus_follows_mouse
+                .unwrap()
+        };
+        let any = parse("input { focus-follows-mouse; }");
+        assert!(focus_follows_mouse_allows(&any, 0.9));
+        let none = parse(r#"input { focus-follows-mouse max-scroll-amount="0%"; }"#);
+        assert!(focus_follows_mouse_allows(&none, 0.0));
+        assert!(!focus_follows_mouse_allows(&none, 0.1));
+
+        // Three 400 pt columns on a 1000 pt display: the third is cut off, so focusing it
+        // scrolls the view; the second is fully visible.
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "a");
+        h.open(2, "b");
+        h.open(3, "c");
+        h.run(Action::FocusColumnFirst);
+        assert_eq!(h.wm.layout.scroll_amount_to_activate(&2), 0.0);
+        let to_third = h.wm.layout.scroll_amount_to_activate(&3);
+        assert!(to_third > 0.0, "{to_third}");
+        assert!(focus_follows_mouse_allows(&none, 0.0));
+        assert!(!focus_follows_mouse_allows(&none, to_third));
     }
 }

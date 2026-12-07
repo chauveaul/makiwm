@@ -125,7 +125,6 @@ pub fn warp_mouse(x: f64, y: f64) {
 }
 
 /// Returns the current global cursor position in CoreGraphics coordinates.
-#[allow(dead_code)]
 pub fn mouse_location() -> Option<CGPoint> {
     unsafe {
         let ev = CGEventCreate(std::ptr::null());

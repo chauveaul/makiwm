@@ -489,16 +489,17 @@ impl DaemonState {
         self.ignore_focus_until = Instant::now() + Duration::from_millis(200);
         focus::focus_window(pid, wid, &el, true, Some(&self.sa));
 
-        if self.config.input.warp_mouse_to_focus.is_some() {
-            if let Some(p) = self
+        if let Some(warp) = self.config.input.warp_mouse_to_focus {
+            let rect = self
                 .last_placements
                 .iter()
                 .find(|p| p.id == id && p.visible)
-            {
-                focus::warp_mouse(
-                    p.rect.loc.x + p.rect.size.w * 0.5,
-                    p.rect.loc.y + p.rect.size.h * 0.5,
-                );
+                .map(|p| p.rect);
+            let pointer = focus::mouse_location().map(|pt| (pt.x, pt.y));
+            if let (Some(rect), Some(pointer)) = (rect, pointer) {
+                if let Some((x, y)) = crate::wm::warp_target(warp.mode, rect, pointer) {
+                    focus::warp_mouse(x, y);
+                }
             }
         }
     }
@@ -844,13 +845,17 @@ impl DaemonState {
                 }
             }
             TapEvent::MouseMoved(pt) => {
-                if self.config.input.focus_follows_mouse.is_none() {
+                let Some(ffm) = self.config.input.focus_follows_mouse else {
                     return;
-                }
+                };
                 if let Some(p) = hit_placement(&self.last_placements, pt.x, pt.y) {
                     let id = p.id;
                     if self.wm.layout.focus_window_id().copied() != Some(id)
                         && self.wm.layout.should_trigger_focus_follows_mouse_on(&id)
+                        && crate::wm::focus_follows_mouse_allows(
+                            &ffm,
+                            self.wm.layout.scroll_amount_to_activate(&id),
+                        )
                     {
                         self.wm.layout.activate_window_without_raising(&id);
                         self.commit_and_sync(true);
