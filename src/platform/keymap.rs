@@ -12,9 +12,10 @@ use std::time::Instant;
 
 use core_foundation_sys::base::CFRelease;
 use core_foundation_sys::data::CFDataRef;
-use niri_config::binds::{Bind, Binds, Key, Modifiers, Trigger};
+use niri_config::binds::{Action, Bind, BoundAction, Binds, Key, Modifiers, Trigger};
 use niri_config::compat::Keysym;
 use niri_config::input::ModKey;
+use niri_config::{Config, MruDirection, MruScope};
 
 use super::ffi::*;
 
@@ -37,6 +38,11 @@ pub struct BindMatcher {
     binds: Vec<CompiledBind>,
     /// Last trigger timestamps per bind index for `cooldown-ms`.
     last_triggered: HashMap<usize, Instant>,
+    /// Binds active only while the recent-windows switcher is open. They match whatever
+    /// modifiers are held, since the switcher's own modifier is still down.
+    switcher_binds: Vec<Bind>,
+    /// Whether the recent-windows switcher is open; the daemon keeps this current.
+    switcher_open: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +70,64 @@ impl BindMatcher {
             compositor_mod,
             binds: compiled,
             last_triggered: HashMap::new(),
+            switcher_binds: Vec::new(),
+            switcher_open: false,
         }
+    }
+
+    /// The full matcher for `config`: its binds, then the `recent-windows` binds that open the
+    /// switcher, plus the keys that work while the switcher is open.
+    pub fn for_config(config: &Config) -> Self {
+        let compositor_mod = config.input.mod_key.unwrap_or(ModKey::Alt);
+        let mut binds = config.binds.0.clone();
+        let mut switcher_binds = Vec::new();
+        if config.recent_windows.on {
+            binds.extend(config.recent_windows.binds.iter().cloned());
+            switcher_binds = preset_switcher_binds();
+            switcher_binds.extend(dynamic_switcher_binds(&config.binds));
+        }
+        let mut matcher = Self::from_config(&Binds(binds), compositor_mod);
+        matcher.switcher_binds = switcher_binds;
+        matcher
+    }
+
+    pub fn set_switcher_open(&mut self, open: bool) {
+        self.switcher_open = open;
+    }
+
+    /// What to do when the held modifiers change to `mods`: releasing every modifier confirms
+    /// the open switcher, like letting go of Alt after Alt+Tab.
+    pub fn modifiers_changed(&self, mods: Modifiers) -> Option<Action> {
+        (self.switcher_open && mods.is_empty()).then_some(Action::MruConfirm)
+    }
+
+    fn match_switcher_key(
+        &self,
+        base_keysym: Option<Keysym>,
+        shifted_keysym: Option<Keysym>,
+    ) -> Option<MatchedBind> {
+        if !self.switcher_open {
+            return None;
+        }
+        for sym in [base_keysym, shifted_keysym].into_iter().flatten() {
+            let sym_lower = lowercase_ascii_keysym(sym);
+            for bind in &self.switcher_binds {
+                let Trigger::Keysym(k) = bind.key.trigger else {
+                    continue;
+                };
+                if k != sym && lowercase_ascii_keysym(k) != sym_lower {
+                    continue;
+                }
+                if let Some(action) = bind.press_action() {
+                    return Some(MatchedBind {
+                        action: action.clone(),
+                        pass_through: false,
+                        allow_inhibiting: false,
+                    });
+                }
+            }
+        }
+        None
     }
 
     #[allow(dead_code)]
@@ -86,6 +149,14 @@ impl BindMatcher {
         is_repeat: bool,
     ) -> Option<MatchedBind> {
         let now = Instant::now();
+
+        // The switcher's keys come first while it is open; they ignore modifiers and only act
+        // on press.
+        if pressed {
+            if let Some(m) = self.match_switcher_key(base_keysym, shifted_keysym) {
+                return Some(m);
+            }
+        }
 
         // Try exact base keysym first (most common: `Mod+Shift+H` is stored as keysym `h` + SHIFT),
         // then shifted keysym (e.g., `Mod+Question` or `Mod+Plus` where Shift produced the symbol).
@@ -178,6 +249,86 @@ impl BindMatcher {
         }
         None
     }
+}
+
+fn switcher_bind(trigger: Keysym, action: Action) -> Bind {
+    Bind {
+        key: Key {
+            trigger: Trigger::Keysym(trigger),
+            modifiers: Modifiers::empty(),
+        },
+        action: BoundAction::Press(action),
+        repeat: true,
+        pass_through: None,
+        cooldown: None,
+        allow_when_locked: false,
+        allow_inhibiting: false,
+        hotkey_overlay_title: None,
+    }
+}
+
+fn advance(direction: MruDirection) -> Action {
+    Action::MruAdvance {
+        direction,
+        scope: None,
+        filter: None,
+    }
+}
+
+/// The switcher's fixed keys, as in niri.
+fn preset_switcher_binds() -> Vec<Bind> {
+    vec![
+        switcher_bind(Keysym::Escape, Action::MruCancel),
+        switcher_bind(Keysym::Return, Action::MruConfirm),
+        switcher_bind(Keysym::space, Action::MruConfirm),
+        switcher_bind(Keysym::a, Action::MruSetScope(MruScope::All)),
+        switcher_bind(Keysym::o, Action::MruSetScope(MruScope::Output)),
+        switcher_bind(Keysym::w, Action::MruSetScope(MruScope::Workspace)),
+        switcher_bind(Keysym::s, Action::MruCycleScope),
+        switcher_bind(Keysym::Home, Action::MruFirst),
+        switcher_bind(Keysym::End, Action::MruLast),
+        switcher_bind(Keysym::Left, advance(MruDirection::Backward)),
+        switcher_bind(Keysym::Right, advance(MruDirection::Forward)),
+    ]
+}
+
+/// Switcher keys taken from the user's binds, as in niri: the key that focuses the column to the
+/// right moves the selection right, the one that closes a window closes the selected window, and
+/// so on. For each key, the bind with the fewest modifiers wins.
+fn dynamic_switcher_binds(binds: &Binds) -> Vec<Bind> {
+    let mut by_trigger: Vec<(Keysym, usize, Action)> = Vec::new();
+    for bind in &binds.0 {
+        let Trigger::Keysym(sym) = bind.key.trigger else {
+            continue;
+        };
+        let Some(action) = bind.press_action() else {
+            continue;
+        };
+        let action = match action {
+            Action::FocusColumnRight
+            | Action::FocusColumnRightOrFirst
+            | Action::FocusColumnOrMonitorRight
+            | Action::FocusWindowDownOrColumnRight => advance(MruDirection::Forward),
+            Action::FocusColumnLeft
+            | Action::FocusColumnLeftOrLast
+            | Action::FocusColumnOrMonitorLeft
+            | Action::FocusWindowUpOrColumnLeft => advance(MruDirection::Backward),
+            Action::FocusColumnFirst => Action::MruFirst,
+            Action::FocusColumnLast => Action::MruLast,
+            Action::CloseWindow => Action::MruCloseCurrentWindow,
+            _ => continue,
+        };
+        let mod_count = bind.key.modifiers.iter().count();
+        match by_trigger.iter_mut().find(|(s, _, _)| *s == sym) {
+            Some(existing) if mod_count < existing.1 => *existing = (sym, mod_count, action),
+            Some(_) => {}
+            None => by_trigger.push((sym, mod_count, action)),
+        }
+    }
+    by_trigger
+        .into_iter()
+        .map(|(sym, _, action)| switcher_bind(sym, action))
+        .collect()
 }
 
 /// Replaces `Modifiers::COMPOSITOR` with the concrete modifier chosen in `input { mod-key ... }`.
@@ -431,5 +582,115 @@ mod tests {
         // Option+WheelScrollDown -> focus-workspace-down
         let m = matcher.match_trigger(Trigger::WheelScrollDown, Modifiers::ALT, true);
         assert!(matches!(m.map(|b| b.action), Some(niri_config::Action::FocusWorkspaceDown)));
+    }
+
+    fn switcher_matcher(kdl: &str) -> BindMatcher {
+        BindMatcher::for_config(&Config::parse_mem(kdl).unwrap())
+    }
+
+    fn press(matcher: &mut BindMatcher, sym: Keysym, mods: Modifiers) -> Option<Action> {
+        matcher
+            .match_key(Some(sym), Some(sym), mods, true, false)
+            .map(|b| b.action)
+    }
+
+    #[test]
+    fn recent_windows_binds_open_the_switcher() {
+        let mut matcher = switcher_matcher("");
+        assert!(matches!(
+            press(&mut matcher, Keysym::Tab, Modifiers::ALT),
+            Some(Action::MruAdvance {
+                direction: MruDirection::Forward,
+                ..
+            })
+        ));
+        assert!(matches!(
+            press(&mut matcher, Keysym::Tab, Modifiers::ALT | Modifiers::SHIFT),
+            Some(Action::MruAdvance {
+                direction: MruDirection::Backward,
+                ..
+            })
+        ));
+
+        let mut off = switcher_matcher("recent-windows { off; }");
+        assert_eq!(press(&mut off, Keysym::Tab, Modifiers::ALT), None);
+    }
+
+    #[test]
+    fn grave_opens_the_app_switcher_only_when_configured() {
+        // Option+` types grave accents on macOS, so it isn't bound by default...
+        let mut matcher = switcher_matcher("");
+        assert_eq!(press(&mut matcher, Keysym::grave, Modifiers::ALT), None);
+
+        // ...but users can bind it themselves.
+        let mut matcher = switcher_matcher(
+            r#"
+            recent-windows {
+                binds {
+                    Alt+Tab { next-window; }
+                    Alt+grave { next-window filter="app-id"; }
+                }
+            }
+            "#,
+        );
+        assert!(matches!(
+            press(&mut matcher, Keysym::grave, Modifiers::ALT),
+            Some(Action::MruAdvance {
+                filter: Some(niri_config::MruFilter::AppId),
+                ..
+            })
+        ));
+        assert!(press(&mut matcher, Keysym::Tab, Modifiers::ALT).is_some());
+    }
+
+    #[test]
+    fn switcher_keys_work_only_while_open() {
+        let mut matcher = switcher_matcher(
+            r#"
+            binds {
+                Mod+H { focus-column-left; }
+                Mod+Q { close-window; }
+            }
+            "#,
+        );
+        assert_eq!(press(&mut matcher, Keysym::Escape, Modifiers::ALT), None);
+
+        matcher.set_switcher_open(true);
+        assert_eq!(
+            press(&mut matcher, Keysym::Escape, Modifiers::ALT),
+            Some(Action::MruCancel)
+        );
+        assert_eq!(
+            press(&mut matcher, Keysym::w, Modifiers::ALT),
+            Some(Action::MruSetScope(MruScope::Workspace))
+        );
+        assert_eq!(
+            press(&mut matcher, Keysym::h, Modifiers::ALT),
+            Some(advance(MruDirection::Backward)),
+            "the user's focus-column-left key moves the selection left"
+        );
+        assert_eq!(
+            press(&mut matcher, Keysym::q, Modifiers::ALT),
+            Some(Action::MruCloseCurrentWindow)
+        );
+        assert!(
+            matches!(
+                press(&mut matcher, Keysym::Tab, Modifiers::ALT),
+                Some(Action::MruAdvance { .. })
+            ),
+            "Alt+Tab keeps advancing"
+        );
+    }
+
+    #[test]
+    fn releasing_modifiers_confirms_open_switcher() {
+        let mut matcher = switcher_matcher("");
+        assert_eq!(matcher.modifiers_changed(Modifiers::empty()), None);
+        matcher.set_switcher_open(true);
+        assert_eq!(matcher.modifiers_changed(Modifiers::ALT), None);
+        assert_eq!(
+            matcher.modifiers_changed(Modifiers::empty()),
+            Some(Action::MruConfirm)
+        );
     }
 }

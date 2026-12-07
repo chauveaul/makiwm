@@ -1,7 +1,7 @@
 //! Interactive live Overview overlay (`Mod+O`).
 //!
-//! When Overview opens, captures live window thumbnails synchronously via SkyLight's
-//! `SLSHWCaptureWindowList`, displays a full-screen dimmed backdrop `NSWindow` per monitor
+//! When Overview opens, captures window thumbnails synchronously (see `capture_thumbnails`),
+//! displays a full-screen dimmed backdrop `NSWindow` per monitor
 //! (matching niri's `overview { backdrop-color ... }`), and renders every window at its exact
 //! zoomed `WindowPlacement` coordinates from `makiwm-layout`.
 //!
@@ -31,7 +31,7 @@ use super::ffi::{skylight, CGPoint, CGRect, CGWindowID};
 use super::focus_ring::cg_to_ns_rect;
 
 /// Retained raw `CGImageRef` captured for a window thumbnail.
-struct CapturedImage(*const c_void);
+pub(super) struct CapturedImage(pub(super) *const c_void);
 
 impl Drop for CapturedImage {
     fn drop(&mut self) {
@@ -369,36 +369,75 @@ impl Drop for OverviewOverlay {
     }
 }
 
-/// Captures live `CGImageRef` thumbnails for the given window IDs via SkyLight
-/// `SLSHWCaptureWindowList`. Falls back cleanly to an empty map if Screen Recording permission
-/// isn't granted or the symbol is unavailable.
-fn capture_thumbnails(window_ids: &[u64]) -> HashMap<u64, CapturedImage> {
+/// Captures `CGImageRef` thumbnails for the given window IDs. Uses `CGWindowListCreateImage`,
+/// which captures whole windows even when makiwm has parked them off-screen, and falls back to
+/// SkyLight's `SLSHWCaptureWindowList`, which only captures the part of a window that is on
+/// screen. Windows that can't be captured (e.g. without Screen Recording permission) are left out.
+pub(super) fn capture_thumbnails(window_ids: &[u64]) -> HashMap<u64, CapturedImage> {
     let mut out = HashMap::new();
     let sl = skylight();
-    let (Some(conn_fn), Some(cap_fn)) = (sl.main_connection_id, sl.hw_capture_window_list) else {
-        return out;
-    };
-    let conn = unsafe { conn_fn() };
-
-    // Capture one window at a time so an uncapturable window doesn't shift indices of others.
-    // Flags: 0x200 = kCGSWindowCaptureNominalResolution (fast, sharp thumbnails).
     for &id in window_ids {
         let wid = id as CGWindowID;
-        let arr = unsafe { cap_fn(conn, &wid, 1, 0x200) };
-        if arr.is_null() {
-            continue;
-        }
-        unsafe {
-            let count = CFArrayGetCount(arr);
-            if count > 0 {
-                let img = CFArrayGetValueAtIndex(arr, 0);
-                if !img.is_null() {
-                    CFRetain(img);
-                    out.insert(id, CapturedImage(img));
-                }
+        let img = sl
+            .window_list_create_image
+            .map(|create| unsafe { capture_whole_window(create, wid) })
+            .filter(|img| !img.is_null())
+            .or_else(|| unsafe { capture_visible_part(sl, wid) });
+        match img {
+            Some(img) => {
+                out.insert(id, CapturedImage(img));
             }
-            CFRelease(arr as *const c_void);
+            None => tracing::debug!("capture of window {id} returned nothing"),
         }
     }
+    let permitted = unsafe { super::ffi::CGPreflightScreenCaptureAccess() };
+    tracing::debug!(
+        "captured {} of {} window thumbnails (screen recording permitted: {permitted})",
+        out.len(),
+        window_ids.len()
+    );
     out
+}
+
+/// `CGWindowListCreateImage` for one window: its own bounds, without the shadow, at nominal
+/// (1x) resolution, which is plenty for a thumbnail and keeps the capture fast.
+unsafe fn capture_whole_window(
+    create: unsafe extern "C" fn(CGRect, u32, CGWindowID, u32) -> *const c_void,
+    wid: CGWindowID,
+) -> *const c_void {
+    const INCLUDING_WINDOW: u32 = 1 << 3;
+    const BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
+    const NOMINAL_RESOLUTION: u32 = 1 << 4;
+    // CGRectNull: capture the window's own bounds.
+    let null_rect = CGRect::new(f64::INFINITY, f64::INFINITY, 0.0, 0.0);
+    unsafe {
+        create(
+            null_rect,
+            INCLUDING_WINDOW,
+            wid,
+            BOUNDS_IGNORE_FRAMING | NOMINAL_RESOLUTION,
+        )
+    }
+}
+
+/// `SLSHWCaptureWindowList` for one window; returns an owned `CGImageRef`.
+unsafe fn capture_visible_part(sl: &super::ffi::SkyLight, wid: CGWindowID) -> Option<*const c_void> {
+    let (conn_fn, cap_fn) = (sl.main_connection_id?, sl.hw_capture_window_list?);
+    // 0x200 = kCGSWindowCaptureNominalResolution.
+    let arr = unsafe { cap_fn(conn_fn(), &wid, 1, 0x200) };
+    if arr.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut out = None;
+        if CFArrayGetCount(arr) > 0 {
+            let img = CFArrayGetValueAtIndex(arr, 0);
+            if !img.is_null() {
+                CFRetain(img);
+                out = Some(img);
+            }
+        }
+        CFRelease(arr as *const c_void);
+        out
+    }
 }

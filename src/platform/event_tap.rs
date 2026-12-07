@@ -28,6 +28,9 @@ pub enum TapEvent {
     MouseMoved(CGPoint),
     OverviewClick(CGPoint),
     OverviewClose,
+    /// Input arrived while the hotkey overlay was showing; niri hides it on any key press,
+    /// click or scroll, after the input itself is handled.
+    HideHotkeyOverlay,
     InteractiveMoveBegin(CGPoint),
     InteractiveMoveUpdate(CGPoint),
     InteractiveMoveEnd,
@@ -49,6 +52,7 @@ struct TapContext {
     focus_follows_mouse: bool,
     listen_only: bool,
     overview_open: Rc<Cell<bool>>,
+    hotkey_overlay_open: Rc<Cell<bool>>,
     drag_mode: Option<DragMode>,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
@@ -70,6 +74,7 @@ impl EventTap {
     pub fn install(
         matcher: Rc<RefCell<BindMatcher>>,
         overview_open: Rc<Cell<bool>>,
+        hotkey_overlay_open: Rc<Cell<bool>>,
         focus_follows_mouse: bool,
         listen_only: bool,
         on_event: impl FnMut(TapEvent) + 'static,
@@ -100,6 +105,7 @@ impl EventTap {
             focus_follows_mouse,
             listen_only,
             overview_open,
+            hotkey_overlay_open,
             drag_mode: None,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
@@ -169,7 +175,28 @@ unsafe extern "C" fn tap_callback(
         return event;
     }
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+    // On a panic, let the event through untouched rather than lose the user's input.
+    super::guard::guard("the event tap", event, || unsafe { tap_event(ctx, etype, event) })
+}
 
+unsafe fn tap_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> CGEventRef {
+    let hides_hotkey_overlay = ctx.hotkey_overlay_open.get()
+        && matches!(
+            etype,
+            kCGEventKeyDown
+                | kCGEventLeftMouseDown
+                | kCGEventRightMouseDown
+                | kCGEventOtherMouseDown
+                | kCGEventScrollWheel
+        );
+    let result = unsafe { handle_event(ctx, etype, event) };
+    if hides_hotkey_overlay {
+        (ctx.on_event)(TapEvent::HideHotkeyOverlay);
+    }
+    result
+}
+
+unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> CGEventRef {
     if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
         tracing::warn!("CGEventTap disabled by macOS (type={etype:#x}); re-enabling");
         if !ctx.tap.is_null() {
@@ -250,6 +277,15 @@ unsafe extern "C" fn tap_callback(
         kCGEventFlagsChanged => {
             let prev = ctx.prev_mods;
             ctx.prev_mods = mods;
+
+            // Letting go of the switcher's modifier picks the selected window.
+            let confirm = ctx.matcher.borrow().modifiers_changed(mods);
+            if let Some(action) = confirm {
+                ctx.other_input_while_mod_held = false;
+                (ctx.on_event)(TapEvent::BindTriggered(action));
+                return event;
+            }
+
             let added = mods.difference(prev);
             let removed = prev.difference(mods);
 

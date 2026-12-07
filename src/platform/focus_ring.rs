@@ -117,7 +117,10 @@ impl FocusRingOverlay {
 
     /// Moves and shows the focus ring around `window_rect` (in global CoreGraphics top-left coords),
     /// or hides it if `window_rect` is `None` or the focus ring is disabled.
-    pub fn update(&mut self, window_rect: Option<CGRect>) {
+    ///
+    /// The ring is kept inside `bounds` (the window's display), so for a window filling the
+    /// display, such as a fullscreen one, it draws just inside the edges instead of off-screen.
+    pub fn update(&mut self, window_rect: Option<CGRect>, bounds: Option<CGRect>) {
         if !self.enabled {
             self.hide();
             return;
@@ -129,12 +132,15 @@ impl FocusRingOverlay {
 
         // Expand outward by ring width so the stroke wraps the outside of the window.
         let pad = self.width;
-        let outer = CGRect::new(
+        let mut outer = CGRect::new(
             r.origin.x - pad,
             r.origin.y - pad,
             r.size.width + pad * 2.0,
             r.size.height + pad * 2.0,
         );
+        if let Some(b) = bounds {
+            outer = clamp_rect(outer, b);
+        }
 
         let moved = self.last_frame.is_none_or(|prev| {
             (prev.origin.x - outer.origin.x).abs() > 0.25
@@ -197,4 +203,36 @@ pub fn cg_to_ns_rect(mtm: MainThreadMarker, r: CGRect) -> NSRect {
         NSPoint::new(r.origin.x, primary_height - (r.origin.y + r.size.height)),
         NSSize::new(r.size.width.max(1.0), r.size.height.max(1.0)),
     )
+}
+
+/// `r` cut down to the part inside `bounds`; unchanged when they don't overlap.
+fn clamp_rect(r: CGRect, bounds: CGRect) -> CGRect {
+    let x0 = r.origin.x.max(bounds.origin.x);
+    let y0 = r.origin.y.max(bounds.origin.y);
+    let x1 = (r.origin.x + r.size.width).min(bounds.origin.x + bounds.size.width);
+    let y1 = (r.origin.y + r.size.height).min(bounds.origin.y + bounds.size.height);
+    if x1 <= x0 || y1 <= y0 {
+        return r;
+    }
+    CGRect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_ring_to_display() {
+        let display = CGRect::new(0.0, 0.0, 1000.0, 800.0);
+        let ring = CGRect::new(-4.0, -4.0, 1008.0, 808.0);
+        let c = clamp_rect(ring, display);
+        assert_eq!(
+            (c.origin.x, c.origin.y, c.size.width, c.size.height),
+            (0.0, 0.0, 1000.0, 800.0)
+        );
+
+        let inside = CGRect::new(96.0, 96.0, 208.0, 108.0);
+        let c = clamp_rect(inside, display);
+        assert_eq!((c.origin.x, c.size.width), (96.0, 208.0), "rings inside are untouched");
+    }
 }

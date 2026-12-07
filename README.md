@@ -24,6 +24,9 @@ It is a single native Rust binary with zero Electron or scripting-runtime overhe
 - **Interactive live Overview (`Mod+O`).** Captures live window thumbnails via SkyLight and renders your zoomed-out workspace strip on a dimmed per-monitor backdrop with full keyboard navigation and click-to-focus.
 - **Non-blocking per-app movers.** Dedicated per-PID coalescing worker threads prevent a single slow Electron/Xcode window from stalling animations across the rest of your desktop.
 - **Optional Dock scripting addition (SIP off).** Automatically attaches to a yabai-compatible Dock scripting addition for instant SkyLight moves and true off-screen columns with zero edge peeking; falls back cleanly to Accessibility when unavailable.
+- **Recent-windows switcher (`Option+Tab`).** niri's Alt-Tab switcher with live thumbnails, most recently used first. Hold `Option` and tap `Tab` (`Shift+Tab` goes back), then release to switch. niri's `` Option+` `` (only the focused app's windows) is off by default because it types grave accents on macOS; uncomment it in the `recent-windows` section of your config to use it. While it's open, `A`/`W`/`O` show all windows, this workspace or this display, `Esc` cancels, and your close-window key closes the selected window. Configure it with niri's `recent-windows { }` section.
+- **Important Hotkeys overlay (`Mod+Shift+/`).** Lists your key binds using macOS modifier names; shown once at startup unless `hotkey-overlay { skip-at-startup }` is set, and closed by any key press or click.
+- **No stranded windows.** If makiwm quits, is stopped or crashes, a small watchdog moves every window left parked at a screen edge or off-screen back onto the main display. Run `makiwm rescue` to do the same by hand.
 - **Trackpad 3/4-finger swipe gestures.** 3-finger horizontal swipes scroll columns 1:1 with niri rubber-band physics, 3-finger swipe up toggles Overview (same as `Mod+O`), 3-finger swipe down closes Overview, and 4-finger vertical swipes switch workspaces.
 - **Interactive drag move & resize.** Hold `Mod + Left Drag` to reorder columns or move windows across monitors, and `Mod + Right Drag` to resize from the nearest corner. Accidental titlebar drags or double-click zooms snap tiled windows cleanly back into place.
 - **Native menu bar strip & live `EventStream` IPC.** Speaks `niri-ipc` JSON-lines over `$MAKIWM_SOCKET` (also exported as `$NIRI_SOCKET`), including `makiwm msg event-stream` for SketchyBar/Übersicht, alongside a minimal native menu bar workspace indicator.
@@ -74,6 +77,8 @@ brew services start chauveaul/tap/makiwm
 
 By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcuts keep working. Edit `~/.config/makiwm/config.kdl` anytime—changes hot-reload automatically.
 
+> **Use one macOS desktop.** makiwm's workspaces replace macOS Spaces, and macOS only lets makiwm see windows on the desktop you're on. Windows left on other desktops aren't tiled and don't appear in the switcher, so move them onto one desktop in Mission Control.
+
 ## Commands
 
 | Command | What it does |
@@ -84,6 +89,7 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) and list any binds makiwm will ignore on macOS |
 | `makiwm default-config` | Print the built-in macOS default KDL config to stdout |
 | `makiwm sa-status` | Check SIP status, Dock scripting addition handshake, and setup instructions |
+| `makiwm rescue` | Move every window that is out of reach (parked at a screen edge or off-screen) back onto the main display |
 | `makiwm msg outputs` / `workspaces` / `windows` | Query live state (add `--json` for machine-readable output) |
 | `makiwm msg focused-output` / `focused-window` | Inspect the currently focused display or window |
 | `makiwm msg event-stream` | Stream live `niri-ipc` events (`WorkspacesChanged`, `WindowsChanged`, `WindowFocusChanged`, `OverviewOpenedOrClosed`) |
@@ -122,6 +128,14 @@ binds {
 Without the Dock scripting addition, macOS's WindowServer clamps Accessibility moves so at least 1px of a window stays on-screen; makiwm tucks scrolled columns cleanly on their left/right edge and parks inactive workspaces in `hide-corner`.
 
 If you have SIP partially disabled and want true off-screen columns and zero-AX-latency moves, run `makiwm sa-status` for the exact commands to load a yabai-compatible Dock scripting addition, then uncomment `scripting-addition` in `config.kdl`. makiwm automatically detects and attaches to the socket without restarting.
+
+## Troubleshooting
+
+- **Windows stuck off-screen.** makiwm parks windows of other workspaces at a screen corner. If makiwm stops, its watchdog brings them back; run `makiwm rescue` to do it by hand.
+- **A window is missing from the layout or the switcher.** It's probably on another macOS desktop (see Getting started); move it to the current one.
+- **Blank previews in the switcher or Overview.** Grant Screen Recording to makiwm in System Settings → Privacy & Security.
+- **Keybinds stopped working after an upgrade.** macOS resets Accessibility and Input Monitoring for ad-hoc signed apps; re-enable them, or sign the app with your own `makiwm-cert` as described in Getting started.
+- **Something else.** Run makiwm from a terminal with `RUST_LOG=makiwm=debug makiwm` to see what it's doing.
 
 ## Architecture
 

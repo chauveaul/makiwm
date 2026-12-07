@@ -262,6 +262,12 @@ struct GlobalMtState {
 
 static MT_STATE: Mutex<Option<GlobalMtState>> = Mutex::new(None);
 
+/// Locks `MT_STATE`. A panic while it was held (caught by `guard`) poisons the lock, but the
+/// state is still usable, so recover it rather than panic or turn gestures off.
+fn mt_state() -> std::sync::MutexGuard<'static, Option<GlobalMtState>> {
+    MT_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 unsafe extern "C" fn mt_frame_callback(
     _device: MTDeviceRef,
     data: *const MTTouch,
@@ -273,6 +279,10 @@ unsafe extern "C" fn mt_frame_callback(
         return 0;
     }
     let touches = unsafe { std::slice::from_raw_parts(data, n_fingers as usize) };
+    super::guard::guard("the trackpad callback", 0, || mt_frame(touches))
+}
+
+fn mt_frame(touches: &[MTTouch]) -> i32 {
     let mut count = 0usize;
     let mut sum_x = 0.0f64;
     let mut sum_y = 0.0f64;
@@ -289,8 +299,12 @@ unsafe extern "C" fn mt_frame_callback(
         (0.0, 0.0)
     };
 
-    let Ok(mut guard) = MT_STATE.try_lock() else {
-        return 0;
+    // A panic while the lock was held poisons it; the state is still usable, so recover it
+    // instead of turning gestures off for good.
+    let mut guard = match MT_STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
     };
     let Some(state) = guard.as_mut() else {
         return 0;
@@ -345,7 +359,7 @@ impl TrackpadGestures {
         let fns = load_mt_fns()?;
         let (tx, rx) = mpsc::channel();
         {
-            let mut guard = MT_STATE.lock().unwrap();
+            let mut guard = mt_state();
             *guard = Some(GlobalMtState {
                 recognizer: GestureRecognizer::new(natural_scroll),
                 tx,
@@ -373,7 +387,7 @@ impl TrackpadGestures {
 
         if devices.is_empty() {
             tracing::debug!("no multitouch trackpad devices found");
-            let mut guard = MT_STATE.lock().unwrap();
+            let mut guard = mt_state();
             *guard = None;
             return None;
         }
@@ -386,10 +400,8 @@ impl TrackpadGestures {
     }
 
     pub fn set_natural_scroll(&self, natural_scroll: bool) {
-        if let Ok(mut guard) = MT_STATE.lock() {
-            if let Some(st) = guard.as_mut() {
-                st.recognizer.natural_scroll = natural_scroll;
-            }
+        if let Some(st) = mt_state().as_mut() {
+            st.recognizer.natural_scroll = natural_scroll;
         }
     }
 
@@ -407,9 +419,7 @@ impl Drop for TrackpadGestures {
                 CFRelease(dev);
             }
         }
-        if let Ok(mut guard) = MT_STATE.lock() {
-            *guard = None;
-        }
+        *mt_state() = None;
     }
 }
 

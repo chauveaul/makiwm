@@ -284,6 +284,12 @@ pub struct SkyLight {
     /// Flags: `0x200` = nominal resolution, `0x800` = ignore global clip shape.
     pub hw_capture_window_list:
         Option<unsafe extern "C" fn(i32, *const CGWindowID, isize, u32) -> CFArrayRef>,
+    /// CoreGraphics' `CGWindowListCreateImage` (removed from the SDK in macOS 15 but still
+    /// present at runtime). Unlike `hw_capture_window_list`, it returns the whole window even when
+    /// most of it is off-screen or on another Space, as parked windows are. Returns an owned
+    /// `CGImageRef` or null.
+    pub window_list_create_image:
+        Option<unsafe extern "C" fn(CGRect, u32, CGWindowID, u32) -> *const c_void>,
 }
 
 unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -318,6 +324,7 @@ pub fn skylight() -> &'static SkyLight {
             disable_update: sym(handle, c"SLSDisableUpdate"),
             reenable_update: sym(handle, c"SLSReenableUpdate"),
             hw_capture_window_list: sym(handle, c"SLSHWCaptureWindowList"),
+            window_list_create_image: sym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage"),
         }
     })
 }

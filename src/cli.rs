@@ -71,6 +71,14 @@ pub enum Sub {
 
     /// Show SIP and Dock scripting-addition status & setup instructions.
     SaStatus,
+
+    /// Move every window that is out of reach (parked at a screen edge or off-screen) back onto
+    /// the main display. makiwm runs this itself whenever it exits or crashes.
+    Rescue {
+        /// Wait for this process (the daemon) to exit first.
+        #[arg(long, hide = true)]
+        after_exit: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]

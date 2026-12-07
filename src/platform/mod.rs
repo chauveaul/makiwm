@@ -7,11 +7,15 @@ pub mod ffi;
 pub mod focus;
 pub mod focus_ring;
 pub mod gestures;
+pub mod guard;
+pub mod hotkey_overlay;
 pub mod keymap;
 pub mod menubar;
 pub mod mover;
 pub mod overview;
+pub mod panel;
 pub mod sa;
+pub mod switcher;
 pub mod windows;
 
 use objc2::MainThreadMarker;
@@ -97,7 +101,7 @@ extern "C" fn timer_cb(_timer: CFRunLoopTimerRef, info: *mut c_void) {
         return;
     }
     let cb = unsafe { &mut *(info as *mut Box<dyn FnMut()>) };
-    cb();
+    guard::guard("the run-loop timer", (), cb);
 }
 
 /// Runs the current thread's `CFRunLoop` until `stop_run_loop` is called.
@@ -206,5 +210,26 @@ extern "C" fn source_perform_cb(info: *const c_void) {
         return;
     }
     let cb = unsafe { &mut *(info as *mut Box<dyn FnMut()>) };
-    cb();
+    guard::guard("the run-loop source", (), cb);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Calls the C callbacks the way CoreFoundation does. Without `guard`, the panic would hit
+    /// the `extern "C"` boundary and abort the whole test binary.
+    #[test]
+    fn run_loop_callbacks_survive_a_panic() {
+        let mut calls = 0;
+        let mut cb: Box<dyn FnMut()> = Box::new(|| {
+            calls += 1;
+            panic!("bug in a run-loop callback");
+        });
+        let info = &mut cb as *mut Box<dyn FnMut()> as *mut c_void;
+        timer_cb(std::ptr::null_mut(), info);
+        source_perform_cb(info);
+        drop(cb);
+        assert_eq!(calls, 2);
+    }
 }

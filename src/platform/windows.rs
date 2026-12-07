@@ -10,6 +10,8 @@ use std::ptr;
 use std::rc::Rc;
 
 use block2::RcBlock;
+
+use super::guard::guard;
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
 use core_foundation_sys::base::CFRelease;
@@ -96,7 +98,9 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
 pub fn enumerate_app_windows(pid: pid_t, app_id: &str, app_name: &str) -> Vec<DiscoveredWindow> {
     let app_el = AxElement::application(pid);
     let mut out = Vec::new();
-    for win_el in app_el.windows() {
+    let windows = app_el.windows();
+    tracing::debug!("{app_name}: {} AX window(s)", windows.len());
+    for win_el in windows {
         if let Some(w) = inspect_window(pid, app_id, app_name, win_el) {
             out.push(w);
         }
@@ -116,6 +120,12 @@ pub fn inspect_window(
     }
     let kind = ax::classify(&element);
     if kind == WindowKind::Ignore {
+        tracing::debug!(
+            "{app_name}: ignoring {:?} (role {:?}, subrole {:?})",
+            element.title(),
+            element.role(),
+            element.subrole()
+        );
         return None;
     }
     let wid = element.window_id()?;
@@ -165,6 +175,15 @@ pub fn system_focused_window() -> Option<(pid_t, CGWindowID)> {
     let win = app.focused_window()?;
     let wid = win.window_id()?;
     Some((pid, wid))
+}
+
+/// Whether the window macOS has focused is in native fullscreen (its own Space), such as a
+/// browser playing a video fullscreen.
+pub fn system_focused_window_is_native_fullscreen() -> bool {
+    AxElement::system_wide()
+        .element("AXFocusedApplication")
+        .and_then(|app| app.focused_window())
+        .is_some_and(|win| win.is_native_fullscreen())
 }
 
 const APP_NOTIFICATIONS: &[&str] = &[
@@ -240,10 +259,12 @@ impl WindowWatcher {
         let make_app_handler = |sender: Rc<dyn Fn(WindowEvent)>,
                                 mk: fn(pid_t) -> WindowEvent| {
             RcBlock::new(move |notif: std::ptr::NonNull<NSNotification>| {
-                let notif = unsafe { notif.as_ref() };
-                if let Some(pid) = pid_from_workspace_notification(notif) {
-                    sender(mk(pid));
-                }
+                guard("an app notification", (), || {
+                    let notif = unsafe { notif.as_ref() };
+                    if let Some(pid) = pid_from_workspace_notification(notif) {
+                        sender(mk(pid));
+                    }
+                })
             })
         };
 
@@ -283,7 +304,9 @@ impl WindowWatcher {
 
             let space_sender = Rc::clone(&self.sender);
             let space_block = RcBlock::new(move |_notif: std::ptr::NonNull<NSNotification>| {
-                space_sender(WindowEvent::SpaceChanged);
+                guard("the Space-changed notification", (), || {
+                    space_sender(WindowEvent::SpaceChanged)
+                });
             });
             let space_token = ws_center.addObserverForName_object_queue_usingBlock(
                 Some(NSWorkspaceActiveSpaceDidChangeNotification),
@@ -296,7 +319,9 @@ impl WindowWatcher {
             let default_center = NSNotificationCenter::defaultCenter();
             let sender = Rc::clone(&self.sender);
             let screen_block = RcBlock::new(move |_notif: std::ptr::NonNull<NSNotification>| {
-                sender(WindowEvent::DisplaysChanged);
+                guard("the displays-changed notification", (), || {
+                    sender(WindowEvent::DisplaysChanged)
+                });
             });
             let screen_token = default_center.addObserverForName_object_queue_usingBlock(
                 Some(NSApplicationDidChangeScreenParametersNotification),
@@ -406,6 +431,16 @@ unsafe extern "C" fn ax_observer_callback(
         return;
     }
     let state = unsafe { &*(refcon as *const AxCallbackState) };
+    super::guard::guard("an Accessibility notification", (), || unsafe {
+        ax_notification(state, element, notification)
+    });
+}
+
+unsafe fn ax_notification(
+    state: &AxCallbackState,
+    element: AXUIElementRef,
+    notification: CFStringRef,
+) {
     let Some(el) = (unsafe { AxElement::from_get(element) }) else {
         return;
     };

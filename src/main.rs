@@ -2,9 +2,13 @@ mod cli;
 mod compat;
 mod config_loader;
 mod daemon;
+mod hotkeys;
 mod ipc;
+mod mru;
 mod platform;
+mod rescue;
 mod setup;
+mod wm;
 
 use anyhow::Result;
 use clap::Parser;
@@ -54,6 +58,7 @@ fn main() -> Result<()> {
             print!("{}", include_str!("../crates/resources/default-config.kdl"));
             Ok(())
         }
+        Some(Sub::Rescue { after_exit }) => rescue::run(after_exit),
         Some(Sub::SaStatus) => {
             platform::sa::print_status_report();
             Ok(())

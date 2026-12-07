@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use makiwm_layout::geometry::{Logical, Point, Rectangle, Size, Transform};
 use makiwm_layout::{
-    ActivateWindow, AddWindowTarget, AnimationSnapshot, Clock, Layout, LayoutElement, Output,
-    ResizeEdge, ResolvedWindowRules, ScrollDirection, SizingMode, Transaction, WindowPlacement,
+    ActivateWindow, AddWindowTarget, AnimationSnapshot, Clock, LayoutElement, Output,
+    ResizeEdge, ResolvedWindowRules, SizingMode, Transaction, WindowPlacement,
     WorkspaceId,
 };
 use niri_config::binds::Action;
@@ -21,7 +21,7 @@ use niri_config::input::ModKey;
 use niri_config::macos::HideCorner;
 use niri_config::output::OutputName;
 use niri_config::window_rule::Match;
-use niri_config::{Config, WorkspaceReference};
+use niri_config::Config;
 use niri_ipc::{
     Event as IpcEvent, LogicalOutput, Output as IpcOutput, Overview as IpcOverview, Reply, Request,
     Response, Window as IpcWindow, Workspace as IpcWorkspace,
@@ -37,13 +37,16 @@ use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
 use crate::platform::focus_ring::FocusRingOverlay;
 use crate::platform::gestures::{GestureEvent, TrackpadGestures};
+use crate::platform::hotkey_overlay::HotkeyOverlay;
 use crate::platform::keymap::BindMatcher;
 use crate::platform::menubar::MenuBarIndicator;
 use crate::platform::mover::WindowMover;
 use crate::platform::overview::OverviewOverlay;
 use crate::platform::sa::ScriptingAddition;
+use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
 use crate::platform::windows::{self, DiscoveredWindow, WindowEvent, WindowWatcher};
 use crate::platform::{RunLoopSource, RunLoopTimer};
+use crate::wm::{WindowInfo, Wm};
 
 /// A macOS window managed by `makiwm-layout`.
 #[derive(Debug)]
@@ -303,6 +306,39 @@ impl LayoutElement for MacWindow {
     fn set_preferred_scale_transform(&self, _scale: makiwm_layout::Scale, _transform: Transform) {}
 }
 
+impl WindowInfo for MacWindow {
+    fn app_id(&self) -> Option<&str> {
+        (!self.app_id.is_empty()).then_some(self.app_id.as_str())
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+}
+
+/// The switcher state an overlay drawing reflects.
+#[derive(Debug, Clone, PartialEq)]
+struct SwitcherDrawn {
+    ids: Vec<u64>,
+    selected: Option<u64>,
+    label: String,
+}
+
+/// The line above the switcher naming its scope and the keys that change it.
+fn switcher_label(switcher: &crate::mru::Switcher) -> String {
+    use niri_config::MruScope;
+    let scope = match switcher.scope() {
+        MruScope::All => "All windows",
+        MruScope::Workspace => "Current workspace",
+        MruScope::Output => "Current display",
+    };
+    let app = switcher
+        .app_id_filter()
+        .map(|app| format!(" of {app}"))
+        .unwrap_or_default();
+    format!("{scope}{app}    A all · W workspace · O display · Esc cancel")
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ActiveDrag {
     Move { window_id: u64, start_pt: CGPoint },
@@ -314,8 +350,10 @@ struct DaemonState {
     config: Config,
     config_watcher: ConfigWatcher,
     clock: Clock,
-    layout: Layout<MacWindow>,
-    outputs: HashMap<String, (Display, Output)>,
+    /// Layout, outputs, focus history and switcher state; everything not tied to macOS.
+    wm: Wm<MacWindow>,
+    /// Connected displays by name; their layout outputs are in `wm.outputs`.
+    displays: HashMap<String, Display>,
     bind_matcher: Rc<RefCell<BindMatcher>>,
     sa: Arc<ScriptingAddition>,
     mover: WindowMover,
@@ -324,8 +362,10 @@ struct DaemonState {
 
     /// Last focused window we instructed macOS to focus, to avoid feedback loops.
     last_focused_wid: Option<u64>,
-    /// Previous focused window id (for `focus-window-previous`).
-    prev_focused_wid: Option<u64>,
+    /// Whether the window macOS has focused is in native fullscreen. Our overlay windows show
+    /// on every Space, so the focus ring is hidden while this holds; otherwise it would draw
+    /// over a fullscreen video around a window on the desktop behind it.
+    native_fullscreen_focused: bool,
     /// Suppress external focus-changed notifications briefly after our own focus switch.
     ignore_focus_until: Instant,
     /// Last config mtime poll timestamp.
@@ -352,6 +392,14 @@ struct DaemonState {
     menubar: Option<MenuBarIndicator>,
     /// Shared flag read by `CGEventTap` so clicks & Esc/Return are intercepted during Overview.
     overview_open_flag: Rc<Cell<bool>>,
+    /// Recent-windows switcher overlay (None in dry-run).
+    switcher_overlay: Option<SwitcherOverlay>,
+    /// What the switcher overlay last drew, to redraw only on change.
+    switcher_drawn: Option<SwitcherDrawn>,
+    /// "Important Hotkeys" overlay (None in dry-run).
+    hotkey_overlay: Option<HotkeyOverlay>,
+    /// Shared flag read by `CGEventTap`, which reports the next input so the overlay can close.
+    hotkey_overlay_flag: Rc<Cell<bool>>,
     /// Cached placements for hit-testing (focus-follows-mouse & drag start).
     last_placements: Vec<WindowPlacement<u64>>,
     /// Last broadcast IPC snapshots so we only emit EventStream updates when state actually changes.
@@ -370,16 +418,20 @@ impl DaemonState {
         mtm: MainThreadMarker,
     ) -> Self {
         let clock = Clock::default();
-        let layout = Layout::new(clock.clone(), &config);
+        let wm = Wm::new(clock.clone(), &config);
         let sa = Arc::new(ScriptingAddition::new(config.macos.scripting_addition));
         let mover = WindowMover::new(Arc::clone(&sa));
-        let compositor_mod = config.input.mod_key.unwrap_or(ModKey::Alt);
-        let bind_matcher = Rc::new(RefCell::new(BindMatcher::from_config(
-            &config.binds,
-            compositor_mod,
-        )));
+        let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
 
         let corner_radius = resolve_corner_radius(&config);
+        let (switcher_overlay, hotkey_overlay) = if dry_run {
+            (None, None)
+        } else {
+            (
+                Some(SwitcherOverlay::new(mtm)),
+                Some(HotkeyOverlay::new(mtm)),
+            )
+        };
         let (focus_ring, overview, menubar) = if dry_run {
             (None, None, None)
         } else {
@@ -410,15 +462,15 @@ impl DaemonState {
             config,
             config_watcher,
             clock,
-            layout,
-            outputs: HashMap::new(),
+            wm,
+            displays: HashMap::new(),
             bind_matcher,
             sa,
             mover,
             socket_path,
             dry_run,
             last_focused_wid: None,
-            prev_focused_wid: None,
+            native_fullscreen_focused: false,
             ignore_focus_until: Instant::now(),
             last_config_poll: Instant::now(),
             last_sa_poll: Instant::now(),
@@ -432,6 +484,10 @@ impl DaemonState {
             overview,
             menubar,
             overview_open_flag: Rc::new(Cell::new(false)),
+            switcher_overlay,
+            switcher_drawn: None,
+            hotkey_overlay,
+            hotkey_overlay_flag: Rc::new(Cell::new(false)),
             last_placements: Vec::new(),
             last_ipc_workspaces: Vec::new(),
             last_ipc_windows_json: String::new(),
@@ -453,29 +509,30 @@ impl DaemonState {
 
         // Remove disconnected displays.
         let stale: Vec<String> = self
-            .outputs
+            .displays
             .keys()
             .filter(|k| !current_names.contains(*k))
             .cloned()
             .collect();
         for name in stale {
-            if let Some((_, out)) = self.outputs.remove(&name) {
-                tracing::info!("removing disconnected display {name:?}");
-                self.layout.remove_output(&out);
-            }
+            tracing::info!("removing disconnected display {name:?}");
+            self.displays.remove(&name);
+            self.wm.remove_output(&name);
         }
 
         // Add or update connected displays.
         for disp in current {
             let geo = cg_rect_to_logical(disp.frame);
             let work = cg_rect_to_logical(disp.visible_frame);
-            if let Some((old_disp, out)) = self.outputs.get_mut(&disp.name) {
+            if let (Some(old_disp), Some(out)) =
+                (self.displays.get_mut(&disp.name), self.wm.outputs.get(&disp.name))
+            {
                 if *old_disp != disp {
                     out.set_geometry(geo);
                     out.set_working_area(work);
                     out.set_scale(disp.scale);
                     *old_disp = disp;
-                    self.layout.update_output_size(out);
+                    self.wm.layout.update_output_size(out);
                 }
             } else {
                 let out = Output::new(&disp.name, geo, disp.scale);
@@ -497,15 +554,15 @@ impl DaemonState {
                     work.size.h,
                     disp.scale
                 );
-                self.layout.add_output(out.clone(), out_layout_override);
-                self.outputs.insert(disp.name.clone(), (disp, out));
+                self.wm.add_output(out, out_layout_override);
+                self.displays.insert(disp.name.clone(), disp);
             }
         }
     }
 
     fn ensure_named_workspaces(&mut self) {
         for ws_cfg in &self.config.workspaces {
-            self.layout.ensure_named_workspace(ws_cfg);
+            self.wm.layout.ensure_named_workspace(ws_cfg);
         }
     }
 
@@ -521,8 +578,8 @@ impl DaemonState {
         }
 
         if let Some(foc_id) = sys_focused {
-            if self.layout.has_window(&foc_id) {
-                self.layout.activate_window(&foc_id);
+            if self.wm.layout.has_window(&foc_id) {
+                self.wm.layout.activate_window(&foc_id);
                 self.last_focused_wid = Some(foc_id);
             }
         }
@@ -532,7 +589,7 @@ impl DaemonState {
 
     fn add_discovered_window(&mut self, w: DiscoveredWindow, is_at_startup: bool) {
         let id = w.wid as u64;
-        if self.layout.has_window(&id) {
+        if self.wm.layout.has_window(&id) {
             return;
         }
         let mac_win = MacWindow::from_discovered(w, &self.config, is_at_startup);
@@ -548,22 +605,22 @@ impl DaemonState {
         let target_ws_id = rules
             .open_on_workspace
             .as_deref()
-            .and_then(|name| self.layout.find_workspace_by_name(name))
+            .and_then(|name| self.wm.layout.find_workspace_by_name(name))
             .map(|(_, ws)| ws.id());
         let target_out = rules
             .open_on_output
             .iter()
-            .find_map(|name| self.outputs.get(name).map(|(_, o)| o.clone()));
+            .find_map(|name| self.wm.outputs.get(name).cloned());
 
         let target_ws = target_ws_id
-            .and_then(|ws_id| self.layout.find_workspace_by_id(ws_id).map(|(_, ws)| ws))
+            .and_then(|ws_id| self.wm.layout.find_workspace_by_id(ws_id).map(|(_, ws)| ws))
             .or_else(|| {
                 target_out
                     .as_ref()
-                    .and_then(|o| self.layout.monitor_for_output(o))
+                    .and_then(|o| self.wm.layout.monitor_for_output(o))
                     .map(|m| m.active_workspace_ref())
             })
-            .or_else(|| self.layout.active_workspace());
+            .or_else(|| self.wm.layout.active_workspace());
 
         let default_width =
             target_ws.and_then(|ws| ws.resolve_default_width(rules.default_width, is_floating));
@@ -631,7 +688,7 @@ impl DaemonState {
             is_floating
         );
 
-        self.layout.add_window(
+        self.wm.layout.add_window(
             mac_win,
             target,
             default_width,
@@ -642,9 +699,9 @@ impl DaemonState {
         );
 
         if open_fullscreen {
-            self.layout.set_fullscreen(&id, true);
+            self.wm.layout.set_fullscreen(&id, true);
         } else if open_maximized_to_edges {
-            self.layout.set_maximized(&id, true);
+            self.wm.layout.set_maximized(&id, true);
         }
     }
 
@@ -655,48 +712,50 @@ impl DaemonState {
 
         // Commit any pending size/mode requests produced by layout actions.
         let mut updated_ids = Vec::new();
-        self.layout.with_windows(|win, _, _, _| {
+        self.wm.layout.with_windows(|win, _, _, _| {
             if win.commit_pending() {
                 updated_ids.push(win.id);
             }
         });
         for id in updated_ids {
-            self.layout.update_window(&id, None);
+            self.wm.layout.update_window(&id, None);
         }
 
-        self.layout.advance_animations();
-        self.layout.refresh(true);
+        self.wm.layout.advance_animations();
+        self.wm.layout.refresh(true);
 
         // One more commit pass in case refresh() requested configures.
         let mut updated_ids2 = Vec::new();
-        self.layout.with_windows(|win, _, _, _| {
+        self.wm.layout.with_windows(|win, _, _, _| {
             if win.commit_pending() {
                 updated_ids2.push(win.id);
             }
         });
         for id in updated_ids2 {
-            self.layout.update_window(&id, None);
+            self.wm.layout.update_window(&id, None);
         }
 
-        let placements = self.layout.window_placements();
+        let placements = self.wm.layout.window_placements();
         self.last_placements = placements.clone();
+        self.wm.track_focus(&self.config, Instant::now());
 
         if self.dry_run {
             return;
         }
+        self.sync_overlays();
 
-        let overview_open = self.layout.is_overview_open();
+        let overview_open = self.wm.layout.is_overview_open();
         self.overview_open_flag.set(overview_open);
 
         if overview_open {
             if let Some(ref mut fr) = self.focus_ring {
                 fr.hide();
             }
-            let displays: Vec<Display> = self.outputs.values().map(|(d, _)| d.clone()).collect();
+            let displays: Vec<Display> = self.displays.values().cloned().collect();
             let was_open = self.overview.as_ref().is_some_and(|o| o.is_open());
             if !was_open {
                 let mut ids = Vec::new();
-                self.layout.with_windows(|w, _, _, _| ids.push(w.id));
+                self.wm.layout.with_windows(|w, _, _, _| ids.push(w.id));
                 if let Some(ref mut ov) = self.overview {
                     ov.open(&displays, &ids);
                 }
@@ -725,10 +784,10 @@ impl DaemonState {
     }
 
     fn sync_menubar_and_events(&mut self) {
-        let overview_open = self.layout.is_overview_open();
+        let overview_open = self.wm.layout.is_overview_open();
         let workspaces = self.ipc_workspaces();
         let windows = self.ipc_windows();
-        let focused = self.layout.focus_window_id().copied();
+        let focused = self.wm.layout.focus_window_id().copied();
         let perms_ok = self.ax_ready && self.event_tap.is_some();
 
         if let Some(ref mut mb) = self.menubar {
@@ -764,18 +823,25 @@ impl DaemonState {
         let Some(ref mut fr) = self.focus_ring else {
             return;
         };
-        let active_rect = placements
-            .iter()
-            .find(|p| p.is_active && p.visible && !p.is_fullscreen)
-            .map(|p| {
-                CGRect::new(
-                    p.rect.loc.x,
-                    p.rect.loc.y,
-                    p.rect.size.w.max(1.0),
-                    p.rect.size.h.max(1.0),
-                )
-            });
-        fr.update(active_rect);
+        // A window in macOS native fullscreen (e.g. a video the user made fullscreen in the
+        // browser) gets no ring. makiwm's own `fullscreen-window` keeps it.
+        if self.native_fullscreen_focused {
+            fr.update(None, None);
+            return;
+        }
+        let active = placements.iter().find(|p| p.is_active && p.visible);
+        let active_rect = active.map(|p| {
+            CGRect::new(
+                p.rect.loc.x,
+                p.rect.loc.y,
+                p.rect.size.w.max(1.0),
+                p.rect.size.h.max(1.0),
+            )
+        });
+        let bounds = active
+            .and_then(|p| self.displays.get(&p.output_name))
+            .map(|d| d.frame);
+        fr.update(active_rect, bounds);
     }
 
     fn apply_placements(&mut self, placements: &[WindowPlacement<u64>]) {
@@ -783,6 +849,7 @@ impl DaemonState {
         let peek = self.config.macos.off_screen_peek.max(1) as f64;
         let hide_corner = self.config.macos.hide_corner;
         let active_ws_ids: HashSet<WorkspaceId> = self
+            .wm
             .layout
             .monitors()
             .map(|m| m.active_workspace_ref().id())
@@ -792,13 +859,13 @@ impl DaemonState {
         let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, bool)> = Vec::new();
 
         for p in placements {
-            let Some((win, _)) = self.layout.find_window_and_output(&p.id) else {
+            let Some((win, _)) = self.wm.layout.find_window_and_output(&p.id) else {
                 continue;
             };
             let output_rect = self
-                .outputs
+                .displays
                 .get(&p.output_name)
-                .map(|(d, _)| d.frame)
+                .map(|d| d.frame)
                 .unwrap_or_else(|| CGRect::new(0.0, 0.0, 1440.0, 900.0));
 
             let (target_rect, off_screen) = if p.visible {
@@ -867,17 +934,14 @@ impl DaemonState {
     }
 
     fn sync_focus_to_macos(&mut self) {
-        let focused_id = self.layout.focus_window_id().copied();
+        let focused_id = self.wm.layout.focus_window_id().copied();
         if focused_id == self.last_focused_wid {
             return;
-        }
-        if let Some(old) = self.last_focused_wid {
-            self.prev_focused_wid = Some(old);
         }
         self.last_focused_wid = focused_id;
 
         let Some(id) = focused_id else { return };
-        let Some((win, _)) = self.layout.find_window_and_output(&id) else {
+        let Some((win, _)) = self.wm.layout.find_window_and_output(&id) else {
             return;
         };
 
@@ -917,18 +981,19 @@ impl DaemonState {
                 }
                 self.mover.remove_app(pid);
                 let mut to_remove = Vec::new();
-                self.layout.with_windows(|w, _, _, _| {
+                self.wm.layout.with_windows(|w, _, _, _| {
                     if w.pid == pid {
                         to_remove.push(w.id);
                     }
                 });
                 for id in to_remove {
                     self.mover.forget_window(id as CGWindowID);
-                    self.layout.remove_window(&id, Transaction::new());
+                    self.wm.remove_window(id);
                 }
                 self.commit_and_sync(true);
             }
             WindowEvent::AppActivated(pid) => {
+                self.refresh_native_fullscreen_focus();
                 if Instant::now() < self.ignore_focus_until {
                     return;
                 }
@@ -937,7 +1002,7 @@ impl DaemonState {
                 if let Some(win_el) = app_el.focused_window() {
                     if let Some(wid) = win_el.window_id() {
                         let id = wid as u64;
-                        if !self.layout.has_window(&id) {
+                        if !self.wm.layout.has_window(&id) {
                             let (app_id, app_name) = windows::app_info_for_pid(pid);
                             if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, win_el)
                             {
@@ -946,8 +1011,8 @@ impl DaemonState {
                                 }
                             }
                         }
-                        if self.layout.has_window(&id) {
-                            self.layout.activate_window(&id);
+                        if self.wm.layout.has_window(&id) {
+                            self.wm.layout.activate_window(&id);
                             self.last_focused_wid = Some(id);
                             self.commit_and_sync(false);
                         }
@@ -956,14 +1021,14 @@ impl DaemonState {
             }
             WindowEvent::AppHidden(pid) => {
                 let mut to_remove = Vec::new();
-                self.layout.with_windows(|w, _, _, _| {
+                self.wm.layout.with_windows(|w, _, _, _| {
                     if w.pid == pid {
                         to_remove.push(w.id);
                     }
                 });
                 for id in to_remove {
                     self.mover.forget_window(id as CGWindowID);
-                    self.layout.remove_window(&id, Transaction::new());
+                    self.wm.remove_window(id);
                 }
                 self.commit_and_sync(false);
             }
@@ -989,7 +1054,7 @@ impl DaemonState {
                 let id = wid.map(|w| w as u64).or_else(|| {
                     // Fallback: match by AXUIElement CFEqual when wid is already gone.
                     let mut found = None;
-                    self.layout.with_windows(|w, _, _, _| {
+                    self.wm.layout.with_windows(|w, _, _, _| {
                         if w.pid == pid && w.element == element {
                             found = Some(w.id);
                         }
@@ -998,7 +1063,7 @@ impl DaemonState {
                 });
                 if let Some(id) = id {
                     self.mover.forget_window(id as CGWindowID);
-                    self.layout.remove_window(&id, Transaction::new());
+                    self.wm.remove_window(id);
                     if self.last_focused_wid == Some(id) {
                         self.last_focused_wid = None;
                     }
@@ -1006,12 +1071,13 @@ impl DaemonState {
                 }
             }
             WindowEvent::FocusedWindowChanged { pid, element } => {
+                self.refresh_native_fullscreen_focus();
                 if Instant::now() < self.ignore_focus_until {
                     return;
                 }
                 if let Some(wid) = element.window_id() {
                     let id = wid as u64;
-                    if !self.layout.has_window(&id) {
+                    if !self.wm.layout.has_window(&id) {
                         let (app_id, app_name) = windows::app_info_for_pid(pid);
                         if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, element) {
                             if !w.is_minimized && !w.is_native_fullscreen {
@@ -1019,8 +1085,8 @@ impl DaemonState {
                             }
                         }
                     }
-                    if self.layout.has_window(&id) {
-                        self.layout.activate_window(&id);
+                    if self.wm.layout.has_window(&id) {
+                        self.wm.layout.activate_window(&id);
                         self.last_focused_wid = Some(id);
                         self.commit_and_sync(false);
                     }
@@ -1031,7 +1097,7 @@ impl DaemonState {
                     let id = wid as u64;
                     let new_title = element.title().unwrap_or_default();
                     let cfg = &self.config;
-                    self.layout.with_windows_mut(|w, _| {
+                    self.wm.layout.with_windows_mut(|w, _| {
                         if w.id == id && w.title != new_title {
                             w.title = new_title.clone();
                             w.recompute_rules(cfg, false);
@@ -1043,11 +1109,12 @@ impl DaemonState {
                 let Some(wid) = element.window_id() else { return };
                 let id = wid as u64;
                 if element.is_native_fullscreen() {
-                    if self.layout.has_window(&id) {
+                    if self.wm.layout.has_window(&id) {
                         self.mover.forget_window(wid);
-                        self.layout.remove_window(&id, Transaction::new());
-                        self.commit_and_sync(false);
+                        self.wm.remove_window(id);
                     }
+                    self.refresh_native_fullscreen_focus();
+                    self.commit_and_sync(false);
                     return;
                 }
                 if self.mover.is_recent_self_move(wid) {
@@ -1064,7 +1131,7 @@ impl DaemonState {
                     let mut is_floating = false;
                     let mut found = false;
                     let mut floating_resized = false;
-                    self.layout.with_windows_mut(|w, _| {
+                    self.wm.layout.with_windows_mut(|w, _| {
                         if w.id == id {
                             found = true;
                             is_floating = w.is_floating.get();
@@ -1075,7 +1142,7 @@ impl DaemonState {
                         }
                     });
                     if floating_resized {
-                        self.layout.update_window(&id, None);
+                        self.wm.layout.update_window(&id, None);
                     } else if found && !is_floating {
                         // A tiled window was manually dragged or double-clicked to zoom/maximize
                         // via macOS titlebar controls: snap it right back into its tiled column so
@@ -1096,7 +1163,7 @@ impl DaemonState {
                     if let Some(wid) = element.window_id() {
                         let id = wid as u64;
                         self.mover.forget_window(wid);
-                        self.layout.remove_window(&id, Transaction::new());
+                        self.wm.remove_window(id);
                         self.commit_and_sync(true);
                     }
                 } else {
@@ -1112,6 +1179,10 @@ impl DaemonState {
                 self.commit_and_sync(false);
             }
             WindowEvent::SpaceChanged => {
+                // Entering or leaving a fullscreen app switches Spaces.
+                if self.refresh_native_fullscreen_focus() {
+                    self.commit_and_sync(false);
+                }
                 // Discover any windows visible on the newly active macOS Space.
                 let discovered = windows::enumerate_all_windows();
                 let mut added = false;
@@ -1119,7 +1190,7 @@ impl DaemonState {
                     if w.is_minimized || w.is_native_fullscreen {
                         continue;
                     }
-                    if !self.layout.has_window(&(w.wid as u64)) {
+                    if !self.wm.layout.has_window(&(w.wid as u64)) {
                         self.add_discovered_window(w, false);
                         added = true;
                     }
@@ -1131,6 +1202,19 @@ impl DaemonState {
         }
     }
 
+    /// Re-reads whether the focused window is in native fullscreen, hiding or restoring the
+    /// focus ring. Returns whether that changed.
+    fn refresh_native_fullscreen_focus(&mut self) -> bool {
+        let now = windows::system_focused_window_is_native_fullscreen();
+        if now == self.native_fullscreen_focused {
+            return false;
+        }
+        self.native_fullscreen_focused = now;
+        let placements = self.last_placements.clone();
+        self.update_focus_ring(&placements);
+        true
+    }
+
     fn handle_tap_event(&mut self, ev: TapEvent) {
         match ev {
             TapEvent::BindTriggered(action) => {
@@ -1139,20 +1223,24 @@ impl DaemonState {
             TapEvent::OverviewClick(pt) => {
                 let hit = self.overview.as_ref().and_then(|ov| ov.hit_test(pt));
                 if let Some(id) = hit {
-                    if self.layout.has_window(&id) {
-                        self.layout.activate_window(&id);
+                    if self.wm.layout.has_window(&id) {
+                        self.wm.layout.activate_window(&id);
                     }
                 }
-                self.layout.close_overview();
+                self.wm.layout.close_overview();
                 self.commit_and_sync(true);
             }
             TapEvent::OverviewClose => {
-                self.layout.close_overview();
+                self.wm.layout.close_overview();
                 self.commit_and_sync(true);
+            }
+            TapEvent::HideHotkeyOverlay => {
+                self.wm.hotkey_overlay_open = false;
+                self.sync_overlays();
             }
             TapEvent::InteractiveMoveBegin(pt) => {
                 if let Some((win_id, out, local_pt)) = self.hit_window_and_output(pt) {
-                    if self.layout.interactive_move_begin(win_id, &out, local_pt) {
+                    if self.wm.layout.interactive_move_begin(win_id, &out, local_pt) {
                         self.active_drag = Some(ActiveDrag::Move {
                             window_id: win_id,
                             start_pt: pt,
@@ -1169,7 +1257,7 @@ impl DaemonState {
                 {
                     if let Some((out, local_pt)) = self.output_at_point(pt) {
                         let delta = Point::from((pt.x - start_pt.x, pt.y - start_pt.y));
-                        self.layout
+                        self.wm.layout
                             .interactive_move_update(&window_id, delta, out, local_pt);
                         self.commit_and_sync(false);
                     }
@@ -1177,7 +1265,7 @@ impl DaemonState {
             }
             TapEvent::InteractiveMoveEnd => {
                 if let Some(ActiveDrag::Move { window_id, .. }) = self.active_drag.take() {
-                    self.layout.interactive_move_end(&window_id);
+                    self.wm.layout.interactive_move_end(&window_id);
                     self.commit_and_sync(true);
                 }
             }
@@ -1196,7 +1284,7 @@ impl DaemonState {
                     } else {
                         edges |= ResizeEdge::BOTTOM;
                     }
-                    if self.layout.interactive_resize_begin(win_id, edges) {
+                    if self.wm.layout.interactive_resize_begin(win_id, edges) {
                         self.active_drag = Some(ActiveDrag::Resize {
                             window_id: win_id,
                             start_pt: pt,
@@ -1212,13 +1300,13 @@ impl DaemonState {
                 }) = self.active_drag
                 {
                     let delta = Point::from((pt.x - start_pt.x, pt.y - start_pt.y));
-                    self.layout.interactive_resize_update(&window_id, delta);
+                    self.wm.layout.interactive_resize_update(&window_id, delta);
                     self.commit_and_sync(false);
                 }
             }
             TapEvent::InteractiveResizeEnd => {
                 if let Some(ActiveDrag::Resize { window_id, .. }) = self.active_drag.take() {
-                    self.layout.interactive_resize_end(&window_id);
+                    self.wm.layout.interactive_resize_end(&window_id);
                     self.commit_and_sync(true);
                 }
             }
@@ -1240,10 +1328,10 @@ impl DaemonState {
                     })
                     .map(|p| p.id);
                 if let Some(id) = hit {
-                    if self.layout.focus_window_id().copied() != Some(id)
-                        && self.layout.should_trigger_focus_follows_mouse_on(&id)
+                    if self.wm.layout.focus_window_id().copied() != Some(id)
+                        && self.wm.layout.should_trigger_focus_follows_mouse_on(&id)
                     {
-                        self.layout.activate_window_without_raising(&id);
+                        self.wm.layout.activate_window_without_raising(&id);
                         self.commit_and_sync(true);
                     }
                 }
@@ -1254,6 +1342,10 @@ impl DaemonState {
     fn dispatch_action(&mut self, action: Action) {
         tracing::debug!("action: {action:?}");
 
+        let Some(action) = self.wm.dispatch(action, &self.config, Instant::now()) else {
+            self.commit_and_sync(true);
+            return;
+        };
         match action {
             Action::Quit(_) => {
                 tracing::info!("quit requested");
@@ -1283,427 +1375,7 @@ impl DaemonState {
                 }
                 return;
             }
-            Action::CloseWindow => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.close_window_by_id(id);
-                }
-            }
-            Action::CloseWindowById(id) => {
-                self.close_window_by_id(id);
-            }
-            Action::FullscreenWindow => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.toggle_fullscreen(&id);
-                }
-            }
-            Action::FullscreenWindowById(id) => self.layout.toggle_fullscreen(&id),
-            Action::SetWindowFullscreen => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.set_fullscreen(&id, true);
-                }
-            }
-            Action::SetWindowFullscreenById(id) => self.layout.set_fullscreen(&id, true),
-            Action::UnsetWindowFullscreen => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.set_fullscreen(&id, false);
-                }
-            }
-            Action::UnsetWindowFullscreenById(id) => self.layout.set_fullscreen(&id, false),
-            Action::ToggleWindowedFullscreen => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.toggle_windowed_fullscreen(&id);
-                }
-            }
-            Action::ToggleWindowedFullscreenById(id) => {
-                self.layout.toggle_windowed_fullscreen(&id)
-            }
-            Action::SetWindowedFullscreen => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.set_windowed_fullscreen(&id, true);
-                }
-            }
-            Action::SetWindowedFullscreenById(id) => {
-                self.layout.set_windowed_fullscreen(&id, true)
-            }
-            Action::UnsetWindowedFullscreen => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.set_windowed_fullscreen(&id, false);
-                }
-            }
-            Action::UnsetWindowedFullscreenById(id) => {
-                self.layout.set_windowed_fullscreen(&id, false)
-            }
-            Action::MaximizeColumn => self.layout.toggle_full_width(),
-            Action::MaximizeWindowToEdges => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.toggle_maximized(&id);
-                }
-            }
-            Action::MaximizeWindowToEdgesById(id) => self.layout.toggle_maximized(&id),
-            Action::SetWindowMaximizedToEdges => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.set_maximized(&id, true);
-                }
-            }
-            Action::SetWindowMaximizedToEdgesById(id) => self.layout.set_maximized(&id, true),
-            Action::UnsetWindowMaximizedToEdges => {
-                if let Some(id) = self.layout.focus_window_id().copied() {
-                    self.layout.set_maximized(&id, false);
-                }
-            }
-            Action::UnsetWindowMaximizedToEdgesById(id) => self.layout.set_maximized(&id, false),
-            Action::ExpandColumnToAvailableWidth => self.layout.expand_column_to_available_width(),
-
-            // Focus navigation
-            Action::FocusWindow(id) => self.layout.activate_window(&id),
-            Action::FocusWindowPrevious(..) => {
-                if let Some(id) = self.prev_focused_wid {
-                    if self.layout.has_window(&id) {
-                        self.layout.activate_window(&id);
-                    }
-                }
-            }
-            Action::FocusColumnLeft | Action::FocusColumnLeftUnderMouse => {
-                self.layout.focus_left()
-            }
-            Action::FocusColumnRight | Action::FocusColumnRightUnderMouse => {
-                self.layout.focus_right()
-            }
-            Action::FocusColumnFirst => self.layout.focus_column_first(),
-            Action::FocusColumnLast => self.layout.focus_column_last(),
-            Action::FocusColumnRightOrFirst => self.layout.focus_column_right_or_first(),
-            Action::FocusColumnLeftOrLast => self.layout.focus_column_left_or_last(),
-            Action::FocusColumn(idx) => self.layout.focus_column(idx.saturating_sub(1)),
-            Action::FocusWindowInColumn(idx) => self.layout.focus_window_in_column(idx),
-            Action::FocusWindowDown => self.layout.focus_down(),
-            Action::FocusWindowUp => self.layout.focus_up(),
-            Action::FocusWindowDownOrColumnLeft => self.layout.focus_down_or_left(),
-            Action::FocusWindowDownOrColumnRight => self.layout.focus_down_or_right(),
-            Action::FocusWindowUpOrColumnLeft => self.layout.focus_up_or_left(),
-            Action::FocusWindowUpOrColumnRight => self.layout.focus_up_or_right(),
-            Action::FocusWindowOrWorkspaceDown => self.layout.focus_window_or_workspace_down(),
-            Action::FocusWindowOrWorkspaceUp => self.layout.focus_window_or_workspace_up(),
-            Action::FocusWindowTop => self.layout.focus_window_top(),
-            Action::FocusWindowBottom => self.layout.focus_window_bottom(),
-            Action::FocusWindowDownOrTop => self.layout.focus_window_down_or_top(),
-            Action::FocusWindowUpOrBottom => self.layout.focus_window_up_or_bottom(),
-            Action::FocusFloating => self.layout.focus_floating(),
-            Action::FocusTiling => self.layout.focus_tiling(),
-            Action::SwitchFocusBetweenFloatingAndTiling => {
-                self.layout.switch_focus_floating_tiling()
-            }
-
-            // Moving columns / windows
-            Action::MoveColumnLeft(focus) => self.layout.move_left(focus),
-            Action::MoveColumnRight(focus) => self.layout.move_right(focus),
-            Action::MoveColumnToFirst(focus) => self.layout.move_column_to_first(focus),
-            Action::MoveColumnToLast(focus) => self.layout.move_column_to_last(focus),
-            Action::MoveColumnToIndex(idx, focus) => {
-                self.layout.move_column_to_index(idx.saturating_sub(1), focus)
-            }
-            Action::MoveWindowDown(focus) => self.layout.move_down(focus),
-            Action::MoveWindowUp(focus) => self.layout.move_up(focus),
-            Action::MoveWindowDownOrToWorkspaceDown => {
-                self.layout.move_down_or_to_workspace_down()
-            }
-            Action::MoveWindowUpOrToWorkspaceUp => self.layout.move_up_or_to_workspace_up(),
-            Action::ConsumeOrExpelWindowLeft => self.layout.consume_or_expel_window_left(None),
-            Action::ConsumeOrExpelWindowLeftById(id) => {
-                self.layout.consume_or_expel_window_left(Some(&id))
-            }
-            Action::ConsumeOrExpelWindowRight => self.layout.consume_or_expel_window_right(None),
-            Action::ConsumeOrExpelWindowRightById(id) => {
-                self.layout.consume_or_expel_window_right(Some(&id))
-            }
-            Action::ConsumeWindowIntoColumn => self.layout.consume_into_column(),
-            Action::ExpelWindowFromColumn => self.layout.expel_from_column(),
-            Action::SwapWindowLeft(focus) => {
-                self.layout
-                    .swap_window_in_direction(ScrollDirection::Left, focus);
-            }
-            Action::SwapWindowRight(focus) => {
-                self.layout
-                    .swap_window_in_direction(ScrollDirection::Right, focus);
-            }
-            Action::ToggleColumnTabbedDisplay => self.layout.toggle_column_tabbed_display(),
-            Action::SetColumnDisplay(d) => self.layout.set_column_display(d),
-            Action::CenterColumn => self.layout.center_column(),
-            Action::CenterWindow => self.layout.center_window(None),
-            Action::CenterWindowById(id) => self.layout.center_window(Some(&id)),
-            Action::CenterVisibleColumns => self.layout.center_visible_columns(),
-
-            // Sizing & Floating
-            Action::SetColumnWidth(change) => self.layout.set_column_width(change),
-            Action::AdjustColumnSeam(change) => self.layout.adjust_column_seam(change),
-            Action::SetWindowWidth(change) => self.layout.set_window_width(None, change),
-            Action::SetWindowWidthById { id, change } => {
-                self.layout.set_window_width(Some(&id), change)
-            }
-            Action::SetWindowHeight(change) => self.layout.set_window_height(None, change),
-            Action::SetWindowHeightById { id, change } => {
-                self.layout.set_window_height(Some(&id), change)
-            }
-            Action::ResetWindowHeight => self.layout.reset_window_height(None),
-            Action::ResetWindowHeightById(id) => self.layout.reset_window_height(Some(&id)),
-            Action::SwitchPresetColumnWidth => self.layout.toggle_width(true),
-            Action::SwitchPresetColumnWidthBack => self.layout.toggle_width(false),
-            Action::SwitchPresetWindowWidth => self.layout.toggle_window_width(None, true),
-            Action::SwitchPresetWindowWidthBack => self.layout.toggle_window_width(None, false),
-            Action::SwitchPresetWindowWidthById(id) => {
-                self.layout.toggle_window_width(Some(&id), true)
-            }
-            Action::SwitchPresetWindowWidthBackById(id) => {
-                self.layout.toggle_window_width(Some(&id), false)
-            }
-            Action::SwitchPresetWindowHeight => self.layout.toggle_window_height(None, true),
-            Action::SwitchPresetWindowHeightBack => self.layout.toggle_window_height(None, false),
-            Action::SwitchPresetWindowHeightById(id) => {
-                self.layout.toggle_window_height(Some(&id), true)
-            }
-            Action::SwitchPresetWindowHeightBackById(id) => {
-                self.layout.toggle_window_height(Some(&id), false)
-            }
-            Action::ToggleWindowFloating => self.layout.toggle_window_floating(None),
-            Action::ToggleWindowFloatingById(id) => self.layout.toggle_window_floating(Some(&id)),
-            Action::MoveWindowToFloating => self.layout.set_window_floating(None, true),
-            Action::MoveWindowToFloatingById(id) => {
-                self.layout.set_window_floating(Some(&id), true)
-            }
-            Action::MoveWindowToTiling => self.layout.set_window_floating(None, false),
-            Action::MoveWindowToTilingById(id) => {
-                self.layout.set_window_floating(Some(&id), false)
-            }
-            Action::MoveFloatingWindowById { id, x, y } => {
-                self.layout.move_floating_window(id.as_ref(), x, y, true);
-            }
-
-            // Workspaces
-            Action::FocusWorkspaceDown | Action::FocusWorkspaceDownUnderMouse => {
-                self.layout.switch_workspace_down()
-            }
-            Action::FocusWorkspaceUp | Action::FocusWorkspaceUpUnderMouse => {
-                self.layout.switch_workspace_up()
-            }
-            Action::FocusWorkspacePrevious => self.layout.switch_workspace_previous(),
-            Action::FocusWorkspace(ws_ref) => match ws_ref {
-                WorkspaceReference::Index(idx) => {
-                    self.layout
-                        .switch_workspace_auto_back_and_forth(usize::from(idx).saturating_sub(1));
-                }
-                WorkspaceReference::Name(name) => {
-                    if let Some((idx, ws)) = self.layout.find_workspace_by_name(&name) {
-                        if let Some(out) = ws.current_output().cloned() {
-                            self.layout.focus_output(&out);
-                        }
-                        self.layout.switch_workspace_auto_back_and_forth(idx);
-                    }
-                }
-                WorkspaceReference::Id(id) => {
-                    if let Some((idx, ws)) =
-                        self.layout.find_workspace_by_id(WorkspaceId::specific(id))
-                    {
-                        if let Some(out) = ws.current_output().cloned() {
-                            self.layout.focus_output(&out);
-                        }
-                        self.layout.switch_workspace_auto_back_and_forth(idx);
-                    }
-                }
-            },
-            Action::MoveWindowToWorkspaceDown(focus) => {
-                self.layout.move_to_workspace_down(focus)
-            }
-            Action::MoveWindowToWorkspaceUp(focus) => self.layout.move_to_workspace_up(focus),
-            Action::MoveWindowToWorkspace(ws_ref, focus) => {
-                if let Some(idx) = self.resolve_workspace_idx(&ws_ref) {
-                    let act = if focus {
-                        ActivateWindow::Yes
-                    } else {
-                        ActivateWindow::No
-                    };
-                    self.layout.move_to_workspace(None, idx, act);
-                }
-            }
-            Action::MoveWindowToWorkspaceById {
-                window_id,
-                reference,
-                focus,
-            } => {
-                if let Some(idx) = self.resolve_workspace_idx(&reference) {
-                    let act = if focus {
-                        ActivateWindow::Yes
-                    } else {
-                        ActivateWindow::No
-                    };
-                    self.layout.move_to_workspace(Some(&window_id), idx, act);
-                }
-            }
-            Action::MoveColumnToWorkspaceDown(focus) => {
-                self.layout.move_column_to_workspace_down(focus)
-            }
-            Action::MoveColumnToWorkspaceUp(focus) => {
-                self.layout.move_column_to_workspace_up(focus)
-            }
-            Action::MoveColumnToWorkspace(ws_ref, focus) => {
-                if let Some(idx) = self.resolve_workspace_idx(&ws_ref) {
-                    self.layout.move_column_to_workspace(idx, focus);
-                }
-            }
-            Action::MoveWindowToNewWorkspaceBelow(reference, focus) => {
-                self.move_to_new_workspace(reference, true, focus, false)
-            }
-            Action::MoveWindowToNewWorkspaceAbove(reference, focus) => {
-                self.move_to_new_workspace(reference, false, focus, false)
-            }
-            Action::MoveColumnToNewWorkspaceBelow(reference, focus) => {
-                self.move_to_new_workspace(reference, true, focus, true)
-            }
-            Action::MoveColumnToNewWorkspaceAbove(reference, focus) => {
-                self.move_to_new_workspace(reference, false, focus, true)
-            }
-            Action::MoveWorkspaceDown => self.layout.move_workspace_down(),
-            Action::MoveWorkspaceUp => self.layout.move_workspace_up(),
-            Action::MoveWorkspaceToIndex(idx) => {
-                self.layout
-                    .move_workspace_to_idx(None, idx.saturating_sub(1));
-            }
-            Action::MoveWorkspaceToIndexByRef { new_idx, reference } => {
-                if let Some(r) = self.resolve_workspace_ref(&reference) {
-                    self.layout
-                        .move_workspace_to_idx(Some(r), new_idx.saturating_sub(1));
-                }
-            }
-            Action::SetWorkspaceName(name) => self.layout.set_workspace_name(name, None),
-            Action::SetWorkspaceNameByRef { name, reference } => {
-                self.layout.set_workspace_name(name, Some(reference));
-            }
-            Action::UnsetWorkspaceName => self.layout.unset_workspace_name(None),
-            Action::UnsetWorkSpaceNameByRef(r) => self.layout.unset_workspace_name(Some(r)),
-
-            // Monitors
-            Action::FocusMonitorLeft => self.focus_monitor_dir(-1, 0),
-            Action::FocusMonitorRight => self.focus_monitor_dir(1, 0),
-            Action::FocusMonitorUp => self.focus_monitor_dir(0, -1),
-            Action::FocusMonitorDown => self.focus_monitor_dir(0, 1),
-            Action::FocusMonitorNext => self.cycle_monitor(1),
-            Action::FocusMonitorPrevious => self.cycle_monitor(-1),
-            Action::FocusMonitor(name) => {
-                if let Some((_, out)) = self.outputs.get(&name).cloned() {
-                    self.layout.focus_output(&out);
-                }
-            }
-            Action::FocusColumnOrMonitorLeft => {
-                if let Some(out) = self.neighbor_output(-1, 0) {
-                    self.layout.focus_column_left_or_output(&out);
-                } else {
-                    self.layout.focus_left();
-                }
-            }
-            Action::FocusColumnOrMonitorRight => {
-                if let Some(out) = self.neighbor_output(1, 0) {
-                    self.layout.focus_column_right_or_output(&out);
-                } else {
-                    self.layout.focus_right();
-                }
-            }
-            Action::FocusWindowOrMonitorUp => {
-                if let Some(out) = self.neighbor_output(0, -1) {
-                    self.layout.focus_window_up_or_output(&out);
-                } else {
-                    self.layout.focus_up();
-                }
-            }
-            Action::FocusWindowOrMonitorDown => {
-                if let Some(out) = self.neighbor_output(0, 1) {
-                    self.layout.focus_window_down_or_output(&out);
-                } else {
-                    self.layout.focus_down();
-                }
-            }
-            Action::MoveColumnLeftOrToMonitorLeft => {
-                if let Some(out) = self.neighbor_output(-1, 0) {
-                    self.layout.move_column_left_or_to_output(&out);
-                } else {
-                    self.layout.move_left(true);
-                }
-            }
-            Action::MoveColumnRightOrToMonitorRight => {
-                if let Some(out) = self.neighbor_output(1, 0) {
-                    self.layout.move_column_right_or_to_output(&out);
-                } else {
-                    self.layout.move_right(true);
-                }
-            }
-            Action::MoveWindowToMonitorLeft => self.move_window_to_dir(None, -1, 0),
-            Action::MoveWindowToMonitorRight => self.move_window_to_dir(None, 1, 0),
-            Action::MoveWindowToMonitorUp => self.move_window_to_dir(None, 0, -1),
-            Action::MoveWindowToMonitorDown => self.move_window_to_dir(None, 0, 1),
-            Action::MoveWindowToMonitorNext => self.move_window_to_cycled(1),
-            Action::MoveWindowToMonitorPrevious => self.move_window_to_cycled(-1),
-            Action::MoveWindowToMonitor(name) => {
-                if let Some((_, out)) = self.outputs.get(&name).cloned() {
-                    self.layout
-                        .move_to_output(None, &out, None, ActivateWindow::Yes);
-                }
-            }
-            Action::MoveWindowToMonitorById { id, output } => {
-                if let Some((_, out)) = self.outputs.get(&output).cloned() {
-                    self.layout
-                        .move_to_output(Some(&id), &out, None, ActivateWindow::Yes);
-                }
-            }
-            Action::MoveColumnToMonitorLeft => self.move_column_to_dir(-1, 0),
-            Action::MoveColumnToMonitorRight => self.move_column_to_dir(1, 0),
-            Action::MoveColumnToMonitorUp => self.move_column_to_dir(0, -1),
-            Action::MoveColumnToMonitorDown => self.move_column_to_dir(0, 1),
-            Action::MoveColumnToMonitorNext => self.move_column_to_cycled(1),
-            Action::MoveColumnToMonitorPrevious => self.move_column_to_cycled(-1),
-            Action::MoveColumnToMonitor(name) => {
-                if let Some((_, out)) = self.outputs.get(&name).cloned() {
-                    self.layout.move_column_to_output(&out, None, true);
-                }
-            }
-            Action::MoveWorkspaceToMonitor(name) => {
-                if let Some((_, out)) = self.outputs.get(&name).cloned() {
-                    self.layout.move_workspace_to_output(&out);
-                }
-            }
-            Action::MoveWorkspaceToMonitorLeft => self.move_workspace_to_dir(-1, 0),
-            Action::MoveWorkspaceToMonitorRight => self.move_workspace_to_dir(1, 0),
-            Action::MoveWorkspaceToMonitorUp => self.move_workspace_to_dir(0, -1),
-            Action::MoveWorkspaceToMonitorDown => self.move_workspace_to_dir(0, 1),
-            Action::MoveWorkspaceToMonitorNext => {
-                if let Some(out) = self.cycled_output(1) {
-                    self.layout.move_workspace_to_output(&out);
-                }
-            }
-            Action::MoveWorkspaceToMonitorPrevious => {
-                if let Some(out) = self.cycled_output(-1) {
-                    self.layout.move_workspace_to_output(&out);
-                }
-            }
-            Action::MoveWorkspaceToMonitorByRef {
-                output_name,
-                reference,
-            } => {
-                let target = self.outputs.get(&output_name).map(|(_, o)| o.clone());
-                if let (Some((old_output, old_idx)), Some(new_output)) =
-                    (self.resolve_workspace_ref(&reference), target)
-                {
-                    self.layout
-                        .move_workspace_to_output_by_id(old_idx, old_output, &new_output);
-                }
-            }
-
-            // Overview
-            Action::ToggleOverview => self.layout.toggle_overview(),
-            Action::OpenOverview => {
-                self.layout.open_overview();
-            }
-            Action::CloseOverview => {
-                self.layout.close_overview();
-            }
-
-            // Config reload
+            Action::CloseWindowById(id) => self.close_window_by_id(id),
             Action::LoadConfigFile(path) => {
                 let res = if let Some(p) = path {
                     Config::load(std::path::Path::new(&p))
@@ -1717,7 +1389,6 @@ impl DaemonState {
                     Err(err) => tracing::error!("failed to reload config: {err}"),
                 }
             }
-
             other => {
                 match crate::compat::action_support(&other) {
                     Some(reason) => tracing::debug!(
@@ -1735,149 +1406,8 @@ impl DaemonState {
     }
 
     fn close_window_by_id(&mut self, id: u64) {
-        if let Some((win, _)) = self.layout.find_window_and_output(&id) {
+        if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
             win.element.close(win.pid);
-        }
-    }
-
-    fn resolve_workspace_idx(&self, ws_ref: &WorkspaceReference) -> Option<usize> {
-        match ws_ref {
-            WorkspaceReference::Index(idx) => Some(usize::from(*idx).saturating_sub(1)),
-            WorkspaceReference::Name(name) => {
-                self.layout.find_workspace_by_name(name).map(|(i, _)| i)
-            }
-            WorkspaceReference::Id(id) => self
-                .layout
-                .find_workspace_by_id(WorkspaceId::specific(*id))
-                .map(|(i, _)| i),
-        }
-    }
-
-    fn neighbor_output(&self, dx: i32, dy: i32) -> Option<Output> {
-        let active = self.layout.active_output()?;
-        let cur = active.geometry();
-        let cur_cx = cur.loc.x + cur.size.w / 2;
-        let cur_cy = cur.loc.y + cur.size.h / 2;
-
-        self.outputs
-            .values()
-            .filter(|(_, o)| o != active)
-            .filter_map(|(_, o)| {
-                let g = o.geometry();
-                let cx = g.loc.x + g.size.w / 2;
-                let cy = g.loc.y + g.size.h / 2;
-                let rx = cx - cur_cx;
-                let ry = cy - cur_cy;
-                let matches = (dx < 0 && rx < 0)
-                    || (dx > 0 && rx > 0)
-                    || (dy < 0 && ry < 0)
-                    || (dy > 0 && ry > 0);
-                matches.then_some((rx * rx + ry * ry, o.clone()))
-            })
-            .min_by_key(|(dist, _)| *dist)
-            .map(|(_, o)| o)
-    }
-
-    fn focus_monitor_dir(&mut self, dx: i32, dy: i32) {
-        if let Some(out) = self.neighbor_output(dx, dy) {
-            self.layout.focus_output(&out);
-        }
-    }
-
-    /// The monitor `step` places away from the active one, ordered left-to-right then
-    /// top-to-bottom and wrapping around. `None` with fewer than two monitors.
-    fn cycled_output(&self, step: isize) -> Option<Output> {
-        let mut outs: Vec<Output> = self.outputs.values().map(|(_, o)| o.clone()).collect();
-        outs.sort_by_key(|o| (o.geometry().loc.x, o.geometry().loc.y));
-        if outs.len() <= 1 {
-            return None;
-        }
-        let cur_idx = self
-            .layout
-            .active_output()
-            .and_then(|a| outs.iter().position(|o| o == a))
-            .unwrap_or(0);
-        let next = (cur_idx as isize + step).rem_euclid(outs.len() as isize) as usize;
-        Some(outs.swap_remove(next))
-    }
-
-    fn cycle_monitor(&mut self, step: isize) {
-        if let Some(out) = self.cycled_output(step) {
-            self.layout.focus_output(&out);
-        }
-    }
-
-    fn move_window_to_cycled(&mut self, step: isize) {
-        if let Some(out) = self.cycled_output(step) {
-            self.layout
-                .move_to_output(None, &out, None, ActivateWindow::Yes);
-        }
-    }
-
-    fn move_column_to_cycled(&mut self, step: isize) {
-        if let Some(out) = self.cycled_output(step) {
-            self.layout.move_column_to_output(&out, None, true);
-        }
-    }
-
-    fn move_workspace_to_dir(&mut self, dx: i32, dy: i32) {
-        if let Some(out) = self.neighbor_output(dx, dy) {
-            self.layout.move_workspace_to_output(&out);
-        }
-    }
-
-    /// Resolves a workspace reference to its output and index on that output, the shape the
-    /// layout's by-reference APIs take. An index reference means the active output (`None`).
-    fn resolve_workspace_ref(
-        &self,
-        reference: &WorkspaceReference,
-    ) -> Option<(Option<Output>, usize)> {
-        match reference {
-            WorkspaceReference::Index(i) => Some((None, usize::from(*i).saturating_sub(1))),
-            WorkspaceReference::Name(name) => self
-                .layout
-                .find_workspace_by_name(name)
-                .map(|(i, ws)| (ws.current_output().cloned(), i)),
-            WorkspaceReference::Id(id) => self
-                .layout
-                .find_workspace_by_id(WorkspaceId::specific(*id))
-                .map(|(i, ws)| (ws.current_output().cloned(), i)),
-        }
-    }
-
-    fn move_to_new_workspace(
-        &mut self,
-        reference: Option<WorkspaceReference>,
-        below: bool,
-        focus: bool,
-        column: bool,
-    ) {
-        let reference = match reference {
-            Some(r) => match self.resolve_workspace_ref(&r) {
-                Some(resolved) => Some(resolved),
-                // niri ignores the action when the reference doesn't match a workspace.
-                None => return,
-            },
-            None => None,
-        };
-        if column {
-            self.layout
-                .move_column_to_new_workspace(reference, below, focus);
-        } else {
-            self.layout.move_to_new_workspace(reference, below, focus);
-        }
-    }
-
-    fn move_window_to_dir(&mut self, id: Option<&u64>, dx: i32, dy: i32) {
-        if let Some(out) = self.neighbor_output(dx, dy) {
-            self.layout
-                .move_to_output(id, &out, None, ActivateWindow::Yes);
-        }
-    }
-
-    fn move_column_to_dir(&mut self, dx: i32, dy: i32) {
-        if let Some(out) = self.neighbor_output(dx, dy) {
-            self.layout.move_column_to_output(&out, None, true);
         }
     }
 
@@ -1885,9 +1415,13 @@ impl DaemonState {
         tracing::info!("reloading configuration");
         log_config_warnings(&cfg);
         self.sa.set_enabled(cfg.macos.scripting_addition);
-        let compositor_mod = cfg.input.mod_key.unwrap_or(ModKey::Alt);
-        *self.bind_matcher.borrow_mut() = BindMatcher::from_config(&cfg.binds, compositor_mod);
-        self.layout.update_config(&cfg);
+        *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
+        // Redraw open overlays with the new binds and style on the next sync.
+        if let Some(overlay) = &mut self.hotkey_overlay {
+            overlay.hide();
+        }
+        self.switcher_drawn = None;
+        self.wm.layout.update_config(&cfg);
         let corner_radius = resolve_corner_radius(&cfg);
         if let Some(ref mut fr) = self.focus_ring {
             fr.update_config(&cfg.layout.focus_ring, corner_radius);
@@ -1912,7 +1446,7 @@ impl DaemonState {
         self.config = cfg;
         self.ensure_named_workspaces();
         let cfg_ref = &self.config;
-        self.layout.with_windows_mut(|w, _| {
+        self.wm.layout.with_windows_mut(|w, _| {
             w.recompute_rules(cfg_ref, false);
         });
         self.commit_and_sync(false);
@@ -1923,30 +1457,31 @@ impl DaemonState {
             Request::Version => Ok(Response::Version(env!("CARGO_PKG_VERSION").to_string())),
             Request::Outputs => {
                 let mut map = HashMap::new();
-                for (name, (disp, _)) in &self.outputs {
+                for (name, disp) in &self.displays {
                     map.insert(name.clone(), display_to_ipc(disp));
                 }
                 Ok(Response::Outputs(map))
             }
             Request::FocusedOutput => {
                 let out = self
+                    .wm
                     .layout
                     .active_output()
-                    .and_then(|o| self.outputs.get(&o.name()))
-                    .map(|(d, _)| display_to_ipc(d));
+                    .and_then(|o| self.displays.get(&o.name()))
+                    .map(display_to_ipc);
                 Ok(Response::FocusedOutput(out))
             }
             Request::Workspaces => Ok(Response::Workspaces(self.ipc_workspaces())),
             Request::Windows => Ok(Response::Windows(self.ipc_windows())),
             Request::FocusedWindow => {
-                let focused_id = self.layout.focus_window_id().copied();
+                let focused_id = self.wm.layout.focus_window_id().copied();
                 let win = focused_id.and_then(|id| {
                     self.ipc_windows().into_iter().find(|w| w.id == id)
                 });
                 Ok(Response::FocusedWindow(win))
             }
             Request::OverviewState => Ok(Response::OverviewState(IpcOverview {
-                is_open: self.layout.is_overview_open(),
+                is_open: self.wm.layout.is_overview_open(),
             })),
             Request::Action(ipc_action) => {
                 self.dispatch_action(Action::from(ipc_action));
@@ -1959,9 +1494,9 @@ impl DaemonState {
     }
 
     fn ipc_workspaces(&self) -> Vec<IpcWorkspace> {
-        let active_out = self.layout.active_output();
+        let active_out = self.wm.layout.active_output();
         let mut out = Vec::new();
-        for (mon, idx, ws) in self.layout.workspaces() {
+        for (mon, idx, ws) in self.wm.layout.workspaces() {
             let output_name = mon.map(|m| m.output_name().to_string());
             let is_active = mon.is_some_and(|m| m.active_workspace_idx() == idx);
             let is_focused =
@@ -1982,9 +1517,9 @@ impl DaemonState {
     }
 
     fn ipc_windows(&self) -> Vec<IpcWindow> {
-        let focused_id = self.layout.focus_window_id().copied();
+        let focused_id = self.wm.layout.focus_window_id().copied();
         let mut out = Vec::new();
-        self.layout.with_windows(|w, _output, ws_id, layout| {
+        self.wm.layout.with_windows(|w, _output, ws_id, layout| {
             out.push(IpcWindow {
                 id: w.id,
                 title: Some(w.title.clone()),
@@ -2021,15 +1556,16 @@ impl DaemonState {
     }
 
     fn output_at_point(&self, pt: CGPoint) -> Option<(Output, Point<f64, Logical>)> {
-        self.outputs
+        self.displays
             .values()
-            .find(|(d, _)| {
+            .find(|d| {
                 pt.x >= d.frame.origin.x
                     && pt.x <= d.frame.origin.x + d.frame.size.width
                     && pt.y >= d.frame.origin.y
                     && pt.y <= d.frame.origin.y + d.frame.size.height
             })
-            .or_else(|| self.outputs.values().next())
+            .or_else(|| self.displays.values().next())
+            .and_then(|d| self.wm.outputs.get(&d.name).map(|out| (d, out)))
             .map(|(d, out)| {
                 (
                     out.clone(),
@@ -2057,38 +1593,38 @@ impl DaemonState {
         for ev in pending {
             match ev {
                 GestureEvent::ViewOffsetBegin => {
-                    if let Some(out) = self.layout.active_output().cloned() {
-                        self.layout.view_offset_gesture_begin(&out, None, true);
+                    if let Some(out) = self.wm.layout.active_output().cloned() {
+                        self.wm.layout.view_offset_gesture_begin(&out, None, true);
                     }
                 }
                 GestureEvent::ViewOffsetUpdate { delta_x, timestamp } => {
-                    self.layout
+                    self.wm.layout
                         .view_offset_gesture_update(delta_x, timestamp, true);
                 }
                 GestureEvent::ViewOffsetEnd => {
-                    self.layout.view_offset_gesture_end(Some(true));
+                    self.wm.layout.view_offset_gesture_end(Some(true));
                     needs_focus_sync = true;
                 }
                 GestureEvent::WorkspaceBegin => {
-                    if let Some(out) = self.layout.active_output().cloned() {
-                        self.layout.workspace_switch_gesture_begin(&out, true);
+                    if let Some(out) = self.wm.layout.active_output().cloned() {
+                        self.wm.layout.workspace_switch_gesture_begin(&out, true);
                     }
                 }
                 GestureEvent::WorkspaceUpdate { delta_y, timestamp } => {
-                    self.layout
+                    self.wm.layout
                         .workspace_switch_gesture_update(delta_y, timestamp, true);
                 }
                 GestureEvent::WorkspaceEnd => {
-                    self.layout.workspace_switch_gesture_end(Some(true));
+                    self.wm.layout.workspace_switch_gesture_end(Some(true));
                     needs_focus_sync = true;
                 }
                 GestureEvent::ToggleOverview => {
-                    self.layout.toggle_overview();
+                    self.wm.layout.toggle_overview();
                     needs_focus_sync = true;
                 }
                 GestureEvent::CloseOverview => {
-                    if self.layout.is_overview_open() {
-                        self.layout.close_overview();
+                    if self.wm.layout.is_overview_open() {
+                        self.wm.layout.close_overview();
                         needs_focus_sync = true;
                     }
                 }
@@ -2113,10 +1649,10 @@ impl DaemonState {
                         windows: self.ipc_windows(),
                     },
                     IpcEvent::WindowFocusChanged {
-                        id: self.layout.focus_window_id().copied(),
+                        id: self.wm.layout.focus_window_id().copied(),
                     },
                     IpcEvent::OverviewOpenedOrClosed {
-                        is_open: self.layout.is_overview_open(),
+                        is_open: self.wm.layout.is_overview_open(),
                     },
                 ];
                 if let Some(ref srv) = self.ipc_server {
@@ -2156,10 +1692,11 @@ impl DaemonState {
             if self.event_tap.is_none() && self.ax_ready {
                 let matcher = Rc::clone(&self.bind_matcher);
                 let overview_flag = Rc::clone(&self.overview_open_flag);
+                let hotkey_flag = Rc::clone(&self.hotkey_overlay_flag);
                 let ffm = self.config.input.focus_follows_mouse.is_some();
                 let state_tap = Rc::clone(self_rc);
                 if let Some(tap) =
-                    EventTap::install(matcher, overview_flag, ffm, false, move |ev| {
+                    EventTap::install(matcher, overview_flag, hotkey_flag, ffm, false, move |ev| {
                         if let Ok(mut st) = state_tap.try_borrow_mut() {
                             st.handle_tap_event(ev);
                         }
@@ -2168,6 +1705,7 @@ impl DaemonState {
                     tracing::info!("CGEventTap attached — global keybinds are now active");
                     self.event_tap = Some(tap);
                     self.sync_menubar_and_events();
+                    self.sync_overlays();
                 }
             }
 
@@ -2188,9 +1726,106 @@ impl DaemonState {
             }
         }
 
-        if self.layout.are_animations_ongoing(None) {
+        // Apply debounced focus stamps, and show the switcher once its open delay has passed.
+        self.wm.track_focus(&self.config, Instant::now());
+        if self.wm.switcher.is_some() {
+            self.sync_overlays();
+        }
+
+        if self.wm.layout.are_animations_ongoing(None) {
             self.commit_and_sync(false);
         }
+    }
+
+    /// Shows, redraws or hides the switcher and hotkey overlays to match `wm`, and tells the
+    /// event tap which of them are open.
+    fn sync_overlays(&mut self) {
+        self.bind_matcher
+            .borrow_mut()
+            .set_switcher_open(self.wm.switcher.is_some());
+        self.hotkey_overlay_flag.set(self.wm.hotkey_overlay_open);
+
+        let active_display = self
+            .wm
+            .layout
+            .active_output()
+            .and_then(|o| self.displays.get(&o.name()))
+            .cloned();
+
+        // Without the event tap no key press could close the hotkey overlay, so it waits until
+        // the tap is attached (Input Monitoring granted).
+        let can_show_hotkeys = self.event_tap.is_some();
+        if let Some(overlay) = &mut self.hotkey_overlay {
+            let open = self.wm.hotkey_overlay_open && can_show_hotkeys;
+            match (&active_display, open, overlay.is_visible()) {
+                (Some(display), true, false) => {
+                    let output = &display.name;
+                    tracing::debug!("showing hotkey overlay on {output}");
+                    overlay.show(display, &crate::hotkeys::rows(&self.config));
+                }
+                (_, false, true) => {
+                    tracing::debug!("hiding hotkey overlay");
+                    overlay.hide();
+                }
+                _ => {}
+            }
+        }
+
+        let Some(overlay) = &mut self.switcher_overlay else {
+            return;
+        };
+        let wanted = self
+            .wm
+            .switcher
+            .as_ref()
+            .filter(|sw| Instant::now() >= sw.show_at)
+            .map(|sw| SwitcherDrawn {
+                ids: sw.visible().map(|e| e.id).collect(),
+                selected: sw.current(),
+                label: switcher_label(sw),
+            });
+        if wanted == self.switcher_drawn {
+            return;
+        }
+        match (&wanted, self.wm.switcher.as_ref()) {
+            (Some(drawn), Some(sw)) => {
+                let display = self
+                    .displays
+                    .get(&sw.output)
+                    .cloned()
+                    .or(active_display);
+                let Some(display) = display else { return };
+                let cards: Vec<SwitcherCard> = sw
+                    .visible()
+                    .map(|e| {
+                        let size = self
+                            .wm
+                            .layout
+                            .find_window_and_output(&e.id)
+                            .map(|(w, _)| w.size())
+                            .unwrap_or_else(|| Size::from((800, 600)));
+                        SwitcherCard {
+                            id: e.id,
+                            title: e.title.clone(),
+                            app_id: e.app_id.clone(),
+                            width: size.w as f64,
+                            height: size.h as f64,
+                        }
+                    })
+                    .collect();
+                let rw = &self.config.recent_windows;
+                let style = SwitcherStyle {
+                    highlight_color: rw.highlight.active_color,
+                    highlight_padding: rw.highlight.padding,
+                    highlight_radius: rw.highlight.corner_radius,
+                    max_height: rw.previews.max_height,
+                    max_scale: rw.previews.max_scale,
+                };
+                overlay.show(&display, &cards, drawn.selected, &drawn.label, style);
+            }
+            _ => overlay.hide(),
+        }
+        self.switcher_drawn = wanted;
     }
 
     fn spawn_startup_commands(&self) {
@@ -2291,8 +1926,8 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
     let state = DaemonState::new(config, watcher, ipc::default_socket_path(), true, mtm);
     println!("  SA socket active:        {}", state.sa.is_active());
 
-    println!("\nDisplays ({}):", state.outputs.len());
-    for (disp, _) in state.outputs.values() {
+    println!("\nDisplays ({}):", state.displays.len());
+    for disp in state.displays.values() {
         println!(
             "  - {:?} (id={}): frame=({:.0},{:.0} {:.0}x{:.0}) visible=({:.0},{:.0} {:.0}x{:.0}) scale={:.1}{}",
             disp.name,
@@ -2313,6 +1948,7 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
     println!("\nComputed window placements ({}):", state.last_placements.len());
     for p in &state.last_placements {
         let info = state
+            .wm
             .layout
             .find_window_and_output(&p.id)
             .map(|(w, _)| format!("app={:?} title={:?}", w.app_id, w.title))
@@ -2358,6 +1994,8 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let cfg_path = resolve_config_path(config_path);
     let (config, config_watcher) = ConfigWatcher::load(cfg_path, true)?;
     log_config_warnings(&config);
+    // Brings windows back on screen once this process ends, even if it crashes.
+    crate::rescue::spawn_watchdog();
     let fps = config.macos.animation_fps.max(1) as f64;
     let ffm = config.input.focus_follows_mouse.is_some();
     let socket_path = socket_override.unwrap_or_else(ipc::default_socket_path);
@@ -2400,14 +2038,23 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     // 3. Install global CGEventTap for niri keybinds & mouse/wheel binds (or retry in tick()).
     let matcher = Rc::clone(&state.borrow().bind_matcher);
     let overview_open_flag = Rc::clone(&state.borrow().overview_open_flag);
+    let hotkey_overlay_flag = Rc::clone(&state.borrow().hotkey_overlay_flag);
     let state_tap = Rc::clone(&state);
-    let tap = EventTap::install(matcher, overview_open_flag, ffm, false, move |ev| {
-        if let Ok(mut st) = state_tap.try_borrow_mut() {
-            st.handle_tap_event(ev);
-        }
-    });
+    let tap = EventTap::install(
+        matcher,
+        overview_open_flag,
+        hotkey_overlay_flag,
+        ffm,
+        false,
+        move |ev| {
+            if let Ok(mut st) = state_tap.try_borrow_mut() {
+                st.handle_tap_event(ev);
+            }
+        },
+    );
     state.borrow_mut().event_tap = tap;
     state.borrow_mut().sync_menubar_and_events();
+    state.borrow_mut().sync_overlays();
 
     // 4. Start repeating frame timer for animations, permission hot-attach & config hot-reload.
     let state_tick = Rc::clone(&state);

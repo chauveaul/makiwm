@@ -243,9 +243,11 @@ fn default_binds() -> Vec<Bind> {
         }));
     };
 
+    // makiwm: niri also binds Alt+grave and Mod+grave to the switcher filtered to the focused
+    // app. On macOS, Option+` is the dead key for typing grave accents (è, à), so makiwm leaves
+    // those out of the defaults; users can add them in `recent-windows { binds { } }`.
     for base_mod in [Modifiers::ALT, Modifiers::COMPOSITOR] {
         push(Keysym::Tab, base_mod, MruFilter::All);
-        push(Keysym::grave, base_mod, MruFilter::AppId);
     }
 
     rv

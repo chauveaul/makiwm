@@ -196,6 +196,26 @@ hotkey-overlay {
     // skip-at-startup
 }
 
+// The recent-windows switcher: hold Mod and tap Tab to cycle through windows,
+// most recently used first (Mod+Shift+Tab goes back), then release Mod to switch.
+// Find more information on the wiki:
+// https://niri-wm.github.io/niri/Configuration:-Recent-Windows
+recent-windows {
+    // Uncomment this line to turn the switcher off.
+    // off
+
+    // Unlike niri, makiwm doesn't bind Mod+` by default, because Option+` types
+    // grave accents (è, à) on macOS. To cycle through the focused app's windows
+    // with it anyway, remove the "/-" before "binds". A binds section replaces
+    // the built-in switcher binds, which is why it lists the Tab binds too.
+    /-binds {
+        Mod+Tab { next-window; }
+        Mod+Shift+Tab { previous-window; }
+        Mod+grave { next-window filter="app-id"; }
+        Mod+Shift+grave { previous-window filter="app-id"; }
+    }
+}
+
 // You can change the path where screenshots are saved.
 // A ~ at the front will be expanded to the home directory.
 // The path is formatted with strftime(3) to give you the screenshot date and time.
@@ -248,6 +268,10 @@ binds {
     //
     // Most actions that you can bind here can also be invoked programmatically with
     // `makiwm msg action <action>`.
+
+    // Mod-Shift-/, which is usually the same as Mod-?,
+    // shows a list of important hotkeys.
+    Mod+Shift+Slash { show-hotkey-overlay; }
 
     // Suggested binds for running macOS applications.
     // Replace Terminal / Finder with your preferred terminal (e.g. Ghostty, WezTerm, iTerm2)

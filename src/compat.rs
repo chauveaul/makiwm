@@ -5,7 +5,6 @@
 //! and config (re)loads can tell the user instead of the bind silently doing nothing.
 
 use niri_config::binds::{Action, Bind, BoundAction, Key, Modifiers, Trigger};
-use niri_config::recent_windows::RecentWindows;
 use niri_config::Config;
 
 /// Why makiwm doesn't run an action.
@@ -67,21 +66,12 @@ pub fn action_support(action: &Action) -> Option<Unsupported> {
         | Action::GlobalShortcutDeactivateAction(_)
         | Action::TestAction => Unavailable("makiwm doesn't composite the screen itself"),
 
-        Action::ShowHotkeyOverlay
-        | Action::SwitchLayout(_)
+        Action::SwitchLayout(_)
         | Action::SetWindowUrgent(_)
         | Action::UnsetWindowUrgent(_)
         | Action::ToggleWindowUrgent(_)
         | Action::ToggleWindowRuleOpacity
-        | Action::ToggleWindowRuleOpacityById(_)
-        | Action::MruAdvance { .. }
-        | Action::MruConfirm
-        | Action::MruCancel
-        | Action::MruCloseCurrentWindow
-        | Action::MruFirst
-        | Action::MruLast
-        | Action::MruSetScope(_)
-        | Action::MruCycleScope => NotYet,
+        | Action::ToggleWindowRuleOpacityById(_) => NotYet,
 
         _ => return None,
     };
@@ -94,15 +84,6 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
     for bind in &config.binds.0 {
         bind_warnings(bind, "binds", &mut warnings);
     }
-    // niri fills in its own Alt+Tab-style recent-windows binds when the config doesn't set any,
-    // so only a section the user wrote is worth mentioning.
-    if config.recent_windows != RecentWindows::default() {
-        warnings.push(format!(
-            "recent-windows: {}",
-            Unsupported::NotYet.describe()
-        ));
-    }
-
     let switches = &config.switch_events;
     let switch_names = [
         ("lid-open", switches.lid_open.is_some()),
@@ -244,7 +225,7 @@ mod tests {
             binds {
                 Mod+H { focus-column-left; }
                 Print { screenshot; }
-                Mod+Shift+Slash { show-hotkey-overlay; }
+                Mod+Shift+Slash { toggle-window-rule-opacity; }
                 Ctrl+Alt+F2 { change-vt 2; }
             }
             "#,
@@ -254,13 +235,13 @@ mod tests {
         assert!(warnings[0].starts_with("binds Print { screenshot; }: not available on macOS"));
         assert_eq!(
             warnings[1],
-            "binds Mod+Shift+Slash { show-hotkey-overlay; }: not implemented in makiwm yet"
+            "binds Mod+Shift+Slash { toggle-window-rule-opacity; }: not implemented in makiwm yet"
         );
         assert!(warnings[2].starts_with("binds Ctrl+Alt+F2 { change-vt; }"));
     }
 
     #[test]
-    fn warns_about_user_recent_windows_and_switch_events() {
+    fn warns_about_switch_events_but_not_recent_windows() {
         let cfg = parse(
             r#"
             recent-windows {
@@ -275,10 +256,7 @@ mod tests {
         );
         assert_eq!(
             config_warnings(&cfg),
-            vec![
-                "recent-windows: not implemented in makiwm yet".to_string(),
-                "switch-events lid-close: not implemented in makiwm yet".to_string(),
-            ]
+            vec!["switch-events lid-close: not implemented in makiwm yet".to_string()]
         );
     }
 
