@@ -16,7 +16,7 @@ use niri_config::binds::Action;
 use niri_config::input::ModKey;
 use niri_config::output::OutputName;
 use niri_config::Config;
-use niri_ipc::{Event as IpcEvent, Reply, Request, Response};
+use niri_ipc::{Event as IpcEvent, PickedColor, Reply, Request, Response};
 use objc2::MainThreadMarker;
 
 use crate::config_loader::{resolve_config_path, ConfigWatcher};
@@ -40,6 +40,11 @@ use crate::platform::windows::{
 use crate::platform::{RunLoopSource, RunLoopTimer};
 use crate::session::{self, LayoutSnapshot};
 use crate::wm::{hit_placement, Wm};
+
+enum PendingPick {
+    Window(std::sync::mpsc::Sender<Reply>),
+    Color(std::sync::mpsc::Sender<Reply>),
+}
 
 struct DaemonState {
     config: Config,
@@ -74,6 +79,7 @@ struct DaemonState {
     event_tap: Option<EventTap>,
     overlay_flags: OverlayFlags,
     overlays: Option<Overlays>,
+    pending_pick: Option<PendingPick>,
     last_placements: Vec<WindowPlacement<u64>>,
 }
 
@@ -128,6 +134,7 @@ impl DaemonState {
             event_tap: None,
             overlay_flags,
             overlays,
+            pending_pick: None,
             last_placements: Vec::new(),
         };
 
@@ -696,6 +703,8 @@ impl DaemonState {
                 self.wm.hotkey_overlay_open = false;
                 self.sync_overlays();
             }
+            TapEvent::PickerClick(pt) => self.finish_pick(Some(pt)),
+            TapEvent::PickerCancel => self.finish_pick(None),
             TapEvent::InteractiveMoveBegin(pt) => {
                 if let Some((win_id, out, local_pt)) = self.hit_window_and_output(pt) {
                     if self.wm.begin_move(win_id, &out, local_pt, pt.x, pt.y) {
@@ -969,6 +978,60 @@ impl DaemonState {
         self.commit_and_sync(needs_focus_sync);
     }
 
+    fn start_pick(&mut self, pick: PendingPick) {
+        if self.event_tap.is_none() {
+            let reply = Err(
+                "interactive picking requires Input Monitoring permission (run `makiwm setup`)"
+                    .to_string(),
+            );
+            match pick {
+                PendingPick::Window(tx) | PendingPick::Color(tx) => {
+                    let _ = tx.send(reply);
+                }
+            }
+            return;
+        }
+        // Cancel any previous in-flight pick cleanly.
+        self.finish_pick(None);
+        let hint = match &pick {
+            PendingPick::Window(_) => "Click a window to pick (Esc or right-click to cancel)",
+            PendingPick::Color(_) => {
+                "Click anywhere to pick a color (Esc or right-click to cancel)"
+            }
+        };
+        self.pending_pick = Some(pick);
+        self.overlay_flags.picker_active.set(true);
+        self.show_banner(BannerKind::Info, hint, None, 60);
+    }
+
+    fn finish_pick(&mut self, pt: Option<CGPoint>) {
+        self.overlay_flags.picker_active.set(false);
+        let Some(pick) = self.pending_pick.take() else {
+            return;
+        };
+        if let Some(ref mut overlays) = self.overlays {
+            overlays.hide_banner();
+        }
+        match (pick, pt) {
+            (PendingPick::Window(tx), Some(pt)) => {
+                let win = hit_placement(&self.last_placements, pt.x, pt.y)
+                    .and_then(|p| ipc::ipc_window_by_id(&self.wm, p.id));
+                let _ = tx.send(Ok(Response::PickedWindow(win)));
+            }
+            (PendingPick::Window(tx), None) => {
+                let _ = tx.send(Ok(Response::PickedWindow(None)));
+            }
+            (PendingPick::Color(tx), Some(pt)) => {
+                let color = crate::platform::thumbnails::sample_pixel_rgb(pt)
+                    .map(|rgb| PickedColor { rgb });
+                let _ = tx.send(Ok(Response::PickedColor(color)));
+            }
+            (PendingPick::Color(tx), None) => {
+                let _ = tx.send(Ok(Response::PickedColor(None)));
+            }
+        }
+    }
+
     fn drain_ipc(&mut self) {
         let pending: Vec<_> = match self.ipc_server {
             Some(ref srv) => std::iter::from_fn(|| srv.try_recv()).collect(),
@@ -982,8 +1045,14 @@ impl DaemonState {
                     srv.add_event_subscriber(sub_tx, initial);
                 }
             } else {
-                let reply = self.handle_ipc_request(req.request);
-                let _ = req.reply_tx.send(reply);
+                match req.request {
+                    Request::PickWindow => self.start_pick(PendingPick::Window(req.reply_tx)),
+                    Request::PickColor => self.start_pick(PendingPick::Color(req.reply_tx)),
+                    other => {
+                        let reply = self.handle_ipc_request(other);
+                        let _ = req.reply_tx.send(reply);
+                    }
+                }
             }
         }
     }
@@ -1097,9 +1166,7 @@ impl DaemonState {
         let state_tap = Rc::clone(self_rc);
         EventTap::install(
             Rc::clone(&self.bind_matcher),
-            Rc::clone(&self.overlay_flags.overview_open),
-            Rc::clone(&self.overlay_flags.switcher_open),
-            Rc::clone(&self.overlay_flags.hotkey_overlay_open),
+            self.overlay_flags.clone(),
             self.config.input.focus_follows_mouse.is_some(),
             false,
             move |ev| {

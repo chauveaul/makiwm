@@ -31,6 +31,7 @@ pub struct OverlayFlags {
     pub overview_open: Rc<Cell<bool>>,
     pub switcher_open: Rc<Cell<bool>>,
     pub hotkey_overlay_open: Rc<Cell<bool>>,
+    pub picker_active: Rc<Cell<bool>>,
 }
 
 impl OverlayFlags {
@@ -39,6 +40,7 @@ impl OverlayFlags {
             overview_open: Rc::new(Cell::new(false)),
             switcher_open: Rc::new(Cell::new(false)),
             hotkey_overlay_open: Rc::new(Cell::new(false)),
+            picker_active: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -356,6 +358,10 @@ impl Overlays {
             self.banner
                 .show(display, kind, title, detail, Duration::from_secs(secs));
         }
+    }
+
+    pub fn hide_banner(&mut self) {
+        self.banner.hide();
     }
 
     pub fn show_config_error(

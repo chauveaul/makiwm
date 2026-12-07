@@ -20,6 +20,8 @@ use core_foundation_sys::runloop::{
 };
 use niri_config::binds::Trigger;
 
+use crate::overlays::OverlayFlags;
+
 use super::ffi::*;
 use super::keymap::{modifiers_from_cg_flags, translate_keycode, BindMatcher};
 
@@ -35,6 +37,8 @@ pub enum TapEvent {
     /// Input arrived while the hotkey overlay was showing; niri hides it on any key press,
     /// click or scroll, after the input itself is handled.
     HideHotkeyOverlay,
+    PickerClick(CGPoint),
+    PickerCancel,
     InteractiveMoveBegin(CGPoint),
     InteractiveMoveUpdate(CGPoint),
     InteractiveMoveEnd,
@@ -58,7 +62,9 @@ struct TapContext {
     overview_open: Rc<Cell<bool>>,
     switcher_open: Rc<Cell<bool>>,
     hotkey_overlay_open: Rc<Cell<bool>>,
+    picker_active: Rc<Cell<bool>>,
     swallow_switcher_up: bool,
+    swallow_picker_up: bool,
     drag_mode: Option<DragMode>,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
@@ -79,9 +85,7 @@ impl EventTap {
     /// Returns `None` if Input Monitoring / Accessibility permission is missing.
     pub fn install(
         matcher: Rc<RefCell<BindMatcher>>,
-        overview_open: Rc<Cell<bool>>,
-        switcher_open: Rc<Cell<bool>>,
-        hotkey_overlay_open: Rc<Cell<bool>>,
+        flags: OverlayFlags,
         focus_follows_mouse: bool,
         listen_only: bool,
         on_event: impl FnMut(TapEvent) + 'static,
@@ -109,10 +113,12 @@ impl EventTap {
             on_event: Box::new(on_event),
             focus_follows_mouse,
             listen_only,
-            overview_open,
-            switcher_open,
-            hotkey_overlay_open,
+            overview_open: flags.overview_open,
+            switcher_open: flags.switcher_open,
+            hotkey_overlay_open: flags.hotkey_overlay_open,
+            picker_active: flags.picker_active,
             swallow_switcher_up: false,
+            swallow_picker_up: false,
             drag_mode: None,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
@@ -212,6 +218,44 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
             unsafe { CGEventTapEnable(ctx.tap, true) };
         }
         return event;
+    }
+
+    if ctx.swallow_picker_up && etype == kCGEventLeftMouseUp {
+        ctx.swallow_picker_up = false;
+        if !ctx.listen_only {
+            return std::ptr::null();
+        }
+    }
+
+    if ctx.picker_active.get() {
+        match etype {
+            kCGEventLeftMouseDown => {
+                ctx.swallow_picker_up = true;
+                let loc = unsafe { CGEventGetLocation(event) };
+                (ctx.on_event)(TapEvent::PickerClick(loc));
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            kCGEventRightMouseDown => {
+                (ctx.on_event)(TapEvent::PickerCancel);
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            kCGEventKeyDown => {
+                // Virtual keycode 53 = Escape on macOS.
+                let keycode =
+                    unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) };
+                if keycode == 53 {
+                    (ctx.on_event)(TapEvent::PickerCancel);
+                    if !ctx.listen_only {
+                        return std::ptr::null();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     if etype == kCGEventMouseMoved {

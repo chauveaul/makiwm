@@ -326,6 +326,14 @@ pub fn ipc_workspaces<W: LayoutElement<Id = u64> + WindowInfo>(wm: &Wm<W>) -> Ve
     out
 }
 
+/// Looks up a single managed window by ID as an `niri_ipc::Window`.
+pub fn ipc_window_by_id<W: LayoutElement<Id = u64> + WindowInfo>(
+    wm: &Wm<W>,
+    id: u64,
+) -> Option<IpcWindow> {
+    ipc_windows(wm).into_iter().find(|w| w.id == id)
+}
+
 /// Builds the `niri_ipc::Window` list from `wm`.
 pub fn ipc_windows<W: LayoutElement<Id = u64> + WindowInfo>(wm: &Wm<W>) -> Vec<IpcWindow> {
     let focused_id = wm.layout.focus_window_id().copied();

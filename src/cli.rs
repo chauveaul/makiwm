@@ -109,6 +109,10 @@ pub enum Msg {
     FocusedOutput,
     /// Print information about the focused window.
     FocusedWindow,
+    /// Interactively click a window to inspect its information.
+    PickWindow,
+    /// Interactively click anywhere on screen to sample its pixel color.
+    PickColor,
     /// Print overview state.
     OverviewState,
     /// Print configured keyboard layouts and the active one.
@@ -132,6 +136,8 @@ pub fn msg_to_request(msg: Msg) -> anyhow::Result<Request> {
         Msg::Windows => Request::Windows,
         Msg::FocusedOutput => Request::FocusedOutput,
         Msg::FocusedWindow => Request::FocusedWindow,
+        Msg::PickWindow => Request::PickWindow,
+        Msg::PickColor => Request::PickColor,
         Msg::OverviewState => Request::OverviewState,
         Msg::KeyboardLayouts => Request::KeyboardLayouts,
         Msg::EventStream => Request::EventStream,
@@ -217,13 +223,22 @@ pub fn format_response(resp: &Response, json: bool) -> String {
             }
             lines.join("\n")
         }
-        Response::FocusedWindow(Some(w)) => {
+        Response::FocusedWindow(Some(w)) | Response::PickedWindow(Some(w)) => {
             format!(
                 "Window id={}\n  app_id: {:?}\n  title: {:?}\n  pid: {:?}\n  workspace_id: {:?}\n  floating: {}\n  urgent: {}",
                 w.id, w.app_id, w.title, w.pid, w.workspace_id, w.is_floating, w.is_urgent
             )
         }
         Response::FocusedWindow(None) => "No focused window.".to_string(),
+        Response::PickedWindow(None) => "No window picked.".to_string(),
+        Response::PickedColor(Some(c)) => {
+            let [r, g, b] = c.rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            format!(
+                "Picked color: rgb({r}, {g}, {b})\n  hex: #{r:02x}{g:02x}{b:02x}\n  float: [{:.4}, {:.4}, {:.4}]",
+                c.rgb[0], c.rgb[1], c.rgb[2]
+            )
+        }
+        Response::PickedColor(None) => "No color picked.".to_string(),
         Response::FocusedOutput(Some(o)) => format!("Focused output: {:?}", o.name),
         Response::FocusedOutput(None) => "No focused output.".to_string(),
         Response::OverviewState(s) => format!("Overview open: {}", s.is_open),
@@ -244,5 +259,31 @@ pub fn format_response(resp: &Response, json: bool) -> String {
             }
         }
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| format!("{other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use niri_ipc::PickedColor;
+
+    #[test]
+    fn formats_picked_color_and_empty_picks() {
+        let formatted = format_response(
+            &Response::PickedColor(Some(PickedColor {
+                rgb: [1.0, 0.5, 0.0],
+            })),
+            false,
+        );
+        assert!(formatted.contains("rgb(255, 128, 0)"), "{formatted}");
+        assert!(formatted.contains("#ff8000"), "{formatted}");
+        assert_eq!(
+            format_response(&Response::PickedColor(None), false),
+            "No color picked."
+        );
+        assert_eq!(
+            format_response(&Response::PickedWindow(None), false),
+            "No window picked."
+        );
     }
 }

@@ -15,7 +15,7 @@ use std::time::Instant;
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
 use core_foundation_sys::base::{CFRelease, CFRetain};
 
-use super::ffi::{skylight, CGRect, CGWindowID};
+use super::ffi::{skylight, CGPoint, CGRect, CGWindowID};
 
 /// Retained raw `CGImageRef` captured for a window thumbnail.
 pub(super) struct CapturedImage(pub(super) *const c_void);
@@ -178,6 +178,75 @@ unsafe fn capture_visible_part(
     }
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *const c_void);
+    fn CGContextRelease(ctx: *mut c_void);
+}
+
+/// Converts a single 8-bit RGBA pixel to normalized sRGB `[r, g, b]` floats in `0.0..=1.0`.
+pub fn rgba_to_rgb_f64(rgba: [u8; 4]) -> [f64; 3] {
+    [
+        f64::from(rgba[0]) / 255.0,
+        f64::from(rgba[1]) / 255.0,
+        f64::from(rgba[2]) / 255.0,
+    ]
+}
+
+/// Samples the on-screen pixel color at global CoreGraphics coordinates `pt`, returning `[r, g, b]`
+/// in `0.0..=1.0` (matching `niri_ipc::PickedColor`). Returns `None` if Screen Recording capture
+/// is unavailable.
+pub fn sample_pixel_rgb(pt: CGPoint) -> Option<[f64; 3]> {
+    const ON_SCREEN_ONLY: u32 = 1 << 0;
+    const NOMINAL_RESOLUTION: u32 = 1 << 4;
+    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12) => [R, G, B, A].
+    const BITMAP_INFO_RGBA: u32 = 1 | (4 << 12);
+
+    let create = skylight().window_list_create_image?;
+    let rect = CGRect::new(pt.x.floor(), pt.y.floor(), 1.0, 1.0);
+    let img = unsafe { create(rect, ON_SCREEN_ONLY, 0, NOMINAL_RESOLUTION) };
+    if img.is_null() {
+        return None;
+    }
+
+    let mut pixel = [0u8; 4];
+    unsafe {
+        let space = CGColorSpaceCreateDeviceRGB();
+        if !space.is_null() {
+            let ctx = CGBitmapContextCreate(
+                pixel.as_mut_ptr() as *mut c_void,
+                1,
+                1,
+                8,
+                4,
+                space,
+                BITMAP_INFO_RGBA,
+            );
+            if !ctx.is_null() {
+                CGContextDrawImage(ctx, CGRect::new(0.0, 0.0, 1.0, 1.0), img);
+                CGContextRelease(ctx);
+                CGColorSpaceRelease(space);
+                CFRelease(img);
+                return Some(rgba_to_rgb_f64(pixel));
+            }
+            CGColorSpaceRelease(space);
+        }
+        CFRelease(img);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -243,5 +312,13 @@ mod tests {
         let got = collect(&mut capturer, ids.len(), 3000);
         eprintln!("captured {} of {} windows", got.len(), ids.len());
         assert!(!got.is_empty());
+    }
+
+    #[test]
+    fn converts_rgba_bytes_to_normalized_rgb() {
+        let rgb = rgba_to_rgb_f64([0, 128, 255, 255]);
+        assert_eq!(rgb[0], 0.0);
+        assert!((rgb[1] - 128.0 / 255.0).abs() < 1e-9);
+        assert_eq!(rgb[2], 1.0);
     }
 }
