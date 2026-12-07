@@ -469,36 +469,76 @@ impl DaemonState {
         let open_fullscreen = rules.open_fullscreen.unwrap_or(false);
         let open_maximized_to_edges = rules.open_maximized_to_edges.unwrap_or(false);
 
-        let target = if let Some(ref ws_name) = rules.open_on_workspace {
-            if let Some((_, ws)) = self.layout.find_workspace_by_name(ws_name) {
-                AddWindowTarget::Workspace(ws.id())
-            } else {
-                AddWindowTarget::Auto
-            }
-        } else if let Some(out) = rules
+        let target_ws_id = rules
+            .open_on_workspace
+            .as_deref()
+            .and_then(|name| self.layout.find_workspace_by_name(name))
+            .map(|(_, ws)| ws.id());
+        let target_out = rules
             .open_on_output
             .iter()
-            .find_map(|name| self.outputs.get(name).map(|(_, o)| o))
-        {
+            .find_map(|name| self.outputs.get(name).map(|(_, o)| o.clone()));
+
+        let target_ws = target_ws_id
+            .and_then(|ws_id| self.layout.find_workspace_by_id(ws_id).map(|(_, ws)| ws))
+            .or_else(|| {
+                target_out
+                    .as_ref()
+                    .and_then(|o| self.layout.monitor_for_output(o))
+                    .map(|m| m.active_workspace_ref())
+            })
+            .or_else(|| self.layout.active_workspace());
+
+        let default_width =
+            target_ws.and_then(|ws| ws.resolve_default_width(rules.default_width, is_floating));
+        let default_height =
+            target_ws.and_then(|ws| ws.resolve_default_height(rules.default_height, is_floating));
+
+        // Pre-size the MacWindow to the workspace's initial configured size before calling
+        // `layout.add_window`, matching upstream niri (where a Wayland toplevel commits its
+        // initial configure before being added to the layout). Without this, an app that opens
+        // with a wide remembered macOS window size (e.g. 1800px kitty) causes `add_column` ->
+        // `compute_new_view_offset` to left-align the new column and scroll the previous column
+        // completely off-screen before the window shrinks to `default-column-width`.
+        let mut mac_win = mac_win;
+        if let Some(ws) = target_ws {
+            let eff_width = if full_width {
+                Some(niri_config::PresetSize::Proportion(1.0))
+            } else {
+                default_width
+            };
+            let configured = ws.new_window_size(
+                eff_width,
+                default_height,
+                is_floating,
+                &rules,
+                (mac_win.min_size(), mac_win.max_size()),
+            );
+            let mut sz = mac_win.size.get();
+            if configured.w > 0 {
+                sz.w = configured.w;
+            }
+            if configured.h > 0 {
+                sz.h = configured.h;
+            }
+            mac_win.initial_size = sz;
+            mac_win.size.set(sz);
+        }
+
+        let target = if let Some(ws_id) = target_ws_id {
+            AddWindowTarget::Workspace(ws_id)
+        } else if let Some(ref out) = target_out {
             AddWindowTarget::Output(out)
         } else {
             AddWindowTarget::Auto
         };
 
-        let default_width = self
-            .layout
-            .active_workspace()
-            .and_then(|ws| ws.resolve_default_width(rules.default_width, is_floating));
-        let default_height = self
-            .layout
-            .active_workspace()
-            .and_then(|ws| ws.resolve_default_height(rules.default_height, is_floating));
-
+        let ws_has_windows = target_ws.is_some_and(|ws| ws.has_windows());
         let activate = match rules.open_focused {
             Some(true) => ActivateWindow::Yes,
             Some(false) => ActivateWindow::No,
             None => {
-                if is_at_startup {
+                if is_at_startup && ws_has_windows {
                     ActivateWindow::No
                 } else {
                     ActivateWindow::Smart
@@ -580,6 +620,11 @@ impl DaemonState {
         let sa_active = self.sa.is_active();
         let peek = self.config.macos.off_screen_peek.max(1) as f64;
         let hide_corner = self.config.macos.hide_corner;
+        let active_ws_ids: HashSet<WorkspaceId> = self
+            .layout
+            .monitors()
+            .map(|m| m.active_workspace_ref().id())
+            .collect();
 
         // Gather (pid, wid, element) for each placement.
         let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, bool)> = Vec::new();
@@ -627,15 +672,28 @@ impl DaemonState {
                 );
                 (r, true)
             } else {
-                // Without SA, park cleanly in the configured corner with `off_screen_peek` px.
                 let w = p.rect.size.w.max(1.0);
                 let h = p.rect.size.h.max(1.0);
-                let x = match hide_corner {
-                    HideCorner::BottomRight => output_rect.origin.x + output_rect.size.width - peek,
-                    HideCorner::BottomLeft => output_rect.origin.x - w + peek,
-                };
-                let y = output_rect.origin.y + output_rect.size.height - peek;
-                (CGRect::new(x, y, w, h), true)
+                let out_left = output_rect.origin.x;
+                let out_right = output_rect.origin.x + output_rect.size.width;
+                let on_active_ws = active_ws_ids.contains(&p.workspace_id);
+
+                if on_active_ws && p.rect.loc.x + w <= out_left + 0.5 {
+                    // Scrolled off the left edge of the active workspace: keep tucked on the left
+                    // edge instead of teleporting across the screen to the bottom-right corner.
+                    (CGRect::new(out_left - w + peek, p.rect.loc.y, w, h), true)
+                } else if on_active_ws && p.rect.loc.x >= out_right - 0.5 {
+                    // Scrolled off the right edge of the active workspace: tuck on the right edge.
+                    (CGRect::new(out_right - peek, p.rect.loc.y, w, h), true)
+                } else {
+                    // Inactive workspace or hidden behind fullscreen/tab: park in the corner.
+                    let x = match hide_corner {
+                        HideCorner::BottomRight => out_right - peek,
+                        HideCorner::BottomLeft => out_left - w + peek,
+                    };
+                    let y = output_rect.origin.y + output_rect.size.height - peek;
+                    (CGRect::new(x, y, w, h), true)
+                }
             };
 
             targets.push((win.pid, win.wid, win.element.clone(), target_rect, off_screen));
