@@ -1994,8 +1994,6 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let cfg_path = resolve_config_path(config_path);
     let (config, config_watcher) = ConfigWatcher::load(cfg_path, true)?;
     log_config_warnings(&config);
-    // Brings windows back on screen once this process ends, even if it crashes.
-    crate::rescue::spawn_watchdog();
     let fps = config.macos.animation_fps.max(1) as f64;
     let ffm = config.input.focus_follows_mouse.is_some();
     let socket_path = socket_override.unwrap_or_else(ipc::default_socket_path);
@@ -2017,7 +2015,11 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         }
     });
     let waker = ipc_source.waker();
+    // Fails if another makiwm is already running, so this is the only instance from here on.
     let server = IpcServer::bind(socket_path, waker.clone())?;
+    // Brings windows back on screen once this process ends, even if it crashes. Started only
+    // now: a second instance that bails out above must not rescue the running one's windows.
+    crate::rescue::spawn_watchdog();
     let natural_scroll = state.borrow().config.input.touchpad.natural_scroll;
     let gestures = TrackpadGestures::start(natural_scroll, waker);
     {

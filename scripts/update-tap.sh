@@ -17,16 +17,14 @@ cat > "$TAP_DIR/Formula/makiwm.rb" <<EOF
 # frozen_string_literal: true
 
 class Makiwm < Formula
-  desc "Niri-faithful scrollable-tiling window manager for macOS"
+  desc "Niri-faithful scrollable-tiling window manager"
   homepage "https://github.com/chauveaul/makiwm"
-  version "${VERSION}"
-  license "GPL-3.0-or-later"
-
-  depends_on :macos
-  depends_on arch: :arm64
-
   url "https://github.com/chauveaul/makiwm/releases/download/${TAG}/makiwm_${VERSION}_darwin_arm64.tar.gz"
   sha256 "${TAR_SHA}"
+  license "GPL-3.0-or-later"
+
+  depends_on arch: :arm64
+  depends_on :macos
 
   def install
     bin.install "makiwm"
@@ -61,9 +59,9 @@ cask "makiwm" do
   version "${VERSION}"
   sha256 "${ZIP_SHA}"
 
-  url "https://github.com/chauveaul/makiwm/releases/download/${TAG}/makiwm_${VERSION}_darwin_arm64.app.zip"
+  url "https://github.com/chauveaul/makiwm/releases/download/v#{version}/makiwm_#{version}_darwin_arm64.app.zip"
   name "makiwm"
-  desc "Niri-faithful scrollable-tiling window manager for macOS"
+  desc "Niri-faithful scrollable-tiling window manager"
   homepage "https://github.com/chauveaul/makiwm"
 
   depends_on arch: :arm64
@@ -72,6 +70,10 @@ cask "makiwm" do
   app "makiwm.app"
   binary "#{appdir}/makiwm.app/Contents/MacOS/makiwm"
 
+  # Re-sign with the user's self-signed makiwm-cert, if they created one, so macOS keeps
+  # makiwm's permissions across upgrades. This deliberately stays a (deprecated) postflight
+  # block: postflight_steps run in a sandbox that hides the keychain, so codesign there fails
+  # with "makiwm-cert: no identity found". Revisit if Homebrew removes postflight.
   postflight do
     cert_check = system_command "/usr/bin/security",
                                 args: ["find-identity", "-v", "-p", "codesigning"],

@@ -126,6 +126,9 @@ pub fn run_setup(config_path: Option<PathBuf>, no_wait: bool) -> Result<()> {
     println!("\nNext steps:");
     println!("  Read-only check:   makiwm --dry-run");
     println!("  Run foreground:    makiwm");
+    if let Some(log) = crate::logging::log_file() {
+        println!("  Logs and crashes:  {}", log.display());
+    }
     if is_brew {
         println!("  Run on login:      brew services start chauveaul/tap/makiwm");
         println!(

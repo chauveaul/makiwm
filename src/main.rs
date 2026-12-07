@@ -4,6 +4,7 @@ mod config_loader;
 mod daemon;
 mod hotkeys;
 mod ipc;
+mod logging;
 mod mru;
 mod platform;
 mod rescue;
@@ -12,20 +13,19 @@ mod wm;
 
 use anyhow::Result;
 use clap::Parser;
-use tracing_subscriber::EnvFilter;
 
 use crate::cli::{format_response, msg_to_request, Cli, Sub};
 use crate::config_loader::resolve_config_path;
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+    logging::init(match &cli.subcommand {
+        None if !cli.dry_run => logging::Process::Daemon,
+        Some(Sub::Rescue {
+            after_exit: Some(_),
+        }) => logging::Process::Watchdog,
+        _ => logging::Process::Cli,
+    });
 
     match cli.subcommand {
         Some(Sub::Setup { config, no_wait }) => setup::run_setup(config, no_wait),
@@ -84,7 +84,12 @@ fn main() -> Result<()> {
             if cli.dry_run {
                 daemon::run_dry_run(cli.config)
             } else {
-                daemon::run_daemon(cli.config, cli.socket)
+                let result = daemon::run_daemon(cli.config, cli.socket);
+                if let Err(err) = &result {
+                    // Also goes to the log file, where app users can find it.
+                    tracing::error!("makiwm stopped: {err:#}");
+                }
+                result
             }
         }
     }

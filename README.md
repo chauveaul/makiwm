@@ -135,7 +135,7 @@ If you have SIP partially disabled and want true off-screen columns and zero-AX-
 - **A window is missing from the layout or the switcher.** It's probably on another macOS desktop (see Getting started); move it to the current one.
 - **Blank previews in the switcher or Overview.** Grant Screen Recording to makiwm in System Settings → Privacy & Security.
 - **Keybinds stopped working after an upgrade.** macOS resets Accessibility and Input Monitoring for ad-hoc signed apps; re-enable them, or sign the app with your own `makiwm-cert` as described in Getting started.
-- **Something else.** Run makiwm from a terminal with `RUST_LOG=makiwm=debug makiwm` to see what it's doing.
+- **makiwm crashed or did something odd.** It logs to `~/Library/Logs/makiwm/makiwm.log` (warnings, errors and every crash with a backtrace, plus a pointer to macOS's crash report if it died outright). For more detail, run it from a terminal with `RUST_LOG=makiwm=debug makiwm`.
 
 ## Architecture
 
