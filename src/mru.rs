@@ -213,6 +213,19 @@ impl Switcher {
         self.current = last;
     }
 
+    /// Selects a visible entry directly (e.g. from mouse hover). Returns true if selection changed.
+    pub fn select(&mut self, id: u64) -> bool {
+        if self.current == Some(id) {
+            return false;
+        }
+        if self.visible().any(|e| e.id == id) {
+            self.current = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_scope(&mut self, scope: MruScope) {
         if self.scope == scope {
             return;
@@ -469,5 +482,19 @@ mod tests {
         s.remove(2);
         assert_eq!(s.current(), None);
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn select_only_picks_visible_entries() {
+        let mut s = switcher(vec![
+            entry(1, "a", true, true),
+            entry(2, "b", true, false),
+            entry(3, "a", true, true),
+        ]);
+        s.set_scope(MruScope::Workspace);
+        assert!(!s.select(1), "already selected");
+        assert!(!s.select(2), "filtered out by workspace scope");
+        assert!(s.select(3));
+        assert_eq!(s.current(), Some(3));
     }
 }

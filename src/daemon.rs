@@ -417,6 +417,8 @@ struct DaemonState {
     menubar: Option<MenuBarIndicator>,
     /// Shared flag read by `CGEventTap` so clicks & Esc/Return are intercepted during Overview.
     overview_open_flag: Rc<Cell<bool>>,
+    /// Shared flag read by `CGEventTap` so hover & clicks control the recent-windows switcher.
+    switcher_open_flag: Rc<Cell<bool>>,
     /// Recent-windows switcher overlay (None in dry-run).
     switcher_overlay: Option<SwitcherOverlay>,
     /// What the switcher overlay last drew, to redraw only on change.
@@ -557,6 +559,7 @@ impl DaemonState {
             overview,
             menubar,
             overview_open_flag: Rc::new(Cell::new(false)),
+            switcher_open_flag: Rc::new(Cell::new(false)),
             switcher_overlay,
             switcher_drawn: None,
             hotkey_overlay,
@@ -1361,6 +1364,23 @@ impl DaemonState {
                 self.wm.layout.close_overview();
                 self.commit_and_sync(true);
             }
+            TapEvent::SwitcherHover(pt) => {
+                if let Some(id) = self.switcher_overlay.as_ref().and_then(|ov| ov.hit_test(pt)) {
+                    if self.wm.switcher.as_mut().is_some_and(|sw| sw.select(id)) {
+                        self.sync_overlays();
+                    }
+                }
+            }
+            TapEvent::SwitcherClick(pt) => {
+                if let Some(id) = self.switcher_overlay.as_ref().and_then(|ov| ov.hit_test(pt)) {
+                    if let Some(sw) = self.wm.switcher.as_mut() {
+                        sw.select(id);
+                    }
+                    self.dispatch_action(Action::MruConfirm);
+                } else {
+                    self.dispatch_action(Action::MruCancel);
+                }
+            }
             TapEvent::HideHotkeyOverlay => {
                 self.wm.hotkey_overlay_open = false;
                 self.sync_overlays();
@@ -1895,16 +1915,23 @@ impl DaemonState {
             if self.event_tap.is_none() && self.ax_ready {
                 let matcher = Rc::clone(&self.bind_matcher);
                 let overview_flag = Rc::clone(&self.overview_open_flag);
+                let switcher_flag = Rc::clone(&self.switcher_open_flag);
                 let hotkey_flag = Rc::clone(&self.hotkey_overlay_flag);
                 let ffm = self.config.input.focus_follows_mouse.is_some();
                 let state_tap = Rc::clone(self_rc);
-                if let Some(tap) =
-                    EventTap::install(matcher, overview_flag, hotkey_flag, ffm, false, move |ev| {
+                if let Some(tap) = EventTap::install(
+                    matcher,
+                    overview_flag,
+                    switcher_flag,
+                    hotkey_flag,
+                    ffm,
+                    false,
+                    move |ev| {
                         if let Ok(mut st) = state_tap.try_borrow_mut() {
                             st.handle_tap_event(ev);
                         }
-                    })
-                {
+                    },
+                ) {
                     tracing::info!("CGEventTap attached — global keybinds are now active");
                     self.event_tap = Some(tap);
                     self.sync_menubar_and_events();
@@ -2140,6 +2167,7 @@ impl DaemonState {
         }
 
         let Some(overlay) = &mut self.switcher_overlay else {
+            self.switcher_open_flag.set(false);
             return;
         };
         let wanted = self
@@ -2153,6 +2181,7 @@ impl DaemonState {
                 label: switcher_label(sw),
             });
         if wanted == self.switcher_drawn {
+            self.switcher_open_flag.set(self.switcher_drawn.is_some());
             return;
         }
         match (&wanted, self.wm.switcher.as_ref()) {
@@ -2162,14 +2191,15 @@ impl DaemonState {
                 let cards: Vec<SwitcherCard> = sw
                     .visible()
                     .map(|e| {
-                        let size = self
+                        let (pid, size) = self
                             .wm
                             .layout
                             .find_window_and_output(&e.id)
-                            .map(|(w, _)| w.size())
-                            .unwrap_or_else(|| Size::from((800, 600)));
+                            .map(|(w, _)| (w.pid, w.size()))
+                            .unwrap_or_else(|| (0, Size::from((800, 600))));
                         SwitcherCard {
                             id: e.id,
+                            pid,
                             title: e.title.clone(),
                             app_id: e.app_id.clone(),
                             width: size.w as f64,
@@ -2189,6 +2219,7 @@ impl DaemonState {
             }
             _ => overlay.hide(),
         }
+        self.switcher_open_flag.set(wanted.is_some());
         self.switcher_drawn = wanted;
     }
 
@@ -2409,11 +2440,13 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     // 3. Install global CGEventTap for niri keybinds & mouse/wheel binds (or retry in tick()).
     let matcher = Rc::clone(&state.borrow().bind_matcher);
     let overview_open_flag = Rc::clone(&state.borrow().overview_open_flag);
+    let switcher_open_flag = Rc::clone(&state.borrow().switcher_open_flag);
     let hotkey_overlay_flag = Rc::clone(&state.borrow().hotkey_overlay_flag);
     let state_tap = Rc::clone(&state);
     let tap = EventTap::install(
         matcher,
         overview_open_flag,
+        switcher_open_flag,
         hotkey_overlay_flag,
         ffm,
         false,

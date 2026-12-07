@@ -30,6 +30,8 @@ pub enum TapEvent {
     MouseMoved(CGPoint),
     OverviewClick(CGPoint),
     OverviewClose,
+    SwitcherHover(CGPoint),
+    SwitcherClick(CGPoint),
     /// Input arrived while the hotkey overlay was showing; niri hides it on any key press,
     /// click or scroll, after the input itself is handled.
     HideHotkeyOverlay,
@@ -54,7 +56,9 @@ struct TapContext {
     focus_follows_mouse: bool,
     listen_only: bool,
     overview_open: Rc<Cell<bool>>,
+    switcher_open: Rc<Cell<bool>>,
     hotkey_overlay_open: Rc<Cell<bool>>,
+    swallow_switcher_up: bool,
     drag_mode: Option<DragMode>,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
@@ -76,16 +80,18 @@ impl EventTap {
     pub fn install(
         matcher: Rc<RefCell<BindMatcher>>,
         overview_open: Rc<Cell<bool>>,
+        switcher_open: Rc<Cell<bool>>,
         hotkey_overlay_open: Rc<Cell<bool>>,
         focus_follows_mouse: bool,
         listen_only: bool,
         on_event: impl FnMut(TapEvent) + 'static,
     ) -> Option<Self> {
-        let mut events = vec![
+        let events = [
             kCGEventKeyDown,
             kCGEventKeyUp,
             kCGEventFlagsChanged,
             kCGEventScrollWheel,
+            kCGEventMouseMoved,
             kCGEventLeftMouseDown,
             kCGEventLeftMouseDragged,
             kCGEventLeftMouseUp,
@@ -95,9 +101,6 @@ impl EventTap {
             kCGEventOtherMouseDown,
             kCGEventOtherMouseUp,
         ];
-        if focus_follows_mouse {
-            events.push(kCGEventMouseMoved);
-        }
         let mask = event_mask(&events);
 
         let ctx = Box::into_raw(Box::new(TapContext {
@@ -107,7 +110,9 @@ impl EventTap {
             focus_follows_mouse,
             listen_only,
             overview_open,
+            switcher_open,
             hotkey_overlay_open,
+            swallow_switcher_up: false,
             drag_mode: None,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
@@ -210,11 +215,30 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
     }
 
     if etype == kCGEventMouseMoved {
-        if ctx.focus_follows_mouse {
+        if ctx.switcher_open.get() {
+            let loc = unsafe { CGEventGetLocation(event) };
+            (ctx.on_event)(TapEvent::SwitcherHover(loc));
+        } else if ctx.focus_follows_mouse {
             let loc = unsafe { CGEventGetLocation(event) };
             (ctx.on_event)(TapEvent::MouseMoved(loc));
         }
         return event;
+    }
+
+    if ctx.swallow_switcher_up && etype == kCGEventLeftMouseUp {
+        ctx.swallow_switcher_up = false;
+        if !ctx.listen_only {
+            return std::ptr::null();
+        }
+    }
+
+    if ctx.switcher_open.get() && etype == kCGEventLeftMouseDown {
+        ctx.swallow_switcher_up = true;
+        let loc = unsafe { CGEventGetLocation(event) };
+        (ctx.on_event)(TapEvent::SwitcherClick(loc));
+        if !ctx.listen_only {
+            return std::ptr::null();
+        }
     }
 
     // Active Mod+Drag interactive move / resize continuation & end.
