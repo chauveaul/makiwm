@@ -10,6 +10,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint:
+    name: rustfmt & clippy
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned so a new Rust release (which adds clippy lints) can't turn main red on its own.
+      # Bump it together with your local toolchain, and fix any new warnings in the same change.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # crates/makiwm-layout is vendored from niri and kept close to upstream, so it isn't formatted.
+      - name: Check formatting
+        run: cargo fmt -p makiwm -p makiwm-config -p niri-ipc -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   test-and-build:
     name: macOS Apple Silicon (test & build)
     runs-on: macos-15
