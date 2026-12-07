@@ -31,6 +31,7 @@ use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
 use crate::platform::gestures::TrackpadGestures;
 use crate::platform::keymap::BindMatcher;
+use crate::platform::lid::{LidEvent, LidWatcher};
 use crate::platform::mover::{placement_target_rect, WindowMover};
 use crate::platform::sa::ScriptingAddition;
 use crate::platform::windows::{
@@ -840,6 +841,19 @@ impl DaemonState {
         self.commit_and_sync(true);
     }
 
+    fn handle_lid_event(&self, ev: LidEvent) {
+        let action = match ev {
+            LidEvent::Opened => self.config.switch_events.lid_open.as_ref(),
+            LidEvent::Closed => self.config.switch_events.lid_close.as_ref(),
+        };
+        tracing::info!("lid event: {ev:?}");
+        if let Some(switch) = action {
+            if let Some((prog, args)) = switch.spawn.split_first() {
+                self.spawn_command(prog, args);
+            }
+        }
+    }
+
     fn spawn_command(&self, prog: &str, args: &[String]) {
         let mut c = Command::new(prog);
         c.args(args)
@@ -1354,7 +1368,7 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         st.gestures = gestures;
     }
 
-    // 2. Install window + NSWorkspace observers.
+    // 2. Install window + NSWorkspace + MacBook lid observers.
     let state_win = Rc::clone(&state);
     let watcher = WindowWatcher::start(move |ev| {
         if let Ok(mut st) = state_win.try_borrow_mut() {
@@ -1362,6 +1376,13 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         }
     });
     state.borrow_mut().watcher = Some(watcher);
+
+    let state_lid = Rc::clone(&state);
+    let _lid_watcher = LidWatcher::start(move |ev| {
+        if let Ok(st) = state_lid.try_borrow() {
+            st.handle_lid_event(ev);
+        }
+    });
 
     // 3. Install global CGEventTap for niri keybinds & mouse/wheel binds (or retry in tick()).
     let tap = state.borrow().install_event_tap(&state);

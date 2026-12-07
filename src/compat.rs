@@ -12,15 +12,12 @@ use niri_config::Config;
 pub enum Unsupported {
     /// The action has no macOS equivalent makiwm can provide. The text suggests an alternative.
     Unavailable(&'static str),
-    /// macOS could support it; makiwm doesn't implement it yet.
-    NotYet,
 }
 
 impl Unsupported {
     pub fn describe(self) -> String {
         match self {
             Unsupported::Unavailable(why) => format!("not available on macOS: {why}"),
-            Unsupported::NotYet => "not implemented in makiwm yet".to_string(),
         }
     }
 }
@@ -99,8 +96,6 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
     }
     let switches = &config.switch_events;
     let switch_names = [
-        ("lid-open", switches.lid_open.is_some()),
-        ("lid-close", switches.lid_close.is_some()),
         ("tablet-mode-on", switches.tablet_mode_on.is_some()),
         ("tablet-mode-off", switches.tablet_mode_off.is_some()),
     ];
@@ -108,7 +103,7 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
         if set {
             warnings.push(format!(
                 "switch-events {name}: {}",
-                Unsupported::NotYet.describe()
+                Unsupported::Unavailable("macOS has no tablet mode").describe()
             ));
         }
     }
@@ -292,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn warns_about_switch_events_but_not_recent_windows() {
+    fn warns_about_tablet_switch_events_but_not_lid_or_recent_windows() {
         let cfg = parse(
             r#"
             recent-windows {
@@ -301,13 +296,15 @@ mod tests {
                 }
             }
             switch-events {
+                lid-open { spawn "true"; }
                 lid-close { spawn "true"; }
+                tablet-mode-on { spawn "true"; }
             }
             "#,
         );
         assert_eq!(
             config_warnings(&cfg),
-            vec!["switch-events lid-close: not implemented in makiwm yet".to_string()]
+            vec!["switch-events tablet-mode-on: not available on macOS: macOS has no tablet mode"]
         );
     }
 

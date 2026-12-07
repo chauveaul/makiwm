@@ -11,6 +11,7 @@ pub mod gestures;
 pub mod guard;
 pub mod hotkey_overlay;
 pub mod keymap;
+pub mod lid;
 pub mod menubar;
 pub mod mover;
 pub mod overview;
