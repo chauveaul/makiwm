@@ -5244,4 +5244,63 @@ mod window_placements {
         assert!(p2.visible);
         assert!(!p1.visible, "inactive tab must not be visible");
     }
+
+    #[test]
+    fn adjust_column_seam_shifts_divider_preserving_total_width() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        let output = make_output(
+            "Main",
+            Rectangle::new(Point::from((0, 0)), Size::from((1800, 1000))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1800, 1000))),
+            2.0,
+        );
+        layout.add_output(output, None);
+
+        for id in [1, 2] {
+            layout.add_window(
+                TestWindow::new(TestWindowParams::new(id)),
+                AddWindowTarget::Auto,
+                Some(PresetSize::Proportion(0.5)),
+                None,
+                false,
+                false,
+                ActivateWindow::Smart,
+            );
+        }
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let before = layout.window_placements();
+        let b1 = before.iter().find(|p| p.id == 1).unwrap();
+        let b2 = before.iter().find(|p| p.id == 2).unwrap();
+        let total_before = b1.rect.size.w + b2.rect.size.w;
+
+        // Window 2 (right) is focused: shifting seam right (+10%) grows window 1 and shrinks window 2.
+        layout.adjust_column_seam(SizeChange::AdjustProportion(10.0));
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let after_right = layout.window_placements();
+        let r1 = after_right.iter().find(|p| p.id == 1).unwrap();
+        let r2 = after_right.iter().find(|p| p.id == 2).unwrap();
+        assert!(r1.visible && r2.visible);
+        assert!(r1.rect.size.w > b1.rect.size.w + 100.0);
+        assert!(r2.rect.size.w < b2.rect.size.w - 100.0);
+        assert!((r1.rect.size.w + r2.rect.size.w - total_before).abs() <= 2.0);
+
+        // Focus window 1 (left) and shift seam left (-10%): restores 50/50 split.
+        layout.focus_left();
+        layout.adjust_column_seam(SizeChange::AdjustProportion(-10.0));
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let after_left = layout.window_placements();
+        let l1 = after_left.iter().find(|p| p.id == 1).unwrap();
+        let l2 = after_left.iter().find(|p| p.id == 2).unwrap();
+        assert!(l1.visible && l2.visible);
+        assert!((l1.rect.size.w - b1.rect.size.w).abs() <= 2.0);
+        assert!((l2.rect.size.w - b2.rect.size.w).abs() <= 2.0);
+    }
 }

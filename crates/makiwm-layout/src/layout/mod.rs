@@ -3266,6 +3266,14 @@ impl<W: LayoutElement> Layout<W> {
         workspace.set_column_width(change);
     }
 
+    // makiwm: shift the seam between the focused column and an adjacent visible column.
+    pub fn adjust_column_seam(&mut self, change: SizeChange) {
+        let Some(workspace) = self.active_workspace_mut() else {
+            return;
+        };
+        workspace.adjust_column_seam(change);
+    }
+
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {

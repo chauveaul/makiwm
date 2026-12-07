@@ -1011,6 +1011,14 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(allow_hyphen_values = true))]
         change: SizeChange,
     },
+    // makiwm: Shift the seam between the focused column and its visible neighbor, keeping their
+    // combined width constant.
+    /// Shift the seam between the focused column and an adjacent visible column.
+    AdjustColumnSeam {
+        /// Signed shift amount (positive = shift seam right, negative = shift seam left).
+        #[cfg_attr(feature = "clap", arg(allow_hyphen_values = true))]
+        change: SizeChange,
+    },
     /// Expand the focused column to space not taken up by other fully visible columns.
     ExpandColumnToAvailableWidth {},
     /// Switch between keyboard layouts.

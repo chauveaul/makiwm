@@ -1144,6 +1144,7 @@ impl DaemonState {
 
             // Sizing & Floating
             Action::SetColumnWidth(change) => self.layout.set_column_width(change),
+            Action::AdjustColumnSeam(change) => self.layout.adjust_column_seam(change),
             Action::SetWindowWidth(change) => self.layout.set_window_width(None, change),
             Action::SetWindowWidthById { id, change } => {
                 self.layout.set_window_width(Some(&id), change)

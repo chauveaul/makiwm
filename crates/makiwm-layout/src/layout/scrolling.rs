@@ -2701,6 +2701,140 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         cancel_resize_for_column(&mut self.interactive_resize, col);
     }
 
+    // makiwm: shift the seam between two adjacent visible columns while preserving combined width.
+    pub fn adjust_column_seam(&mut self, change: SizeChange) {
+        if self.columns.is_empty() {
+            return;
+        }
+        if self.columns.len() == 1 {
+            self.set_window_width(None, change);
+            return;
+        }
+
+        let view_left = self.view_pos();
+        let view_right = view_left + self.view_size.w;
+        let is_visible = |c: usize| -> bool {
+            let x = self.column_x(c);
+            let w = self.columns[c].width();
+            x + w > view_left + 1.0 && x < view_right - 1.0
+        };
+
+        let idx = self.active_column_idx;
+        let pair = if idx + 1 < self.columns.len() && is_visible(idx + 1) {
+            Some((idx, idx + 1))
+        } else if idx > 0 && is_visible(idx - 1) {
+            Some((idx - 1, idx))
+        } else {
+            None
+        };
+
+        let Some((left_idx, right_idx)) = pair else {
+            self.set_window_width(None, change);
+            return;
+        };
+
+        const MIN_PROP: f64 = 0.10;
+        const MIN_PX: f64 = 150.0;
+
+        match change {
+            SizeChange::AdjustProportion(delta_pct) => {
+                let left_col = &self.columns[left_idx];
+                let right_col = &self.columns[right_idx];
+                let left_cur = if left_col.is_full_width || left_col.is_pending_maximized {
+                    1.0
+                } else {
+                    match left_col.width {
+                        ColumnWidth::Proportion(p) => p,
+                        ColumnWidth::Fixed(px) => left_col.width_px_to_proportion(px),
+                    }
+                };
+                let right_cur = if right_col.is_full_width || right_col.is_pending_maximized {
+                    1.0
+                } else {
+                    match right_col.width {
+                        ColumnWidth::Proportion(p) => p,
+                        ColumnWidth::Fixed(px) => right_col.width_px_to_proportion(px),
+                    }
+                };
+
+                let raw = delta_pct / 100.0;
+                // Clamp delta identically on both sides so combined width stays constant.
+                let max_grow_left = (right_cur - MIN_PROP).max(0.0);
+                let max_shrink_left = (left_cur - MIN_PROP).max(0.0);
+                let applied = raw.clamp(-max_shrink_left, max_grow_left);
+                if applied.abs() <= 1e-6 {
+                    return;
+                }
+
+                let left_new = (left_cur + applied) * 100.0;
+                let right_new = (right_cur - applied) * 100.0;
+
+                self.columns[left_idx].set_column_width(
+                    SizeChange::SetProportion(left_new),
+                    None,
+                    true,
+                );
+                self.columns[right_idx].set_column_width(
+                    SizeChange::SetProportion(right_new),
+                    None,
+                    true,
+                );
+                cancel_resize_for_column(&mut self.interactive_resize, &mut self.columns[left_idx]);
+                cancel_resize_for_column(
+                    &mut self.interactive_resize,
+                    &mut self.columns[right_idx],
+                );
+            }
+            SizeChange::AdjustFixed(delta_px) => {
+                let left_cur = self.columns[left_idx].resolve_column_width(
+                    if self.columns[left_idx].is_full_width
+                        || self.columns[left_idx].is_pending_maximized
+                    {
+                        ColumnWidth::Proportion(1.0)
+                    } else {
+                        self.columns[left_idx].width
+                    },
+                );
+                let right_cur = self.columns[right_idx].resolve_column_width(
+                    if self.columns[right_idx].is_full_width
+                        || self.columns[right_idx].is_pending_maximized
+                    {
+                        ColumnWidth::Proportion(1.0)
+                    } else {
+                        self.columns[right_idx].width
+                    },
+                );
+
+                let raw = f64::from(delta_px);
+                let max_grow_left = (right_cur - MIN_PX).max(0.0);
+                let max_shrink_left = (left_cur - MIN_PX).max(0.0);
+                let applied = raw.clamp(-max_shrink_left, max_grow_left).round() as i32;
+                if applied == 0 {
+                    return;
+                }
+
+                self.columns[left_idx].set_column_width(
+                    SizeChange::AdjustFixed(applied),
+                    None,
+                    true,
+                );
+                self.columns[right_idx].set_column_width(
+                    SizeChange::AdjustFixed(-applied),
+                    None,
+                    true,
+                );
+                cancel_resize_for_column(&mut self.interactive_resize, &mut self.columns[left_idx]);
+                cancel_resize_for_column(
+                    &mut self.interactive_resize,
+                    &mut self.columns[right_idx],
+                );
+            }
+            other => {
+                self.set_window_width(None, other);
+            }
+        }
+    }
+
     pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
         if self.columns.is_empty() {
             return;

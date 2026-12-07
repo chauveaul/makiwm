@@ -502,6 +502,8 @@ pub enum Action {
     #[knuffel(skip)]
     MaximizeWindowToEdgesById(u64),
     SetColumnWidth(#[knuffel(argument, str)] SizeChange),
+    // makiwm: shift the seam between the focused column and an adjacent visible column.
+    AdjustColumnSeam(#[knuffel(argument, str)] SizeChange),
     ExpandColumnToAvailableWidth,
     SwitchLayout(#[knuffel(argument, str)] LayoutSwitchTarget),
     ShowHotkeyOverlay,
@@ -868,6 +870,8 @@ impl From<niri_ipc::Action> for Action {
                 Self::MaximizeWindowToEdgesById(id)
             }
             niri_ipc::Action::SetColumnWidth { change } => Self::SetColumnWidth(change),
+            // makiwm: seam adjustment action.
+            niri_ipc::Action::AdjustColumnSeam { change } => Self::AdjustColumnSeam(change),
             niri_ipc::Action::ExpandColumnToAvailableWidth {} => Self::ExpandColumnToAvailableWidth,
             niri_ipc::Action::SwitchLayout { layout } => Self::SwitchLayout(layout),
             niri_ipc::Action::ShowHotkeyOverlay {} => Self::ShowHotkeyOverlay,

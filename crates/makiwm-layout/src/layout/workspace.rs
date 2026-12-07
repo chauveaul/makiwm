@@ -1157,6 +1157,15 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    // makiwm: shift the seam between the focused column and an adjacent visible column.
+    pub fn adjust_column_seam(&mut self, change: SizeChange) {
+        if self.floating_is_active.get() {
+            self.floating.set_window_width(None, change, true);
+        } else {
+            self.scrolling.adjust_column_seam(change);
+        }
+    }
+
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
