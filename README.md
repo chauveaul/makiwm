@@ -1,6 +1,6 @@
 <h1 align="center">makiwm</h1>
 
-<p align="center">A niri-faithful scrollable-tiling window manager for macOS, written in Rust.</p>
+<p align="center">Niri's little brother, a scrollable-tiling window manager for macOS, written in Rust.</p>
 
 <p align="center">
   <a href="https://github.com/chauveaul/makiwm/releases"><img src="https://img.shields.io/github/v/release/chauveaul/makiwm?include_prereleases" alt="Latest release"></a>
