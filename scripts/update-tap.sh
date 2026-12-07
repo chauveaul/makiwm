@@ -67,7 +67,7 @@ cask "makiwm" do
   homepage "https://github.com/chauveaul/makiwm"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "makiwm.app"
   binary "#{appdir}/makiwm.app/Contents/MacOS/makiwm"
