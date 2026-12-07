@@ -3,9 +3,11 @@
 
 use std::time::{Duration, Instant};
 
+use niri_config::BannerPosition;
 use objc2::MainThreadMarker;
 
 use super::displays::Display;
+use super::ffi::CGRect;
 use super::panel::{
     layer_size, local_rect, place, rect_layer, rgba, text_layer, without_animation, Align,
     OverlayWindow, MONO_FONT,
@@ -16,10 +18,11 @@ const DETAIL_SIZE: f64 = 12.0;
 const PADDING_X: f64 = 18.0;
 const PADDING_Y: f64 = 12.0;
 const LINE_GAP: f64 = 4.0;
-/// Below the visible frame's top edge (under the menu bar).
-const TOP_MARGIN: f64 = 12.0;
-/// Above windows and the focus ring, below the hotkey panel.
-const LEVEL: isize = 25;
+/// From the visible frame's edge (under the menu bar, above the Dock).
+const MARGIN: f64 = 12.0;
+/// NSPopUpMenuWindowLevel: above status-bar-level windows, which is where notch utilities
+/// (Alcove, DynamicLake, …) float, so they don't cover an error. Click-through and brief.
+const LEVEL: isize = 101;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerKind {
@@ -31,6 +34,7 @@ pub struct Banner {
     mtm: MainThreadMarker,
     window: Option<OverlayWindow>,
     hide_at: Option<Instant>,
+    position: BannerPosition,
 }
 
 impl Banner {
@@ -39,7 +43,13 @@ impl Banner {
             mtm,
             window: None,
             hide_at: None,
+            position: BannerPosition::default(),
         }
+    }
+
+    /// `macos { banner-position }`, used from the next banner.
+    pub fn set_position(&mut self, position: BannerPosition) {
+        self.position = position;
     }
 
     /// Shows `title` with an optional monospaced `detail` line on `display` for `duration`,
@@ -60,7 +70,7 @@ impl Banner {
         }
         let scale = display.scale;
         let screen_w = display.frame.size.width;
-        let top = display.visible_frame.origin.y - display.frame.origin.y + TOP_MARGIN;
+        let position = self.position;
 
         without_animation(|| {
             window.clear();
@@ -94,7 +104,7 @@ impl Banner {
 
             let panel_w = text_w + PADDING_X * 2.0;
             let panel_h = text_h + PADDING_Y * 2.0;
-            let panel_x = ((screen_w - panel_w) / 2.0).round();
+            let (panel_x, top) = panel_origin(position, display, panel_w, panel_h);
             let background = match kind {
                 BannerKind::Error => rgba(0.45, 0.10, 0.10, 0.94),
                 BannerKind::Info => rgba(0.09, 0.09, 0.11, 0.94),
@@ -217,6 +227,21 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Where the banner's panel goes on `display`, relative to the display's top-left corner.
+fn panel_origin(position: BannerPosition, display: &Display, w: f64, h: f64) -> (f64, f64) {
+    let CGRect { origin, size } = display.visible_frame;
+    // The visible frame, relative to the display (it's in global coordinates).
+    let left = origin.x - display.frame.origin.x;
+    let top = origin.y - display.frame.origin.y;
+    let (right, bottom) = (left + size.width, top + size.height);
+    let center_x = (left + (size.width - w) / 2.0).round();
+    match position {
+        BannerPosition::TopCenter => (center_x, top + MARGIN),
+        BannerPosition::TopRight => ((right - w - MARGIN).round(), top + MARGIN),
+        BannerPosition::BottomCenter => (center_x, (bottom - h - MARGIN).round()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +292,22 @@ Error:   × found `}`, expected `\"`, `(`, `;`, `{`,
         eprintln!("{summary}");
         assert!(summary.ends_with("(config.kdl:2)"), "{summary}");
         assert!(!summary.contains("error loading config"), "{summary}");
+    }
+
+    #[test]
+    fn panel_origin_follows_banner_position() {
+        // A 1000x800 display at x=1000, with a 25 pt menu bar and a 75 pt Dock.
+        let display = Display {
+            id: 1,
+            name: "B".into(),
+            frame: CGRect::new(1000.0, 0.0, 1000.0, 800.0),
+            visible_frame: CGRect::new(1000.0, 25.0, 1000.0, 700.0),
+            scale: 2.0,
+            is_main: false,
+        };
+        let at = |p| panel_origin(p, &display, 200.0, 50.0);
+        assert_eq!(at(BannerPosition::TopCenter), (400.0, 37.0));
+        assert_eq!(at(BannerPosition::TopRight), (788.0, 37.0));
+        assert_eq!(at(BannerPosition::BottomCenter), (400.0, 663.0));
     }
 }

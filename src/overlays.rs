@@ -103,12 +103,17 @@ impl Overlays {
             switcher: SwitcherOverlay::new(mtm),
             switcher_drawn: None,
             hotkey: HotkeyOverlay::new(mtm),
-            banner: Banner::new(mtm),
+            banner: {
+                let mut banner = Banner::new(mtm);
+                banner.set_position(config.macos.banner_position);
+                banner
+            },
             config_error_shown: false,
         }
     }
 
     pub fn apply_config(&mut self, cfg: &Config) {
+        self.banner.set_position(cfg.macos.banner_position);
         self.hotkey.hide();
         self.switcher_drawn = None;
         let corner_radius = resolve_corner_radius(cfg);

@@ -9,6 +9,7 @@
 //!     restore-layout true           // put windows back where they were after a restart
 //!     restart-on-crash true         // relaunch makiwm.app after a crash
 //!     workspace-switch "auto"       // or "animated" / "instant"
+//!     banner-position "top-center"  // or "top-right" / "bottom-center"
 //! }
 //! ```
 
@@ -38,6 +39,18 @@ impl WorkspaceSwitchMode {
     }
 }
 
+/// Where config and crash banners appear.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BannerPosition {
+    /// Under the menu bar, centered (where notch utilities also sit).
+    #[default]
+    TopCenter,
+    /// Under the menu bar, at the right edge.
+    TopRight,
+    /// Above the Dock, centered.
+    BottomCenter,
+}
+
 /// Where windows on inactive workspaces are parked.
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum HideCorner {
@@ -61,6 +74,7 @@ pub struct Macos {
     pub workspace_switch: WorkspaceSwitchMode,
     /// Show the native macOS menu bar workspace indicator and dropdown menu.
     pub menubar: bool,
+    pub banner_position: BannerPosition,
 }
 
 impl Default for Macos {
@@ -74,6 +88,7 @@ impl Default for Macos {
             restart_on_crash: true,
             workspace_switch: WorkspaceSwitchMode::Auto,
             menubar: true,
+            banner_position: BannerPosition::TopCenter,
         }
     }
 }
@@ -96,6 +111,8 @@ pub struct MacosPart {
     pub workspace_switch: Option<WorkspaceSwitchMode>,
     #[knuffel(child, unwrap(argument))]
     pub menubar: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub banner_position: Option<BannerPosition>,
 }
 
 impl MergeWith<MacosPart> for Macos {
@@ -109,7 +126,8 @@ impl MergeWith<MacosPart> for Macos {
             restore_layout,
             restart_on_crash,
             workspace_switch,
-            menubar
+            menubar,
+            banner_position
         );
         // An fps of 0 makes no sense; clamp to at least 1.
         self.animation_fps = self.animation_fps.max(1);
@@ -156,6 +174,7 @@ mod tests {
                 restart-on-crash false
                 workspace-switch "instant"
                 menubar false
+                banner-position "bottom-center"
             }
             "#,
         )
@@ -171,6 +190,7 @@ mod tests {
                 restart_on_crash: false,
                 workspace_switch: WorkspaceSwitchMode::Instant,
                 menubar: false,
+                banner_position: BannerPosition::BottomCenter,
             }
         );
     }

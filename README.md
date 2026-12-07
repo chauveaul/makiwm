@@ -119,6 +119,7 @@ macos {
     restart-on-crash true      // relaunch makiwm.app after a crash (3 tries a minute)
     workspace-switch "auto"    // "animated" / "instant"; auto = animated only with the SA
     menubar true               // show the native menu bar workspace strip & dropdown
+    banner-position "top-center" // "top-right" / "bottom-center" if a notch utility covers banners
 }
 
 binds {
