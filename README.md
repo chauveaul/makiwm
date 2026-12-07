@@ -24,7 +24,7 @@ It is a single native Rust binary with zero Electron or scripting-runtime overhe
 - **Interactive live Overview (`Mod+O`).** Captures live window thumbnails via SkyLight and renders your zoomed-out workspace strip on a dimmed per-monitor backdrop with full keyboard navigation and click-to-focus.
 - **Non-blocking per-app movers.** Dedicated per-PID coalescing worker threads prevent a single slow Electron/Xcode window from stalling animations across the rest of your desktop.
 - **Optional Dock scripting addition (SIP off).** Automatically attaches to a yabai-compatible Dock scripting addition for instant SkyLight moves and true off-screen columns with zero edge peeking; falls back cleanly to Accessibility when unavailable.
-- **Trackpad 3/4-finger swipe gestures.** 3-finger horizontal swipes scroll columns 1:1 with niri rubber-band physics, 3-finger vertical swipes switch workspaces, and 4-finger vertical swipes open/close Overview.
+- **Trackpad 3/4-finger swipe gestures.** 3-finger horizontal swipes scroll columns 1:1 with niri rubber-band physics, 3-finger swipe up toggles Overview (same as `Mod+O`), 3-finger swipe down closes Overview, and 4-finger vertical swipes switch workspaces.
 - **Interactive drag move & resize.** Hold `Mod + Left Drag` to reorder columns or move windows across monitors, and `Mod + Right Drag` to resize from the nearest corner. Accidental titlebar drags or double-click zooms snap tiled windows cleanly back into place.
 - **Native menu bar strip & live `EventStream` IPC.** Speaks `niri-ipc` JSON-lines over `$MAKIWM_SOCKET` (also exported as `$NIRI_SOCKET`), including `makiwm msg event-stream` for SketchyBar/Übersicht, alongside a minimal native menu bar workspace indicator.
 

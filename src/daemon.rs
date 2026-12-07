@@ -1974,15 +1974,15 @@ impl DaemonState {
                     self.layout.workspace_switch_gesture_end(Some(true));
                     needs_focus_sync = true;
                 }
-                GestureEvent::OverviewBegin => {
-                    self.layout.overview_gesture_begin();
-                }
-                GestureEvent::OverviewUpdate { delta_y, timestamp } => {
-                    self.layout.overview_gesture_update(delta_y, timestamp);
-                }
-                GestureEvent::OverviewEnd => {
-                    self.layout.overview_gesture_end();
+                GestureEvent::ToggleOverview => {
+                    self.layout.toggle_overview();
                     needs_focus_sync = true;
+                }
+                GestureEvent::CloseOverview => {
+                    if self.layout.is_overview_open() {
+                        self.layout.close_overview();
+                        needs_focus_sync = true;
+                    }
                 }
             }
         }

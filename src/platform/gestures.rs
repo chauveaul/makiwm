@@ -2,11 +2,12 @@
 //!
 //! Lazily resolved via `dlopen`/`dlsym` so a missing framework never prevents makiwm from running.
 //! - **3-finger horizontal swipe** → niri horizontal column scrolling (`view_offset_gesture_*`)
-//! - **3-finger vertical swipe**   → niri workspace switch (`workspace_switch_gesture_*`)
-//! - **4-finger vertical swipe**   → niri interactive Overview zoom (`overview_gesture_*`)
+//! - **3-finger swipe up**         → toggle Overview (same as `Mod+O`)
+//! - **3-finger swipe down**       → close Overview (if open)
+//! - **4-finger vertical swipe**   → niri workspace switch (`workspace_switch_gesture_*`)
 //!
-//! Tip: Disable conflicting macOS 3/4-finger Mission Control / Swipe Between Full-Screen Apps
-//! gestures in System Settings → Trackpad → More Gestures if you want makiwm to own them cleanly.
+//! Tip: Disable conflicting macOS 3-finger Mission Control / App Exposé gestures in
+//! System Settings → Trackpad → More Gestures so macOS doesn't also open Mission Control.
 
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,9 +30,10 @@ pub enum GestureEvent {
     WorkspaceUpdate { delta_y: f64, timestamp: Duration },
     WorkspaceEnd,
 
-    OverviewBegin,
-    OverviewUpdate { delta_y: f64, timestamp: Duration },
-    OverviewEnd,
+    /// Discrete 3-finger swipe up: triggers `toggle-overview` (same as `Mod+O`).
+    ToggleOverview,
+    /// Discrete 3-finger swipe down: closes Overview if currently open.
+    CloseOverview,
 }
 
 #[repr(C)]
@@ -79,7 +81,8 @@ enum ActiveGesture {
     Pending { fingers: usize },
     ViewOffset,
     Workspace,
-    Overview,
+    /// Discrete gesture (e.g. 3-finger swipe up/down) already fired; wait for finger lift.
+    Consumed { min_fingers: usize },
 }
 
 /// Pure gesture state machine (unit-testable without real multitouch hardware).
@@ -118,9 +121,9 @@ impl GestureRecognizer {
         let ts = now.saturating_duration_since(self.epoch);
         // Normalized trackpad coordinates: x in [0,1] left->right, y in [0,1] bottom->top.
         const DEADZONE: f64 = 0.014;
+        const OVERVIEW_SWIPE_THRESHOLD: f64 = 0.04;
         const HORIZ_SCALE: f64 = 1500.0;
         const VERT_SCALE: f64 = 1100.0;
-        const OVERVIEW_SCALE: f64 = 750.0;
 
         let sign = if self.natural_scroll { -1.0 } else { 1.0 };
 
@@ -158,33 +161,34 @@ impl GestureRecognizer {
                     return;
                 }
 
-                self.last_x = centroid_x;
-                self.last_y = centroid_y;
-
                 if fingers == 3 {
                     if total_dx.abs() >= total_dy.abs() {
+                        self.last_x = centroid_x;
+                        self.last_y = centroid_y;
                         self.state = ActiveGesture::ViewOffset;
                         out.push(GestureEvent::ViewOffsetBegin);
                         out.push(GestureEvent::ViewOffsetUpdate {
                             delta_x: total_dx * HORIZ_SCALE * sign,
                             timestamp: ts,
                         });
-                    } else {
-                        self.state = ActiveGesture::Workspace;
-                        out.push(GestureEvent::WorkspaceBegin);
-                        // Trackpad y grows upward; swiping up (+total_dy) moves down with natural scroll.
-                        out.push(GestureEvent::WorkspaceUpdate {
-                            delta_y: -total_dy * VERT_SCALE * sign,
-                            timestamp: ts,
-                        });
+                    } else if total_dy >= OVERVIEW_SWIPE_THRESHOLD {
+                        // 3-finger swipe up → trigger toggle-overview (Option+O).
+                        self.state = ActiveGesture::Consumed { min_fingers: 3 };
+                        out.push(GestureEvent::ToggleOverview);
+                    } else if total_dy <= -OVERVIEW_SWIPE_THRESHOLD {
+                        // 3-finger swipe down → close overview if open.
+                        self.state = ActiveGesture::Consumed { min_fingers: 3 };
+                        out.push(GestureEvent::CloseOverview);
                     }
                 } else {
-                    // 4 fingers: vertical opens/closes Overview, horizontal scrolls view.
+                    self.last_x = centroid_x;
+                    self.last_y = centroid_y;
+                    // 4 fingers: vertical switches workspaces, horizontal scrolls view.
                     if total_dy.abs() >= total_dx.abs() {
-                        self.state = ActiveGesture::Overview;
-                        out.push(GestureEvent::OverviewBegin);
-                        out.push(GestureEvent::OverviewUpdate {
-                            delta_y: -total_dy * OVERVIEW_SCALE,
+                        self.state = ActiveGesture::Workspace;
+                        out.push(GestureEvent::WorkspaceBegin);
+                        out.push(GestureEvent::WorkspaceUpdate {
+                            delta_y: -total_dy * VERT_SCALE * sign,
                             timestamp: ts,
                         });
                     } else {
@@ -214,7 +218,7 @@ impl GestureRecognizer {
                 }
             }
             ActiveGesture::Workspace => {
-                if active_fingers < 3 {
+                if active_fingers < 4 {
                     self.state = ActiveGesture::None;
                     out.push(GestureEvent::WorkspaceEnd);
                     return;
@@ -229,20 +233,9 @@ impl GestureRecognizer {
                     });
                 }
             }
-            ActiveGesture::Overview => {
-                if active_fingers < 4 {
+            ActiveGesture::Consumed { min_fingers } => {
+                if active_fingers < min_fingers {
                     self.state = ActiveGesture::None;
-                    out.push(GestureEvent::OverviewEnd);
-                    return;
-                }
-                let dy = centroid_y - self.last_y;
-                self.last_x = centroid_x;
-                self.last_y = centroid_y;
-                if dy.abs() > 1e-6 {
-                    out.push(GestureEvent::OverviewUpdate {
-                        delta_y: -dy * OVERVIEW_SCALE,
-                        timestamp: ts,
-                    });
                 }
             }
         }
@@ -425,7 +418,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_three_finger_horizontal_and_four_finger_overview() {
+    fn recognizes_three_finger_horizontal_and_vertical_overview() {
         let mut rec = GestureRecognizer::new(true);
         let t0 = Instant::now();
         let mut evs = Vec::new();
@@ -445,14 +438,18 @@ mod tests {
         assert_eq!(evs, vec![GestureEvent::ViewOffsetEnd]);
         evs.clear();
 
-        // 4 fingers swipe up -> OverviewBegin + OverviewUpdate -> OverviewEnd
-        rec.process_frame(4, 0.5, 0.5, t0 + Duration::from_millis(60), &mut evs);
-        rec.process_frame(4, 0.5, 0.55, t0 + Duration::from_millis(80), &mut evs);
-        assert!(matches!(evs[0], GestureEvent::OverviewBegin));
-        assert!(matches!(evs[1], GestureEvent::OverviewUpdate { .. }));
+        // 3 fingers swipe up -> discrete ToggleOverview once (latched until lift)
+        rec.process_frame(3, 0.5, 0.5, t0 + Duration::from_millis(60), &mut evs);
+        rec.process_frame(3, 0.5, 0.56, t0 + Duration::from_millis(80), &mut evs);
+        assert_eq!(evs, vec![GestureEvent::ToggleOverview]);
         evs.clear();
+        rec.process_frame(3, 0.5, 0.62, t0 + Duration::from_millis(95), &mut evs);
+        assert!(evs.is_empty());
+        rec.process_frame(0, 0.0, 0.0, t0 + Duration::from_millis(110), &mut evs);
 
-        rec.process_frame(0, 0.0, 0.0, t0 + Duration::from_millis(100), &mut evs);
-        assert_eq!(evs, vec![GestureEvent::OverviewEnd]);
+        // 3 fingers swipe down -> CloseOverview
+        rec.process_frame(3, 0.5, 0.5, t0 + Duration::from_millis(140), &mut evs);
+        rec.process_frame(3, 0.5, 0.44, t0 + Duration::from_millis(160), &mut evs);
+        assert_eq!(evs, vec![GestureEvent::CloseOverview]);
     }
 }
