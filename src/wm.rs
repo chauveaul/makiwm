@@ -36,6 +36,23 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
 }
 
 impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
+    /// Applies the config to the layout. Without the scripting addition, makiwm moves every
+    /// window through Accessibility on each animation frame, which slower apps (Electron) can't
+    /// keep up with, and windows can't slide above the menu bar. So unless
+    /// `macos { workspace-switch }` asks for the slide, workspace switches are made instant by
+    /// turning their animation off.
+    pub fn apply_config(&mut self, config: &Config, scripting_addition_active: bool) {
+        let animated = config
+            .macos
+            .workspace_switch
+            .animated(scripting_addition_active);
+        self.layout.update_config_with(config, |options| {
+            if !animated {
+                options.animations.workspace_switch.0.off = true;
+            }
+        });
+    }
+
     pub fn new(clock: Clock, config: &Config) -> Self {
         Self {
             layout: Layout::new(clock, config),
@@ -1312,5 +1329,45 @@ pub(crate) mod tests {
         assert_eq!(order(&h), vec![2, 3, 1, 4]);
         h.run(Action::MoveColumnToIndex(1, true));
         assert_eq!(order(&h), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn workspace_switches_are_instant_without_the_scripting_addition() {
+        // (mode, scripting addition active, switch animated)
+        let cases = [
+            ("auto", false, false),
+            ("auto", true, true),
+            ("animated", false, true),
+            ("instant", true, false),
+        ];
+        for (mode, sa, animated) in cases {
+            let config =
+                Config::parse_mem(&format!("macos {{ workspace-switch \"{mode}\"; }}")).unwrap();
+            // A clock that lets animations run, unlike the harness.
+            let mut h = Harness::new("", &[]);
+            h.wm = Wm::new(Clock::with_time(Duration::ZERO), &config);
+            h.wm.apply_config(&config, sa);
+            let geo = Rectangle::new((0, 0).into(), (1000, 800).into());
+            h.wm.add_output(Output::new("A", geo, 1.0), None);
+            h.config = config;
+            // A window, so there is a second (empty) workspace to switch to.
+            h.open(1, "term");
+            let wm = &mut h.wm;
+            wm.dispatch(Action::FocusWorkspaceDown, &h.config, h.now);
+            // The clock doesn't move: an animated switch stays at its start, an instant one is
+            // already done.
+            wm.layout.advance_animations();
+            // Mid-switch, the rendered position is still between the two workspaces.
+            let render_idx = wm
+                .layout
+                .active_monitor_ref()
+                .unwrap()
+                .workspace_render_idx();
+            assert_eq!(
+                render_idx < 1.0,
+                animated,
+                "workspace-switch {mode:?}, scripting addition {sa}: render idx {render_idx}"
+            );
+        }
     }
 }

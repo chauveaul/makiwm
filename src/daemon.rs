@@ -357,6 +357,8 @@ struct DaemonState {
     displays: HashMap<String, Display>,
     bind_matcher: Rc<RefCell<BindMatcher>>,
     sa: Arc<ScriptingAddition>,
+    /// Scripting addition state the layout's config was last built for (see `Wm::apply_config`).
+    layout_sa_active: bool,
     mover: WindowMover,
     socket_path: PathBuf,
     dry_run: bool,
@@ -433,8 +435,10 @@ impl DaemonState {
         mtm: MainThreadMarker,
     ) -> Self {
         let clock = Clock::default();
-        let wm = Wm::new(clock.clone(), &config);
         let sa = Arc::new(ScriptingAddition::new(config.macos.scripting_addition));
+        let layout_sa_active = sa.is_active();
+        let mut wm = Wm::new(clock.clone(), &config);
+        wm.apply_config(&config, layout_sa_active);
         let mover = WindowMover::new(Arc::clone(&sa));
         let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
 
@@ -481,6 +485,7 @@ impl DaemonState {
             displays: HashMap::new(),
             bind_matcher,
             sa,
+            layout_sa_active,
             mover,
             socket_path,
             dry_run,
@@ -1473,7 +1478,8 @@ impl DaemonState {
             overlay.hide();
         }
         self.switcher_drawn = None;
-        self.wm.layout.update_config(&cfg);
+        self.layout_sa_active = self.sa.is_active();
+        self.wm.apply_config(&cfg, self.layout_sa_active);
         let corner_radius = resolve_corner_radius(&cfg);
         if let Some(ref mut fr) = self.focus_ring {
             fr.update_config(&cfg.layout.focus_ring, corner_radius);
@@ -1721,6 +1727,13 @@ impl DaemonState {
     fn tick(&mut self, self_rc: &Rc<RefCell<DaemonState>>) {
         self.drain_ipc();
         self.drain_gestures();
+
+        // The scripting addition can attach or detach while makiwm runs, which changes how
+        // workspace switches should look.
+        if self.sa.is_active() != self.layout_sa_active {
+            self.layout_sa_active = self.sa.is_active();
+            self.wm.apply_config(&self.config, self.layout_sa_active);
+        }
 
         // Poll config file changes & missing permissions once per second.
         if self.last_config_poll.elapsed() >= Duration::from_secs(1) {

@@ -116,6 +116,7 @@ macos {
     animation-fps 120
     restore-layout true        // put windows back in their columns after a restart
     restart-on-crash true      // relaunch makiwm.app after a crash (3 tries a minute)
+    workspace-switch "auto"    // "animated" / "instant"; auto = animated only with the SA
 }
 
 binds {

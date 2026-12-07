@@ -8,10 +8,35 @@
 //!     animation-fps 120
 //!     restore-layout true           // put windows back where they were after a restart
 //!     restart-on-crash true         // relaunch makiwm.app after a crash
+//!     workspace-switch "auto"       // or "animated" / "instant"
 //! }
 //! ```
 
 use crate::utils::{Flag, MergeWith};
+
+/// How keyboard workspace switches look.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceSwitchMode {
+    /// Instant without the scripting addition, animated with it.
+    #[default]
+    Auto,
+    /// niri's vertical slide. Without the scripting addition every window is moved through
+    /// Accessibility each frame, which slower apps can't keep up with.
+    Animated,
+    /// Windows jump straight to their new place.
+    Instant,
+}
+
+impl WorkspaceSwitchMode {
+    /// Whether switches should be animated, given whether the scripting addition is active.
+    pub fn animated(self, scripting_addition_active: bool) -> bool {
+        match self {
+            Self::Auto => scripting_addition_active,
+            Self::Animated => true,
+            Self::Instant => false,
+        }
+    }
+}
 
 /// Where windows on inactive workspaces are parked.
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +58,7 @@ pub struct Macos {
     pub restore_layout: bool,
     /// Relaunch the app after a crash (app installs only).
     pub restart_on_crash: bool,
+    pub workspace_switch: WorkspaceSwitchMode,
 }
 
 impl Default for Macos {
@@ -44,6 +70,7 @@ impl Default for Macos {
             animation_fps: 120,
             restore_layout: true,
             restart_on_crash: true,
+            workspace_switch: WorkspaceSwitchMode::Auto,
         }
     }
 }
@@ -62,6 +89,8 @@ pub struct MacosPart {
     pub restore_layout: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub restart_on_crash: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub workspace_switch: Option<WorkspaceSwitchMode>,
 }
 
 impl MergeWith<MacosPart> for Macos {
@@ -73,7 +102,8 @@ impl MergeWith<MacosPart> for Macos {
             off_screen_peek,
             animation_fps,
             restore_layout,
-            restart_on_crash
+            restart_on_crash,
+            workspace_switch
         );
         // An fps of 0 makes no sense; clamp to at least 1.
         self.animation_fps = self.animation_fps.max(1);
@@ -95,6 +125,15 @@ mod tests {
         assert_eq!(config.macos.animation_fps, 120);
         assert!(config.macos.restore_layout);
         assert!(config.macos.restart_on_crash);
+        assert_eq!(config.macos.workspace_switch, WorkspaceSwitchMode::Auto);
+    }
+
+    #[test]
+    fn workspace_switch_mode() {
+        assert!(!WorkspaceSwitchMode::Auto.animated(false));
+        assert!(WorkspaceSwitchMode::Auto.animated(true));
+        assert!(WorkspaceSwitchMode::Animated.animated(false));
+        assert!(!WorkspaceSwitchMode::Instant.animated(true));
     }
 
     #[test]
@@ -108,6 +147,7 @@ mod tests {
                 animation-fps 60
                 restore-layout false
                 restart-on-crash false
+                workspace-switch "instant"
             }
             "#,
         )
@@ -121,6 +161,7 @@ mod tests {
                 animation_fps: 60,
                 restore_layout: false,
                 restart_on_crash: false,
+                workspace_switch: WorkspaceSwitchMode::Instant,
             }
         );
     }

@@ -57,7 +57,7 @@ pub use crate::gestures::Gestures;
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
-pub use crate::macos::{HideCorner, Macos}; // makiwm
+pub use crate::macos::{HideCorner, Macos, WorkspaceSwitchMode}; // makiwm
 pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
@@ -3033,6 +3033,7 @@ mod tests {
                 animation_fps: 120,
                 restore_layout: true,
                 restart_on_crash: true,
+                workspace_switch: Auto,
             },
         }
         "#);

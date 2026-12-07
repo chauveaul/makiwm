@@ -3158,6 +3158,12 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn update_config(&mut self, config: &Config) {
+        self.update_config_with(config, |_| {});
+    }
+
+    // makiwm: lets the macOS layer adjust the options derived from the config, e.g. turn the
+    // workspace-switch animation off when windows can't be moved smoothly.
+    pub fn update_config_with(&mut self, config: &Config, adjust: impl FnOnce(&mut Options)) {
         // Update workspace-specific config for all named workspaces.
         for ws in self.workspaces_mut() {
             let Some(name) = ws.name() else { continue };
@@ -3166,7 +3172,9 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        self.update_options(Options::from_config(config));
+        let mut options = Options::from_config(config);
+        adjust(&mut options);
+        self.update_options(options);
     }
 
     fn update_options(&mut self, options: Options) {
