@@ -1009,8 +1009,8 @@ impl DaemonState {
         tracing::info!("reloading configuration");
         log_config_warnings(&cfg);
         if let Some(ref mut overlays) = self.overlays {
-            overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg);
             overlays.apply_config(&cfg);
+            overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg);
         }
         self.sa.set_enabled(cfg.macos.scripting_addition);
         let sa_now = self.sa.is_active();
