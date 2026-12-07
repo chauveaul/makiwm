@@ -4,34 +4,27 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use niri_config::{CornerRadius, LayoutPart};
-use smithay::backend::renderer::element::utils::{
-    CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
-};
-use smithay::output::Output;
-use smithay::utils::{Logical, Point, Rectangle, Size};
 
-use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
+use super::insert_hint_element::InsertHintElement;
 use super::scrolling::{Column, ColumnWidth};
 use super::tile::Tile;
 use super::workspace::{
     compute_working_area, OutputId, Workspace, WorkspaceAddWindowTarget, WorkspaceId,
-    WorkspaceRenderElement,
 };
 use super::{compute_overview_zoom, ActivateWindow, HitType, LayoutElement, Options};
 use crate::animation::{Animation, Clock};
+use crate::geometry::{Logical, Point, Rectangle, Size};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::RenderLayer;
-use crate::niri_render_elements;
-use crate::render_helpers::renderer::NiriRenderer;
-use crate::render_helpers::shadow::ShadowRenderElement;
-use crate::render_helpers::solid_color::SolidColorRenderElement;
-use crate::render_helpers::xray::XrayPos;
-use crate::render_helpers::RenderCtx;
+use crate::output::{self, Output};
 use crate::rubber_band::RubberBand;
 use crate::utils::transaction::Transaction;
 use crate::utils::{
     output_size, round_logical_in_physical, round_logical_in_physical_max1, ResizeEdge,
 };
+
+// makiwm: rendering, smithay render elements, and tracy spans stripped; workspace geometry,
+// workspace switching, overview zoom, and gestures preserved.
 
 /// Amount of touchpad movement to scroll the height of one workspace.
 const WORKSPACE_GESTURE_MOVEMENT: f64 = 300.;
@@ -53,7 +46,7 @@ pub struct Monitor<W: LayoutElement> {
     /// Cached name of the output.
     output_name: String,
     /// Latest known scale for this output.
-    scale: smithay::output::Scale,
+    scale: output::Scale,
     /// Latest known size for this output.
     view_size: Size<f64, Logical>,
     /// Latest known working area for this output.
@@ -148,6 +141,7 @@ pub(super) struct InsertHint {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 struct InsertHintRenderLoc {
     workspace: InsertWorkspace,
     location: Point<f64, Logical>,
@@ -183,19 +177,6 @@ impl<'a, W: LayoutElement> Clone for MonitorAddWindowTarget<'a, W> {
         *self
     }
 }
-
-niri_render_elements! {
-    MonitorInnerRenderElement<R> => {
-        Workspace = CropRenderElement<WorkspaceRenderElement<R>>,
-        InsertHint = CropRenderElement<InsertHintRenderElement>,
-        UncroppedInsertHint = InsertHintRenderElement,
-        Shadow = ShadowRenderElement,
-        SolidColor = SolidColorRenderElement,
-    }
-}
-
-pub type MonitorRenderElement<R> =
-    RelocateRenderElement<RescaleRenderElement<MonitorInnerRenderElement<R>>>;
 
 impl WorkspaceSwitch {
     pub fn current_idx(&self) -> f64 {
@@ -271,6 +252,7 @@ impl OverviewProgress {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clamped_value(&self) -> f64 {
         match self {
             OverviewProgress::Animation(anim) => anim.clamped_value(),
@@ -1236,14 +1218,6 @@ impl<W: LayoutElement> Monitor<W> {
         true
     }
 
-    pub fn update_shaders(&mut self) {
-        for ws in &mut self.workspaces {
-            ws.update_shaders();
-        }
-
-        self.insert_hint_element.update_shaders();
-    }
-
     pub fn update_output_size(&mut self) {
         self.scale = self.output.current_scale();
         self.view_size = output_size(&self.output);
@@ -1669,198 +1643,6 @@ impl<W: LayoutElement> Monitor<W> {
         self.fullscreen_window_above_top_layer().is_some()
     }
 
-    pub fn render_insert_hint_between_workspaces<R: NiriRenderer>(
-        &self,
-        renderer: &mut R,
-        push: &mut dyn FnMut(MonitorRenderElement<R>),
-    ) {
-        if self.options.layout.insert_hint.off {
-            return;
-        }
-        let Some(render_loc) = self.insert_hint_render_loc else {
-            return;
-        };
-        let InsertWorkspace::NewAt(_) = render_loc.workspace else {
-            return;
-        };
-
-        self.insert_hint_element
-            .render(renderer, render_loc.location, &mut |elem| {
-                let elem = MonitorInnerRenderElement::UncroppedInsertHint(elem);
-                let elem = RescaleRenderElement::from_element(elem, Point::default(), 1.);
-                let elem =
-                    RelocateRenderElement::from_element(elem, Point::default(), Relocate::Relative);
-                push(elem);
-            });
-    }
-
-    pub fn render_workspaces<R: NiriRenderer>(
-        &self,
-        mut ctx: RenderCtx<R>,
-        focus_ring: bool,
-        push: &mut dyn FnMut(MonitorRenderElement<R>),
-    ) {
-        let _span = tracy_client::span!("Monitor::render_workspaces");
-
-        let scale = self.scale.fractional_scale();
-        // Ceil the height in physical pixels.
-        let height = (self.view_size.h * scale).ceil() as i32;
-
-        let zoom = self.overview_zoom();
-
-        let insert_hint_render_loc = self
-            .insert_hint_render_loc
-            .filter(|_| !self.options.layout.insert_hint.off);
-
-        let scale_relocate = move |geo: Rectangle<f64, Logical>, elem| {
-            let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
-            RelocateRenderElement::from_element(
-                elem,
-                // The offset we get from workspaces_with_render_geo() is already
-                // rounded to physical pixels, but it's in the logical coordinate
-                // space, so we need to convert it to physical.
-                geo.loc.to_physical_precise_round(scale),
-                Relocate::Relative,
-            )
-        };
-
-        // Draw in passes for correct Z ordering during window movement between workspaces:
-        // - floating windows moving between workspaces
-        // - normal floating windows
-        // - scrolling windows moving between workspaces
-        // - normal scrolling windows
-        for pass in 0..4 {
-            // Don't cull when drawing windows moving between workspaces so that windows moving to
-            // workspaces off-screen will still render.
-            let cull = matches!(pass, 1 | 3);
-
-            // Crop the elements to prevent them overflowing, currently visible during a workspace
-            // switch.
-            //
-            // HACK: crop to infinite bounds at least horizontally where we
-            // know there's no workspace joining or monitor bounds, otherwise
-            // it will cut pixel shaders and mess up the coordinate space.
-            // There's also a damage tracking bug which causes glitched
-            // rendering for maximized GTK windows.
-            //
-            // FIXME: use proper bounds after fixing the Crop element.
-            //
-            // Also, check cull here to avoid cropping windows moving between workspaces.
-            //
-            // FIXME: for cull=true, it might be better visually to crop to a workspace-high region
-            // anchored to the window/column as it moves between workspaces, to prevent overflowing
-            // windows from appearing and disappearing.
-            let crop_bounds =
-                if cull && (self.workspace_switch.is_some() || self.overview_progress.is_some()) {
-                    Rectangle::new(
-                        Point::from((-i32::MAX / 2, 0)),
-                        Size::from((i32::MAX, height)),
-                    )
-                } else {
-                    Rectangle::new(
-                        Point::from((-i32::MAX / 2, -i32::MAX / 2)),
-                        Size::from((i32::MAX, i32::MAX)),
-                    )
-                };
-
-            for (ws, geo) in self.workspaces_with_render_geo_cull(cull) {
-                // Macro instead of closure because ws and insert hint have different elem types.
-                macro_rules! push {
-                    () => {{
-                        &mut |elem| {
-                            let elem = CropRenderElement::from_element(elem, scale, crop_bounds);
-                            if let Some(elem) = elem {
-                                let elem = MonitorInnerRenderElement::from(elem);
-                                push(scale_relocate(geo, elem));
-                            }
-                        }
-                    }};
-                }
-
-                let xray_pos = XrayPos::new(geo.loc, zoom);
-
-                match pass {
-                    0 => {
-                        ws.render_floating(
-                            ctx.r(),
-                            xray_pos,
-                            focus_ring,
-                            RenderLayer::MovingBetweenWorkspaces,
-                            push!(),
-                        );
-                    }
-                    1 => {
-                        ws.render_floating(
-                            ctx.r(),
-                            xray_pos,
-                            focus_ring,
-                            RenderLayer::Normal,
-                            push!(),
-                        );
-
-                        if let Some(loc) = insert_hint_render_loc {
-                            if loc.workspace == InsertWorkspace::Existing(ws.id()) {
-                                self.insert_hint_element.render(
-                                    ctx.renderer,
-                                    loc.location,
-                                    push!(),
-                                );
-                            }
-                        }
-                    }
-                    2 => {
-                        ws.render_scrolling(
-                            ctx.r(),
-                            xray_pos,
-                            focus_ring,
-                            RenderLayer::MovingBetweenWorkspaces,
-                            push!(),
-                        );
-                    }
-                    _ => {
-                        ws.render_scrolling(
-                            ctx.r(),
-                            xray_pos,
-                            focus_ring,
-                            RenderLayer::Normal,
-                            push!(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn render_workspace_shadows<R: NiriRenderer>(
-        &self,
-        renderer: &mut R,
-        push: &mut dyn FnMut(MonitorRenderElement<R>),
-    ) {
-        let Some(progress) = self.overview_progress.as_ref().map(|p| p.clamped_value()) else {
-            return;
-        };
-        let alpha = progress.clamp(0., 1.) as f32;
-
-        let _span = tracy_client::span!("Monitor::render_workspace_shadows");
-
-        let scale = self.scale.fractional_scale();
-        let zoom = self.overview_zoom();
-
-        for (ws, geo) in self.workspaces_with_render_geo() {
-            ws.render_shadow(renderer, &mut |elem| {
-                let elem = elem.with_alpha(alpha);
-                let elem = MonitorInnerRenderElement::Shadow(elem);
-                let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
-                let elem = RelocateRenderElement::from_element(
-                    elem,
-                    geo.loc.to_physical_precise_round(scale),
-                    Relocate::Relative,
-                );
-                push(elem);
-            });
-        }
-    }
-
     pub fn workspace_switch_gesture_begin(&mut self, is_touchpad: bool) {
         let center_idx = self.active_workspace_idx;
         let current_idx = self.workspace_render_idx();
@@ -2120,7 +1902,7 @@ impl<W: LayoutElement> Monitor<W> {
         self.workspace_switch_gesture_end(None);
     }
 
-    pub fn scale(&self) -> smithay::output::Scale {
+    pub fn scale(&self) -> output::Scale {
         self.scale
     }
 

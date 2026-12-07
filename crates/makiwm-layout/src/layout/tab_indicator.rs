@@ -1,23 +1,22 @@
 use std::iter::zip;
 use std::mem;
 
-use niri_config::{CornerRadius, Gradient, GradientRelativeTo, TabIndicatorPosition};
-use smithay::utils::{Logical, Point, Rectangle, Size};
+// makiwm: shaders/render() removed; tab rects are kept as state (`tab_rects()`).
+
+use niri_config::{Gradient, TabIndicatorPosition};
+use crate::geometry::{Logical, Point, Rectangle, Size};
 
 use super::tile::Tile;
 use super::LayoutElement;
 use crate::animation::{Animation, Clock};
-use crate::niri_render_elements;
-use crate::render_helpers::border::BorderRenderElement;
-use crate::render_helpers::renderer::NiriRenderer;
 use crate::utils::{
     floor_logical_in_physical_max1, round_logical_in_physical, round_logical_in_physical_max1,
 };
 
 #[derive(Debug)]
 pub struct TabIndicator {
-    shader_locs: Vec<Point<f64, Logical>>,
-    shaders: Vec<BorderRenderElement>,
+    // makiwm: rendered tab rects (relative to the tabs area parent) replace shaders.
+    rendered: Vec<(Rectangle<f64, Logical>, Gradient)>,
     open_anim: Option<Animation>,
     config: niri_config::TabIndicator,
 }
@@ -30,17 +29,10 @@ pub struct TabInfo {
     pub geometry: Rectangle<f64, Logical>,
 }
 
-niri_render_elements! {
-    TabIndicatorRenderElement => {
-        Gradient = BorderRenderElement,
-    }
-}
-
 impl TabIndicator {
     pub fn new(config: niri_config::TabIndicator) -> Self {
         Self {
-            shader_locs: Vec::new(),
-            shaders: Vec::new(),
+            rendered: Vec::new(),
             open_anim: None,
             config,
         }
@@ -48,12 +40,6 @@ impl TabIndicator {
 
     pub fn update_config(&mut self, config: niri_config::TabIndicator) {
         self.config = config;
-    }
-
-    pub fn update_shaders(&mut self) {
-        for elem in &mut self.shaders {
-            elem.damage_all();
-        }
     }
 
     pub fn advance_animations(&mut self) {
@@ -168,104 +154,28 @@ impl TabIndicator {
         scale: f64,
     ) {
         if !enabled || self.config.off {
-            self.shader_locs.clear();
-            self.shaders.clear();
+            self.rendered.clear();
             return;
         }
 
         let count = tab_count;
         if self.config.hide_when_single_tab && count == 1 {
-            self.shader_locs.clear();
-            self.shaders.clear();
+            self.rendered.clear();
             return;
         }
 
-        self.shaders.resize_with(count, Default::default);
-        self.shader_locs.resize_with(count, Default::default);
-
-        let position = self.config.position;
-        let radius = self.config.corner_radius as f32;
-        let shared_rounded_corners = self.config.gaps_between_tabs == 0.;
-        let mut tabs_left = tab_count;
+        self.rendered.clear();
 
         let rects = self.tab_rects(area, count, scale);
-        for ((shader, loc), (tab, rect)) in zip(
-            zip(&mut self.shaders, &mut self.shader_locs),
-            zip(tabs, rects),
-        ) {
-            *loc = rect.loc;
-
-            let mut gradient_area = match tab.gradient.relative_to {
-                GradientRelativeTo::Window => tab.geometry,
-                GradientRelativeTo::WorkspaceView => area_view_rect,
-            };
-            gradient_area.loc -= *loc;
-
-            let mut color_from = tab.gradient.from;
-            let mut color_to = tab.gradient.to;
-            if !is_active {
-                color_from *= 0.5;
-                color_to *= 0.5;
-            }
-
-            let radius = if shared_rounded_corners && tab_count > 1 {
-                if tabs_left == tab_count {
-                    // First tab.
-                    match position {
-                        TabIndicatorPosition::Left | TabIndicatorPosition::Right => CornerRadius {
-                            top_left: radius,
-                            top_right: radius,
-                            bottom_right: 0.,
-                            bottom_left: 0.,
-                        },
-                        TabIndicatorPosition::Top | TabIndicatorPosition::Bottom => CornerRadius {
-                            top_left: radius,
-                            top_right: 0.,
-                            bottom_right: 0.,
-                            bottom_left: radius,
-                        },
-                    }
-                } else if tabs_left == 1 {
-                    // Last tab.
-                    match position {
-                        TabIndicatorPosition::Left | TabIndicatorPosition::Right => CornerRadius {
-                            top_left: 0.,
-                            top_right: 0.,
-                            bottom_right: radius,
-                            bottom_left: radius,
-                        },
-                        TabIndicatorPosition::Top | TabIndicatorPosition::Bottom => CornerRadius {
-                            top_left: 0.,
-                            top_right: radius,
-                            bottom_right: radius,
-                            bottom_left: 0.,
-                        },
-                    }
-                } else {
-                    // Tab in the middle.
-                    CornerRadius::default()
-                }
-            } else {
-                // Separate tabs, or the only tab.
-                CornerRadius::from(radius)
-            };
-            let radius = radius.fit_to(rect.size.w as f32, rect.size.h as f32);
-            tabs_left -= 1;
-
-            shader.update(
-                rect.size,
-                gradient_area,
-                tab.gradient.in_,
-                color_from,
-                color_to,
-                ((tab.gradient.angle as f32) - 90.).to_radians(),
-                Rectangle::from_size(rect.size),
-                0.,
-                radius,
-                scale as f32,
-                1.,
-            );
+        for (tab, rect) in zip(tabs, rects) {
+            let _ = (area_view_rect, is_active);
+            self.rendered.push((rect, tab.gradient));
         }
+    }
+
+    // makiwm: exposes the computed tab rects (in the coordinate system of `area`) for drawing.
+    pub fn rendered_tabs(&self) -> &[(Rectangle<f64, Logical>, Gradient)] {
+        &self.rendered
     }
 
     pub fn hit(
@@ -287,23 +197,6 @@ impl TabIndicator {
         self.tab_rects(area, count, scale)
             .enumerate()
             .find_map(|(idx, rect)| rect.contains(point).then_some(idx))
-    }
-
-    pub fn render(
-        &self,
-        renderer: &mut impl NiriRenderer,
-        pos: Point<f64, Logical>,
-        push: &mut dyn FnMut(TabIndicatorRenderElement),
-    ) {
-        let has_border_shader = BorderRenderElement::has_shader(renderer);
-        if !has_border_shader {
-            return;
-        }
-
-        for (shader, loc) in zip(&self.shaders, &self.shader_locs) {
-            let elem = shader.clone().with_location(pos + *loc);
-            push(TabIndicatorRenderElement::from(elem));
-        }
     }
 
     /// Extra size occupied by the tab indicator.

@@ -12,6 +12,15 @@ niri-ipc = { path = "../niri-ipc" }
 niri_config = { package = "makiwm-config", path = "../makiwm-config" }
 tracing.workspace = true
 anyhow.workspace = true
+bitflags.workspace = true
+keyframe = { version = "1.1.1", default-features = false }
+ordered-float = "5"
+
+[dev-dependencies]
+approx = "0.5.1"
+insta.workspace = true
+proptest = "1.11.0"
+proptest-derive = { version = "0.8.0", features = ["boxed_union"] }
 
 [lints]
 workspace = true

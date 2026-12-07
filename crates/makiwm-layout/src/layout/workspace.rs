@@ -4,44 +4,31 @@ use std::time::Duration;
 
 use niri_config::utils::MergeWith as _;
 use niri_config::{
-    CenterFocusedColumn, CornerRadius, OutputName, PresetSize, Workspace as WorkspaceConfig,
+    CenterFocusedColumn, CornerRadius, PresetSize, Workspace as WorkspaceConfig,
 };
 use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
-use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::desktop::{layer_map_for_output, Window};
-use smithay::output::Output;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform};
-use smithay::wayland::compositor::with_states;
-use smithay::wayland::shell::xdg::SurfaceCachedState;
 
-use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
-use super::scrolling::{
-    Column, ColumnWidth, ScrollDirection, ScrollingSpace, ScrollingSpaceRenderElement,
-};
+use super::floating::FloatingSpace;
+use super::scrolling::{Column, ColumnWidth, ScrollDirection, ScrollingSpace};
 use super::shadow::Shadow;
-use super::tile::{Tile, TileRenderSnapshot};
+use super::tile::Tile;
 use super::{
     ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, Options,
     RemovedTile, SizeFrac,
 };
 use crate::animation::Clock;
+use crate::geometry::{Logical, Point, Rectangle, Serial, Size, Transform};
 use crate::layout::RenderLayer;
-use crate::niri_render_elements;
-use crate::render_helpers::renderer::NiriRenderer;
-use crate::render_helpers::shadow::ShadowRenderElement;
-use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
-use crate::render_helpers::xray::{Xray, XrayPos};
-use crate::render_helpers::RenderCtx;
+use crate::output::{self, Output};
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
-    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size, send_scale_transform,
-    ResizeEdge,
+    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
+
+// makiwm: rendering, Wayland WlSurface/Window helpers, and smithay Output replaced with headless
+// equivalents (`crate::output::Output`, `working_area_local`).
 
 #[derive(Debug)]
 pub struct Workspace<W: LayoutElement> {
@@ -67,7 +54,7 @@ pub struct Workspace<W: LayoutElement> {
     ///
     /// This should be set from the current workspace output, or, if all outputs have been
     /// disconnected, preserved until a new output is connected.
-    scale: smithay::output::Scale,
+    scale: output::Scale,
 
     /// Latest known output transform for this workspace.
     ///
@@ -91,9 +78,6 @@ pub struct Workspace<W: LayoutElement> {
 
     /// This workspace's shadow in the overview.
     shadow: Shadow,
-
-    /// This workspace's background.
-    background_buffer: SolidColorBuffer,
 
     /// Clock for driving animations.
     pub(super) clock: Clock,
@@ -119,8 +103,8 @@ pub struct OutputId(String);
 
 impl OutputId {
     pub fn matches(&self, output: &Output) -> bool {
-        let output_name = output.user_data().get::<OutputName>().unwrap();
-        output_name.matches(&self.0)
+        // makiwm: Output directly owns OutputName.
+        output.output_name().matches(&self.0)
     }
 }
 
@@ -140,13 +124,6 @@ impl WorkspaceId {
 
     pub fn specific(id: u64) -> Self {
         Self(id)
-    }
-}
-
-niri_render_elements! {
-    WorkspaceRenderElement<R> => {
-        Scrolling = ScrollingSpaceRenderElement<R>,
-        Floating = FloatingSpaceRenderElement<R>,
     }
 }
 
@@ -195,8 +172,8 @@ pub enum WorkspaceAddWindowTarget<'a, W: LayoutElement> {
 
 impl OutputId {
     pub fn new(output: &Output) -> Self {
-        let output_name = output.user_data().get::<OutputName>().unwrap();
-        Self(output_name.format_make_model_serial_or_connector())
+        // makiwm: Output directly owns OutputName.
+        Self(output.output_name().format_make_model_serial_or_connector())
     }
 }
 
@@ -268,7 +245,6 @@ impl<W: LayoutElement> Workspace<W> {
             view_size,
             working_area,
             shadow: Shadow::new(shadow_config),
-            background_buffer: SolidColorBuffer::new(view_size, options.layout.background_color),
             output: Some(output),
             clock,
             base_options,
@@ -291,7 +267,7 @@ impl<W: LayoutElement> Workspace<W> {
 
         let layout_config = config.as_mut().and_then(|c| c.layout.take().map(|x| x.0));
 
-        let scale = smithay::output::Scale::Integer(1);
+        let scale = output::Scale::Integer(1);
         let options = Rc::new(
             Options::clone(&base_options)
                 .with_merged_layout(layout_config.as_ref())
@@ -331,7 +307,6 @@ impl<W: LayoutElement> Workspace<W> {
             view_size,
             working_area,
             shadow: Shadow::new(shadow_config),
-            background_buffer: SolidColorBuffer::new(view_size, options.layout.background_color),
             clock,
             base_options,
             options,
@@ -361,7 +336,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.has_windows() || self.name.is_some()
     }
 
-    pub fn scale(&self) -> smithay::output::Scale {
+    pub fn scale(&self) -> output::Scale {
         self.scale
     }
 
@@ -426,9 +401,6 @@ impl<W: LayoutElement> Workspace<W> {
             compute_workspace_shadow_config(options.overview.workspace_shadow, self.view_size);
         self.shadow.update_config(shadow_config);
 
-        self.background_buffer
-            .set_color(options.layout.background_color);
-
         self.base_options = base_options;
         self.options = options;
     }
@@ -440,12 +412,6 @@ impl<W: LayoutElement> Workspace<W> {
 
         self.layout_config = layout_config;
         self.update_config(self.base_options.clone());
-    }
-
-    pub fn update_shaders(&mut self) {
-        self.scrolling.update_shaders();
-        self.floating.update_shaders();
-        self.shadow.update_shaders();
     }
 
     pub fn windows(&self) -> impl Iterator<Item = &W> + '_ {
@@ -567,7 +533,7 @@ impl<W: LayoutElement> Workspace<W> {
 
     fn set_view_size(
         &mut self,
-        scale: smithay::output::Scale,
+        scale: output::Scale,
         transform: Transform,
         size: Size<f64, Logical>,
         working_area: Rectangle<f64, Logical>,
@@ -608,8 +574,6 @@ impl<W: LayoutElement> Workspace<W> {
                 compute_workspace_shadow_config(self.options.overview.workspace_shadow, size);
             self.shadow.update_config(shadow_config);
         }
-
-        self.background_buffer.resize(size);
 
         if scale_transform_changed {
             for window in self.windows() {
@@ -874,52 +838,7 @@ impl<W: LayoutElement> Workspace<W> {
         size
     }
 
-    pub fn configure_new_window(
-        &self,
-        window: &Window,
-        width: Option<PresetSize>,
-        height: Option<PresetSize>,
-        is_floating: bool,
-        rules: &ResolvedWindowRules,
-    ) {
-        window.with_surfaces(|surface, data| {
-            send_scale_transform(surface, data, self.scale, self.transform);
-        });
-
-        let toplevel = window.toplevel().expect("no x11 support");
-        let (min_size, max_size) = with_states(toplevel.wl_surface(), |state| {
-            let mut guard = state.cached_state.get::<SurfaceCachedState>();
-            let current = guard.current();
-            (current.min_size, current.max_size)
-        });
-        toplevel.with_pending_state(|state| {
-            if state.states.contains(xdg_toplevel::State::Fullscreen) {
-                let size = self.view_size.to_i32_round();
-
-                // We ignore the window's requested min/max here, but still apply our own.
-                let size = rules.apply_max_size(size);
-                let size = rules.apply_min_size(size);
-                state.size = Some(size);
-            } else if state.states.contains(xdg_toplevel::State::Maximized) {
-                let size = self.working_area.size.to_i32_round();
-
-                // We ignore the window's requested min/max here, but still apply our own.
-                let size = rules.apply_max_size(size);
-                let size = rules.apply_min_size(size);
-                state.size = Some(size);
-            } else {
-                let size =
-                    self.new_window_size(width, height, is_floating, rules, (min_size, max_size));
-                state.size = Some(size);
-            }
-
-            if is_floating {
-                state.bounds = Some(self.floating.new_window_toplevel_bounds(rules));
-            } else {
-                state.bounds = Some(self.scrolling.new_window_toplevel_bounds(rules));
-            }
-        });
-    }
+    // makiwm: configure_new_window removed (Wayland smithay::desktop::Window only).
 
     pub(super) fn resolve_scrolling_width(
         &self,
@@ -1613,14 +1532,6 @@ impl<W: LayoutElement> Workspace<W> {
         self.windows().any(|win| win.id() == window)
     }
 
-    pub fn find_wl_surface(&self, wl_surface: &WlSurface) -> Option<&W> {
-        self.windows().find(|win| win.is_wl_surface(wl_surface))
-    }
-
-    pub fn find_wl_surface_mut(&mut self, wl_surface: &WlSurface) -> Option<&mut W> {
-        self.windows_mut().find(|win| win.is_wl_surface(wl_surface))
-    }
-
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
@@ -1668,62 +1579,6 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn render_scrolling<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        xray_pos: XrayPos,
-        focus_ring: bool,
-        layer: RenderLayer,
-        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
-    ) {
-        let scrolling_focus_ring = focus_ring && !self.floating_is_active();
-        self.scrolling
-            .render(ctx, xray_pos, scrolling_focus_ring, layer, &mut |elem| {
-                push(elem.into())
-            });
-    }
-
-    pub fn render_floating<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        xray_pos: XrayPos,
-        focus_ring: bool,
-        layer: RenderLayer,
-        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
-    ) {
-        if !self.is_floating_visible() && layer.is_normal() {
-            return;
-        }
-
-        let view_rect = Rectangle::from_size(self.view_size);
-        let floating_focus_ring = focus_ring && self.floating_is_active();
-        self.floating.render(
-            ctx,
-            xray_pos,
-            view_rect,
-            floating_focus_ring,
-            layer,
-            &mut |elem| push(elem.into()),
-        );
-    }
-
-    pub fn render_shadow<R: NiriRenderer>(
-        &self,
-        renderer: &mut R,
-        push: &mut dyn FnMut(ShadowRenderElement),
-    ) {
-        self.shadow.render(renderer, Point::from((0., 0.)), push);
-    }
-
-    pub fn render_background(&self) -> SolidColorRenderElement {
-        SolidColorRenderElement::from_buffer(
-            &self.background_buffer,
-            Point::new(0., 0.),
-            1.,
-            Kind::Unspecified,
-        )
-    }
-
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
         self.scrolling.fullscreen_window_above_top_layer()
     }
@@ -1736,66 +1591,38 @@ impl<W: LayoutElement> Workspace<W> {
         ) || self.fullscreen_window_above_top_layer().is_none()
     }
 
-    pub fn store_unmap_snapshot_if_empty(
-        &mut self,
-        renderer: &mut GlesRenderer,
-        xray: Option<&mut Xray>,
-        xray_has_blocked_out_layers: bool,
-        xray_pos: XrayPos,
-        window: &W::Id,
-    ) {
-        let view_size = self.view_size();
-        for (tile, tile_pos) in self.tiles_with_render_positions_mut(false) {
-            if tile.window().id() == window {
-                let view_pos = Point::from((-tile_pos.x, -tile_pos.y));
-                let view_rect = Rectangle::new(view_pos, view_size);
-                tile.update_render_elements(false, view_rect);
-                let xray_pos = xray_pos.offset(tile_pos);
-                tile.store_unmap_snapshot_if_empty(
-                    renderer,
-                    xray,
-                    xray_has_blocked_out_layers,
-                    xray_pos,
-                );
-                return;
-            }
-        }
-    }
-
-    pub fn clear_unmap_snapshot(&mut self, window: &W::Id) {
-        for tile in self.tiles_mut() {
-            if tile.window().id() == window {
-                let _ = tile.take_unmap_snapshot();
-                return;
-            }
-        }
-    }
-
+    // makiwm: rendering and unmap snapshots stripped; close animation is headless.
     pub fn start_close_animation_for_window(
         &mut self,
-        renderer: &mut GlesRenderer,
         window: &W::Id,
         blocker: TransactionBlocker,
     ) {
         if self.floating.has_window(window) {
             self.floating
-                .start_close_animation_for_window(renderer, window, blocker);
+                .start_close_animation_for_window(window, blocker);
         } else {
             self.scrolling
-                .start_close_animation_for_window(renderer, window, blocker);
+                .start_close_animation_for_window(window, blocker);
         }
     }
 
     pub fn start_close_animation_for_tile(
         &mut self,
-        renderer: &mut GlesRenderer,
-        snapshot: TileRenderSnapshot,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
     ) {
         self.floating
-            .start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+            .start_close_animation_for_tile(tile_size, tile_pos, blocker);
+    }
+
+    // makiwm: expose spaces for window_placements().
+    pub fn scrolling_space(&self) -> &ScrollingSpace<W> {
+        &self.scrolling
+    }
+
+    pub fn floating_space(&self) -> &FloatingSpace<W> {
+        &self.floating
     }
 
     pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
@@ -2057,11 +1884,7 @@ impl<W: LayoutElement> Workspace<W> {
         assert!(self.view_size.w > 0.);
         assert!(self.view_size.h > 0.);
 
-        assert_eq!(self.background_buffer.size(), self.view_size);
-        assert_eq!(
-            self.background_buffer.color().components(),
-            options.layout.background_color.to_array_unpremul(),
-        );
+        // makiwm: background_buffer (render-only) removed.
 
         assert_eq!(self.view_size, self.scrolling.view_size());
         assert_eq!(self.working_area, self.scrolling.parent_area());
@@ -2114,7 +1937,8 @@ impl<W: LayoutElement> Workspace<W> {
 }
 
 pub(super) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {
-    layer_map_for_output(output).non_exclusive_zone().to_f64()
+    // makiwm: Output::working_area_local() replaces smithay's layer_map non_exclusive_zone().
+    output.working_area_local().to_f64()
 }
 
 fn compute_workspace_shadow_config(

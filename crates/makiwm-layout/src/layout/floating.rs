@@ -5,28 +5,25 @@ use std::rc::Rc;
 use niri_config::utils::MergeWith as _;
 use niri_config::{PresetSize, RelativeTo};
 use niri_ipc::{PositionChange, SizeChange, WindowLayout};
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 
-use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
+use super::closing_window::ClosingWindow;
 use super::scrolling::ColumnWidth;
-use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
+use super::tile::Tile;
 use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{
     ConfigureIntent, InteractiveResizeData, LayoutElement, Options, RemovedTile, SizeFrac,
 };
 use crate::animation::{Animation, Clock};
+use crate::geometry::{Logical, Point, Rectangle, Serial, Size};
 use crate::layout::RenderLayer;
-use crate::niri_render_elements;
-use crate::render_helpers::renderer::NiriRenderer;
-use crate::render_helpers::xray::XrayPos;
-use crate::render_helpers::RenderCtx;
 use crate::utils::transaction::TransactionBlocker;
 use crate::utils::{
     center_preferring_top_left_in_area, clamp_preferring_top_left_in_area, ensure_min_max_size,
     ensure_min_max_size_maybe_zero, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
+
+// makiwm: rendering stripped; floating geometry, stacking, and animations preserved.
 
 /// By how many logical pixels the directional move commands move floating windows.
 pub const DIRECTIONAL_MOVE_PX: f64 = 50.;
@@ -68,13 +65,6 @@ pub struct FloatingSpace<W: LayoutElement> {
 
     /// Configurable properties of the layout.
     options: Rc<Options>,
-}
-
-niri_render_elements! {
-    FloatingSpaceRenderElement<R> => {
-        Tile = TileRenderElement<R>,
-        ClosingWindow = ClosingWindowRenderElement,
-    }
 }
 
 /// Extra per-tile data.
@@ -239,12 +229,6 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.working_area = working_area;
         self.scale = scale;
         self.options = options;
-    }
-
-    pub fn update_shaders(&mut self) {
-        for tile in &mut self.tiles {
-            tile.update_shaders();
-        }
     }
 
     pub fn advance_animations(&mut self) {
@@ -551,9 +535,9 @@ impl<W: LayoutElement> FloatingSpace<W> {
         }
     }
 
+    // makiwm: renderer/snapshot args removed; ClosingWindow is headless.
     pub fn start_close_animation_for_window(
         &mut self,
-        renderer: &mut GlesRenderer,
         id: &W::Id,
         blocker: TransactionBlocker,
     ) {
@@ -562,13 +546,9 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .find(|(tile, _)| tile.window().id() == id)
             .unwrap();
 
-        let Some(snapshot) = tile.take_unmap_snapshot() else {
-            return;
-        };
-
         let tile_size = tile.tile_size();
 
-        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.start_close_animation_for_tile(tile_size, tile_pos, blocker);
     }
 
     pub fn activate_window_without_raising(&mut self, id: &W::Id) -> bool {
@@ -601,10 +581,9 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.data.insert(to_idx, data);
     }
 
+    // makiwm: renderer/snapshot args removed; ClosingWindow is headless.
     pub fn start_close_animation_for_tile(
         &mut self,
-        renderer: &mut GlesRenderer,
-        snapshot: TileRenderSnapshot,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
@@ -623,18 +602,8 @@ impl<W: LayoutElement> FloatingSpace<W> {
             blocker
         };
 
-        let scale = Scale::from(self.scale);
-        let res = ClosingWindow::new(
-            renderer, snapshot, scale, tile_size, tile_pos, blocker, anim,
-        );
-        match res {
-            Ok(closing) => {
-                self.closing_windows.push(closing);
-            }
-            Err(err) => {
-                warn!("error creating a closing window animation: {err:?}");
-            }
-        }
+        let closing = ClosingWindow::new(tile_size, tile_pos, blocker, anim);
+        self.closing_windows.push(closing);
     }
 
     pub fn toggle_window_width(&mut self, id: Option<&W::Id>, forwards: bool) {
@@ -1063,45 +1032,6 @@ impl<W: LayoutElement> FloatingSpace<W> {
         }
 
         true
-    }
-
-    pub fn render<R: NiriRenderer>(
-        &self,
-        mut ctx: RenderCtx<R>,
-        xray_pos: XrayPos,
-        view_rect: Rectangle<f64, Logical>,
-        focus_ring: bool,
-        layer: RenderLayer,
-        push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
-    ) {
-        let scale = Scale::from(self.scale);
-
-        // Draw the closing windows on top of the other windows.
-        //
-        // FIXME: I guess this should rather preserve the stacking order when the window is closed.
-        if layer.is_normal() {
-            for closing in self.closing_windows.iter().rev() {
-                if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
-                    push(elem.into());
-                }
-            }
-        }
-
-        let active = self.active_window_id.clone();
-        for (tile, tile_pos) in self.tiles_with_render_positions() {
-            // Skip tiles belonging to a different render layer.
-            if layer.is_normal() == tile.is_moving_between_workspaces() {
-                continue;
-            }
-
-            // For the active tile, draw the focus ring.
-            let focus_ring = focus_ring && Some(tile.window().id()) == active.as_ref();
-
-            let xray_pos = xray_pos.offset(tile_pos);
-            tile.render(ctx.r(), tile_pos, xray_pos, focus_ring, &mut |elem| {
-                push(elem.into())
-            });
-        }
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {

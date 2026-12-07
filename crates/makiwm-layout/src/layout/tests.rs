@@ -1,19 +1,17 @@
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 
 use insta::{assert_compact_debug_snapshot, assert_snapshot};
 use niri_config::utils::Flag;
 use niri_config::workspace::WorkspaceName;
 use niri_config::{
-    CenterFocusedColumn, FloatOrInt, OutputName, Struts, TabIndicatorLength, TabIndicatorPosition,
+    CenterFocusedColumn, FloatOrInt, Struts, TabIndicatorLength, TabIndicatorPosition,
     WorkspaceReference,
 };
 use proptest::prelude::*;
 use proptest_derive::Arbitrary;
-use smithay::desktop::layer_map_for_output;
-use smithay::output::{Mode, PhysicalProperties, Subpixel};
-use smithay::utils::Rectangle;
 
 use super::*;
+use crate::geometry::Physical;
 
 mod animations;
 mod fullscreen;
@@ -41,7 +39,7 @@ struct TestWindowInner {
     is_windowed_fullscreen: Cell<bool>,
     is_pending_windowed_fullscreen: Cell<bool>,
     animate_next_configure: Cell<bool>,
-    animation_snapshot: RefCell<Option<LayoutElementRenderSnapshot>>,
+    animation_snapshot: RefCell<Option<AnimationSnapshot>>,
     rules: ResolvedWindowRules,
 }
 
@@ -116,15 +114,9 @@ impl TestWindow {
 
             if self.0.bbox.get() != new_bbox {
                 if self.0.animate_next_configure.get() {
-                    self.0.animation_snapshot.replace(Some(RenderSnapshot {
-                        contents: Vec::new(),
-                        contents_with_blocked_out_bg: None,
-                        blocked_out_contents: Vec::new(),
-                        block_out_from: None,
+                    // makiwm: headless AnimationSnapshot replaces smithay RenderSnapshot.
+                    self.0.animation_snapshot.replace(Some(AnimationSnapshot {
                         size: self.0.bbox.get().size.to_f64(),
-                        texture: OnceCell::new(),
-                        texture_with_blocked_out_bg: Default::default(),
-                        blocked_out_texture: OnceCell::new(),
                     }));
                 }
 
@@ -197,10 +189,6 @@ impl LayoutElement for TestWindow {
         self.0.max_size
     }
 
-    fn is_wl_surface(&self, _wl_surface: &WlSurface) -> bool {
-        false
-    }
-
     fn set_preferred_scale_transform(&self, _scale: output::Scale, _transform: Transform) {}
 
     fn has_ssd(&self) -> bool {
@@ -210,8 +198,6 @@ impl LayoutElement for TestWindow {
     fn output_enter(&self, _output: &Output) {}
 
     fn output_leave(&self, _output: &Output) {}
-
-    fn set_offscreen_data(&self, _data: Option<OffscreenData>) {}
 
     fn set_activated(&mut self, active: bool) {
         self.0.pending_activated.set(active);
@@ -267,7 +253,7 @@ impl LayoutElement for TestWindow {
         &self.0.rules
     }
 
-    fn take_animation_snapshot(&mut self) -> Option<LayoutElementRenderSnapshot> {
+    fn take_animation_snapshot(&mut self) -> Option<AnimationSnapshot> {
         self.0.animation_snapshot.take()
     }
 
@@ -804,32 +790,9 @@ impl Op {
                     return;
                 }
 
-                let output = Output::new(
-                    name.clone(),
-                    PhysicalProperties {
-                        size: Size::from((1280, 720)),
-                        subpixel: Subpixel::Unknown,
-                        make: String::new(),
-                        model: String::new(),
-                        serial_number: String::new(),
-                    },
-                );
-                output.change_current_state(
-                    Some(Mode {
-                        size: Size::from((1280, 720)),
-                        refresh: 60000,
-                    }),
-                    None,
-                    None,
-                    None,
-                );
-                output.user_data().insert_if_missing(|| OutputName {
-                    connector: name,
-                    make: None,
-                    model: None,
-                    serial: None,
-                });
-                layout.add_output(output.clone(), None);
+                // makiwm: headless Output replaces smithay::output::Output.
+                let output = Output::from_physical_size(name, Size::<i32, Physical>::from((1280, 720)), 1.);
+                layout.add_output(output, None);
             }
             Op::AddScaledOutput {
                 id,
@@ -841,32 +804,10 @@ impl Op {
                     return;
                 }
 
-                let output = Output::new(
-                    name.clone(),
-                    PhysicalProperties {
-                        size: Size::from((1280, 720)),
-                        subpixel: Subpixel::Unknown,
-                        make: String::new(),
-                        model: String::new(),
-                        serial_number: String::new(),
-                    },
-                );
-                output.change_current_state(
-                    Some(Mode {
-                        size: Size::from((1280, 720)),
-                        refresh: 60000,
-                    }),
-                    None,
-                    Some(smithay::output::Scale::Fractional(scale)),
-                    None,
-                );
-                output.user_data().insert_if_missing(|| OutputName {
-                    connector: name,
-                    make: None,
-                    model: None,
-                    serial: None,
-                });
-                layout.add_output(output.clone(), layout_config.map(|x| *x));
+                // makiwm: headless Output with physical size preserves fractional-scale math.
+                let output =
+                    Output::from_physical_size(name, Size::<i32, Physical>::from((1280, 720)), scale);
+                layout.add_output(output, layout_config.map(|x| *x));
             }
             Op::SetOutputScale { id, scale } => {
                 let name = format!("output{id}");
@@ -874,16 +815,8 @@ impl Op {
                     return;
                 };
 
-                output.change_current_state(
-                    None,
-                    None,
-                    Some(smithay::output::Scale::Fractional(scale)),
-                    None,
-                );
-
-                // A bit cursed but layout uses the layer map non exclusive area.
-                layer_map_for_output(&output).arrange();
-
+                // makiwm: Output::set_scale updates logical size/working area directly.
+                output.set_scale(scale);
                 layout.update_output_size(&output);
             }
             Op::RemoveOutput(id) => {
@@ -4927,5 +4860,388 @@ proptest! {
         };
 
         check_ops_with_options(options, ops);
+    }
+}
+
+// makiwm: tests for Layout::window_placements() and Layout::focus_window_id().
+mod window_placements {
+    use approx::assert_abs_diff_eq;
+
+    use super::*;
+
+    fn make_output(
+        name: &str,
+        geometry: Rectangle<i32, Logical>,
+        working_area: Rectangle<i32, Logical>,
+        scale: f64,
+    ) -> Output {
+        let output = Output::new(name, geometry, scale);
+        output.set_working_area(working_area);
+        output
+    }
+
+    fn communicate_all(layout: &mut Layout<TestWindow>) {
+        let mut changed = Vec::new();
+        for (_, win) in layout.windows() {
+            if win.communicate() {
+                changed.push(*win.id());
+            }
+        }
+        for id in changed {
+            layout.update_window(&id, None);
+        }
+    }
+
+    fn advance_by(layout: &mut Layout<TestWindow>, delta: Duration) {
+        let now = layout.clock.now_unadjusted();
+        layout.clock.set_unadjusted(now + delta);
+        layout.advance_animations();
+    }
+
+    fn complete_all_animations(layout: &mut Layout<TestWindow>) {
+        advance_by(layout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn single_column_and_working_area() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        // Simulate macOS display with 25px menu bar at top and 55px Dock at bottom.
+        let output = make_output(
+            "Built-in",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 800))),
+            Rectangle::new(Point::from((0, 25)), Size::from((1280, 720))),
+            2.0,
+        );
+        layout.add_output(output, None);
+
+        assert_eq!(layout.focus_window_id(), None);
+        assert!(layout.window_placements().is_empty());
+
+        let win = TestWindow::new(TestWindowParams::new(1));
+        let width = layout
+            .active_workspace()
+            .and_then(|ws| ws.resolve_default_width(None, false));
+        layout.add_window(
+            win,
+            AddWindowTarget::Auto,
+            width,
+            None,
+            false,
+            false,
+            ActivateWindow::Smart,
+        );
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        assert_eq!(layout.focus_window_id(), Some(&1));
+
+        let placements = layout.window_placements();
+        assert_eq!(placements.len(), 1);
+        let p = &placements[0];
+        assert_eq!(p.id, 1);
+        assert_eq!(p.output_name, "Built-in");
+        assert!(p.visible);
+        assert!(p.is_active);
+        assert!(!p.is_floating);
+        assert!(!p.is_fullscreen);
+        assert_abs_diff_eq!(p.scale, 1.0, epsilon = 1e-6);
+
+        // Default gaps = 16, default border = off, working_area starts at y = 25, height = 720.
+        // Default column width = 0.5 of (1280 - 16) = 632 minus gap 16 -> 616.
+        assert_abs_diff_eq!(p.rect.loc.x, 16.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p.rect.loc.y, 25.0 + 16.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p.rect.size.w, 616.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p.rect.size.h, 720.0 - 32.0, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn scrolled_view_visibility_and_animation() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        let output = make_output(
+            "Main",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            1.0,
+        );
+        layout.add_output(output, None);
+
+        // Add 3 half-width columns (each 616px + 16px gap = 632px; 3 columns span > 1280px).
+        let width = layout
+            .active_workspace()
+            .and_then(|ws| ws.resolve_default_width(None, false));
+        for id in 1..=3 {
+            let win = TestWindow::new(TestWindowParams::new(id));
+            layout.add_window(
+                win,
+                AddWindowTarget::Auto,
+                width,
+                None,
+                false,
+                false,
+                ActivateWindow::Smart,
+            );
+            communicate_all(&mut layout);
+        }
+        complete_all_animations(&mut layout);
+
+        // Window 3 is active on the right; window 2 is beside it; window 1 is scrolled off left.
+        assert_eq!(layout.focus_window_id(), Some(&3));
+        let placements = layout.window_placements();
+        assert_eq!(placements.len(), 3);
+
+        let p1 = placements.iter().find(|p| p.id == 1).unwrap();
+        let p2 = placements.iter().find(|p| p.id == 2).unwrap();
+        let p3 = placements.iter().find(|p| p.id == 3).unwrap();
+
+        assert!(!p1.visible, "column 1 should be scrolled completely off left");
+        assert!(p1.rect.loc.x + p1.rect.size.w <= 0.0);
+        assert!(p2.visible);
+        assert!(p3.visible);
+        assert!(p3.is_active);
+        assert!(!p1.is_active);
+        assert!(!p2.is_active);
+        assert!(p1.rect.loc.x < p2.rect.loc.x && p2.rect.loc.x < p3.rect.loc.x);
+
+        // Focus back to first column and sample mid-animation.
+        let p1_x_before = p1.rect.loc.x;
+        layout.focus_column_first();
+        assert_eq!(layout.focus_window_id(), Some(&1));
+
+        advance_by(&mut layout, Duration::from_millis(50));
+        let mid_placements = layout.window_placements();
+        let p1_mid = mid_placements.iter().find(|p| p.id == 1).unwrap();
+        assert!(
+            p1_mid.rect.loc.x > p1_x_before && p1_mid.rect.loc.x < 16.0,
+            "mid-scroll x should be between {p1_x_before} and 16.0, got {}",
+            p1_mid.rect.loc.x
+        );
+
+        // Complete scroll animation: now window 1 & 2 are visible, window 3 is off right.
+        complete_all_animations(&mut layout);
+        let end_placements = layout.window_placements();
+        let p1_end = end_placements.iter().find(|p| p.id == 1).unwrap();
+        let p3_end = end_placements.iter().find(|p| p.id == 3).unwrap();
+        assert!(p1_end.visible);
+        assert!(p1_end.is_active);
+        assert_abs_diff_eq!(p1_end.rect.loc.x, 16.0, epsilon = 1e-5);
+        assert!(!p3_end.visible, "column 3 should now be off right");
+        assert!(p3_end.rect.loc.x >= 1280.0);
+    }
+
+    #[test]
+    fn workspace_switch_animation_and_visibility() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        let output = make_output(
+            "Main",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            1.0,
+        );
+        layout.add_output(output, None);
+
+        // Window 1 on workspace 0.
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(1)),
+            AddWindowTarget::Auto,
+            None,
+            None,
+            false,
+            false,
+            ActivateWindow::Smart,
+        );
+        communicate_all(&mut layout);
+
+        // Switch to workspace 1 and add window 2.
+        layout.switch_workspace_down();
+        complete_all_animations(&mut layout);
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(2)),
+            AddWindowTarget::Auto,
+            None,
+            None,
+            false,
+            false,
+            ActivateWindow::Smart,
+        );
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let placements = layout.window_placements();
+        let p1 = placements.iter().find(|p| p.id == 1).unwrap();
+        let p2 = placements.iter().find(|p| p.id == 2).unwrap();
+        assert_ne!(p1.workspace_id, p2.workspace_id);
+        assert!(!p1.visible);
+        assert!(p1.rect.loc.y < 0.0);
+        assert!(p2.visible);
+        assert!(p2.is_active);
+        assert_abs_diff_eq!(p2.rect.loc.y, 16.0, epsilon = 1e-5);
+
+        // Switch back up to workspace 0 and inspect mid-animation.
+        layout.switch_workspace_up();
+        advance_by(&mut layout, Duration::from_millis(50));
+
+        let mid = layout.window_placements();
+        let p1_mid = mid.iter().find(|p| p.id == 1).unwrap();
+        let p2_mid = mid.iter().find(|p| p.id == 2).unwrap();
+        assert!(p1_mid.visible, "incoming workspace should be visible mid-switch");
+        assert!(p2_mid.visible, "outgoing workspace should still be visible mid-switch");
+        assert!(p1_mid.rect.loc.y < p2_mid.rect.loc.y);
+
+        // Complete workspace switch animation.
+        complete_all_animations(&mut layout);
+        let done = layout.window_placements();
+        let p1_done = done.iter().find(|p| p.id == 1).unwrap();
+        let p2_done = done.iter().find(|p| p.id == 2).unwrap();
+        assert!(p1_done.visible);
+        assert!(p1_done.is_active);
+        assert_abs_diff_eq!(p1_done.rect.loc.y, 16.0, epsilon = 1e-5);
+        assert!(!p2_done.visible);
+        assert!(p2_done.rect.loc.y >= 720.0);
+    }
+
+    #[test]
+    fn multi_monitor_floating_fullscreen_and_overview() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        let out1 = make_output(
+            "Left",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            1.0,
+        );
+        let out2 = make_output(
+            "Right",
+            Rectangle::new(Point::from((1280, 0)), Size::from((1440, 900))),
+            Rectangle::new(Point::from((1280, 24)), Size::from((1440, 876))),
+            2.0,
+        );
+        layout.add_output(out1.clone(), None);
+        layout.add_output(out2.clone(), None);
+
+        // Tiled window 1 on Left, floating window 2 on Left.
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(1)),
+            AddWindowTarget::Output(&out1),
+            None,
+            None,
+            false,
+            false,
+            ActivateWindow::Smart,
+        );
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(2)),
+            AddWindowTarget::Output(&out1),
+            None,
+            None,
+            false,
+            true,
+            ActivateWindow::Smart,
+        );
+        // Tiled window 3 on Right (and focus Right so window 3 becomes globally active).
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(3)),
+            AddWindowTarget::Output(&out2),
+            None,
+            None,
+            false,
+            false,
+            ActivateWindow::Yes,
+        );
+        layout.focus_output(&out2);
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let placements = layout.window_placements();
+        assert_eq!(placements.len(), 3);
+        let p2 = placements.iter().find(|p| p.id == 2).unwrap();
+        let p3 = placements.iter().find(|p| p.id == 3).unwrap();
+        assert_eq!(p2.output_name, "Left");
+        assert!(p2.is_floating);
+        assert!(p2.visible);
+        assert_eq!(p3.output_name, "Right");
+        assert!(!p3.is_floating);
+        assert!(p3.visible);
+        assert!(p3.is_active);
+        // Global x on Right monitor starts at 1280 + 16 gap = 1296; y starts at 24 + 16 = 40.
+        assert_abs_diff_eq!(p3.rect.loc.x, 1280.0 + 16.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p3.rect.loc.y, 24.0 + 16.0, epsilon = 1e-5);
+
+        // Fullscreen window 1 on Left: floating window 2 should become hidden behind fullscreen.
+        layout.activate_window(&1);
+        layout.toggle_fullscreen(&1);
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let fs_placements = layout.window_placements();
+        let p1_fs = fs_placements.iter().find(|p| p.id == 1).unwrap();
+        let p2_fs = fs_placements.iter().find(|p| p.id == 2).unwrap();
+        assert!(p1_fs.is_fullscreen);
+        assert!(p1_fs.visible);
+        assert_abs_diff_eq!(p1_fs.rect.loc.x, 0.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p1_fs.rect.loc.y, 0.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p1_fs.rect.size.w, 1280.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p1_fs.rect.size.h, 720.0, epsilon = 1e-5);
+        assert!(!p2_fs.visible, "floating window hidden behind stationary fullscreen window");
+
+        // Open overview: scale should drop to options.overview.zoom (default 0.5).
+        layout.open_overview();
+        complete_all_animations(&mut layout);
+        let ov_placements = layout.window_placements();
+        let p1_ov = ov_placements.iter().find(|p| p.id == 1).unwrap();
+        assert_abs_diff_eq!(p1_ov.scale, 0.5, epsilon = 1e-5);
+        assert_abs_diff_eq!(p1_ov.rect.size.w, 640.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(p1_ov.rect.size.h, 360.0, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn tabbed_column_visibility() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        let output = make_output(
+            "Main",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            1.0,
+        );
+        layout.add_output(output, None);
+
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(1)),
+            AddWindowTarget::Auto,
+            None,
+            None,
+            false,
+            false,
+            ActivateWindow::Smart,
+        );
+        layout.add_window(
+            TestWindow::new(TestWindowParams::new(2)),
+            AddWindowTarget::Auto,
+            None,
+            None,
+            false,
+            false,
+            ActivateWindow::Smart,
+        );
+        communicate_all(&mut layout);
+        layout.consume_or_expel_window_left(None);
+        layout.toggle_column_tabbed_display();
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let placements = layout.window_placements();
+        let p1 = placements.iter().find(|p| p.id == 1).unwrap();
+        let p2 = placements.iter().find(|p| p.id == 2).unwrap();
+        assert!(p2.is_active);
+        assert!(p2.visible);
+        assert!(!p1.visible, "inactive tab must not be visible");
     }
 }

@@ -7,26 +7,23 @@ use niri_config::utils::MergeWith as _;
 use niri_config::{CenterFocusedColumn, PresetSize, Struts};
 use niri_ipc::{ColumnDisplay, SizeChange, WindowLayout};
 use ordered_float::NotNan;
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 
-use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
+use super::closing_window::ClosingWindow;
 use super::monitor::InsertPosition;
-use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement, TabInfo};
-use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
+use super::tab_indicator::{TabIndicator, TabInfo};
+use super::tile::Tile;
 use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile};
 use crate::animation::{Animation, Clock};
+use crate::geometry::{Logical, Point, Rectangle, Serial, Size};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::{RenderLayer, SizingMode};
-use crate::niri_render_elements;
-use crate::render_helpers::renderer::NiriRenderer;
-use crate::render_helpers::xray::XrayPos;
-use crate::render_helpers::RenderCtx;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::ResizeEdge;
 use crate::window::ResolvedWindowRules;
+
+// makiwm: rendering stripped; scrolling columns, view offset, tabs, gestures, and animations preserved.
 
 /// Amount of touchpad movement to scroll the view for the width of one working area.
 const VIEW_GESTURE_WORKING_AREA_MOVEMENT: f64 = 1200.;
@@ -93,14 +90,6 @@ pub struct ScrollingSpace<W: LayoutElement> {
 
     /// Configurable properties of the layout.
     options: Rc<Options>,
-}
-
-niri_render_elements! {
-    ScrollingSpaceRenderElement<R> => {
-        Tile = TileRenderElement<R>,
-        ClosingWindow = ClosingWindowRenderElement,
-        TabIndicator = TabIndicatorRenderElement,
-    }
 }
 
 /// Extra per-column data.
@@ -363,12 +352,6 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         // Apply always-center and such right away.
         if !self.columns.is_empty() && !self.view_offset.is_gesture() {
             self.animate_view_offset_to_column(None, self.active_column_idx, None);
-        }
-    }
-
-    pub fn update_shaders(&mut self) {
-        for col in &mut self.columns {
-            col.update_shaders();
         }
     }
 
@@ -1475,9 +1458,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         true
     }
 
+    // makiwm: renderer/snapshot args removed; ClosingWindow is headless.
     pub fn start_close_animation_for_window(
         &mut self,
-        renderer: &mut GlesRenderer,
         window: &W::Id,
         blocker: TransactionBlocker,
     ) {
@@ -1485,10 +1468,6 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             .tiles_with_render_positions_mut(false)
             .find(|(tile, _)| tile.window().id() == window)
             .unwrap();
-
-        let Some(snapshot) = tile.take_unmap_snapshot() else {
-            return;
-        };
 
         let tile_size = tile.tile_size();
 
@@ -1533,13 +1512,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             tile_pos.x -= offset;
         }
 
-        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.start_close_animation_for_tile(tile_size, tile_pos, blocker);
     }
 
     fn start_close_animation_for_tile(
         &mut self,
-        renderer: &mut GlesRenderer,
-        snapshot: TileRenderSnapshot,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
@@ -1558,18 +1535,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             blocker
         };
 
-        let scale = Scale::from(self.scale);
-        let res = ClosingWindow::new(
-            renderer, snapshot, scale, tile_size, tile_pos, blocker, anim,
-        );
-        match res {
-            Ok(closing) => {
-                self.closing_windows.push(closing);
-            }
-            Err(err) => {
-                warn!("error creating a closing window animation: {err:?}");
-            }
-        }
+        let closing = ClosingWindow::new(tile_size, tile_pos, blocker, anim);
+        self.closing_windows.push(closing);
     }
 
     pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
@@ -3007,76 +2974,6 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         Some(col.tiles[col.active_tile_idx].window())
     }
 
-    pub fn render<R: NiriRenderer>(
-        &self,
-        mut ctx: RenderCtx<R>,
-        xray_pos: XrayPos,
-        focus_ring: bool,
-        layer: RenderLayer,
-        push: &mut dyn FnMut(ScrollingSpaceRenderElement<R>),
-    ) {
-        let scale = Scale::from(self.scale);
-
-        // Draw the closing windows on top of the other windows.
-        if layer.is_normal() {
-            let view_rect = Rectangle::new(Point::from((self.view_pos(), 0.)), self.view_size);
-            for closing in self.closing_windows.iter().rev() {
-                if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
-                    push(elem.into());
-                }
-            }
-        }
-
-        if self.columns.is_empty() {
-            return;
-        }
-
-        let mut first = true;
-
-        // This matches self.tiles_with_render_positions().
-        for (col, col_pos) in self.columns_with_render_positions() {
-            // Skip columns belonging to a different render layer.
-            if layer.is_normal() == col.is_moving_between_workspaces() {
-                first = false;
-                continue;
-            }
-
-            // Draw the tab indicator on top.
-            {
-                let pos = col_pos.to_physical_precise_round(scale).to_logical(scale);
-                col.tab_indicator
-                    .render(ctx.renderer, pos, &mut |elem| push(elem.into()));
-            }
-
-            for (tile, tile_off, visible) in col.tiles_in_render_order() {
-                let tile_pos = col_pos + tile_off + tile.render_offset();
-                // Round to physical pixels.
-                let tile_pos = tile_pos.to_physical_precise_round(scale).to_logical(scale);
-
-                // And now the drawing logic.
-
-                // For the active tile (which comes first), draw the focus ring.
-                let focus_ring = focus_ring && first;
-                first = false;
-
-                // In the scrolling layout, we currently use visible only for hidden tabs in the
-                // tabbed mode. We want to animate their opacity when going in and out of tabbed
-                // mode, so we don't want to apply "visible" immediately. However, "visible" is
-                // also used for input handling, and there we *do* want to apply it immediately.
-                // So, let's just selectively ignore "visible" here when animating alpha.
-                let visible = visible || tile.alpha_animation.is_some();
-                if !visible {
-                    continue;
-                }
-
-                let xray_pos = xray_pos.offset(tile_pos);
-                tile.render(ctx.r(), tile_pos, xray_pos, focus_ring, &mut |elem| {
-                    push(elem.into())
-                });
-            }
-        }
-    }
-
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
         // This matches self.tiles_with_render_positions().
         let scale = self.scale;
@@ -4156,14 +4053,6 @@ impl<W: LayoutElement> Column<W> {
         if update_sizes {
             self.update_tile_sizes(false);
         }
-    }
-
-    pub fn update_shaders(&mut self) {
-        for tile in &mut self.tiles {
-            tile.update_shaders();
-        }
-
-        self.tab_indicator.update_shaders();
     }
 
     pub fn advance_animations(&mut self) {

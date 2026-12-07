@@ -3,7 +3,7 @@
 //! This module follows logic and tests from Mutter:
 //! <https://gitlab.gnome.org/GNOME/mutter/-/blob/gnome-46/src/backends/meta-monitor.c>
 
-use smithay::utils::{Physical, Raw, Size};
+use crate::geometry::{Physical, Raw, Size};
 
 const MIN_SCALE: i32 = 1;
 const MAX_SCALE: i32 = 4;

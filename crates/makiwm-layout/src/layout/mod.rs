@@ -43,30 +43,16 @@ use niri_config::{
 };
 use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 use scrolling::{Column, ColumnWidth};
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::element::utils::RescaleRenderElement;
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::output::{self, Output};
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
-use tile::{Tile, TileRenderElement};
+use tile::Tile;
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
-pub use self::monitor::MonitorRenderElement;
 use self::monitor::{Monitor, WorkspaceSwitch};
 use self::workspace::{OutputId, Workspace};
 use crate::animation::{Animation, Clock};
+use crate::geometry::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::scrolling::ScrollDirection;
-use crate::niri_render_elements;
-use crate::render_helpers::background_effect::BackgroundEffectElement;
-use crate::render_helpers::offscreen::OffscreenData;
-use crate::render_helpers::renderer::NiriRenderer;
-use crate::render_helpers::snapshot::RenderSnapshot;
-use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
-use crate::render_helpers::texture::TextureBuffer;
-use crate::render_helpers::xray::{Xray, XrayPos};
-use crate::render_helpers::{BakedBuffer, RenderCtx};
+use crate::output::{self, Output};
 use crate::rubber_band::RubberBand;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
@@ -74,6 +60,9 @@ use crate::utils::{
     round_logical_in_physical_max1, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
+
+// makiwm: rendering, smithay types, Wayland WlSurface helpers, and tracy spans stripped.
+// Added WindowPlacement, Layout::window_placements(), and Layout::focus_window_id().
 
 pub mod closing_window;
 pub mod floating;
@@ -110,16 +99,33 @@ const OVERVIEW_GESTURE_RUBBER_BAND: RubberBand = RubberBand {
 /// Size-relative units.
 pub struct SizeFrac;
 
-niri_render_elements! {
-    LayoutElementRenderElement<R> => {
-        Wayland = WaylandSurfaceRenderElement<R>,
-        SolidColor = SolidColorRenderElement,
-        BackgroundEffect = BackgroundEffectElement,
-    }
+// makiwm: headless replacement for niri's LayoutElementRenderSnapshot (only pre-resize size is
+// needed to drive resize animations).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimationSnapshot {
+    pub size: Size<f64, Logical>,
 }
 
-pub type LayoutElementRenderSnapshot =
-    RenderSnapshot<BakedBuffer<TextureBuffer<GlesTexture>>, BakedBuffer<SolidColorBuffer>>;
+// makiwm: headless placement snapshot computed using the same math as niri's renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowPlacement<Id> {
+    pub id: Id,
+    pub output_name: String,
+    pub workspace_id: WorkspaceId,
+    /// Visual window geometry in global logical coordinates.
+    pub rect: Rectangle<f64, Logical>,
+    /// Whether the window is on a currently shown workspace, not hidden by tabs/fullscreen, and
+    /// intersecting its output bounds.
+    pub visible: bool,
+    /// Whether this window is the currently focused window in the layout.
+    pub is_active: bool,
+    /// Whether this window is in the floating space.
+    pub is_floating: bool,
+    /// Whether this window is currently fullscreen.
+    pub is_fullscreen: bool,
+    /// Scale factor applied to this window (overview zoom * tile open scale; 1.0 normally).
+    pub scale: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizingMode {
@@ -149,67 +155,15 @@ pub trait LayoutElement {
     /// Returns the location of the element's buffer relative to the element's visual geometry.
     ///
     /// I.e. if the element has CSD shadows, its buffer location will have negative coordinates.
-    fn buf_loc(&self) -> Point<i32, Logical>;
+    fn buf_loc(&self) -> Point<i32, Logical> {
+        Point::default()
+    }
 
     /// Checks whether a point is in the element's input region.
     ///
     /// The point is relative to the element's visual geometry.
-    fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool;
-
-    /// Renders the element at the given visual location.
-    ///
-    /// The element should be rendered in such a way that its visual geometry ends up at the given
-    /// location.
-    fn render<R: NiriRenderer>(
-        &self,
-        mut ctx: RenderCtx<R>,
-        location: Point<f64, Logical>,
-        scale: Scale<f64>,
-        alpha: f32,
-        xray_pos: XrayPos,
-        push: &mut dyn FnMut(LayoutElementRenderElement<R>),
-    ) {
-        self.render_popups(ctx.r(), location, scale, alpha, xray_pos, push);
-        self.render_normal(ctx.r(), location, scale, alpha, push);
-    }
-
-    /// Renders the non-popup parts of the element.
-    fn render_normal<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        location: Point<f64, Logical>,
-        scale: Scale<f64>,
-        alpha: f32,
-        push: &mut dyn FnMut(LayoutElementRenderElement<R>),
-    ) {
-        let _ = (ctx, location, scale, alpha, push);
-    }
-
-    /// Renders the popups of the element.
-    fn render_popups<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        location: Point<f64, Logical>,
-        scale: Scale<f64>,
-        alpha: f32,
-        xray_pos: XrayPos,
-        push: &mut dyn FnMut(LayoutElementRenderElement<R>),
-    ) {
-        let _ = (ctx, location, scale, alpha, xray_pos, push);
-    }
-
-    /// Renders the background effect behind the main surface of the element.
-    fn render_background_effect(
-        &self,
-        _ctx: RenderCtx<GlesRenderer>,
-        _geometry: Rectangle<f64, Logical>,
-        _scale: f64,
-        _clip_to_geometry: bool,
-        _surface_anim_scale: Scale<f64>,
-        _radius: CornerRadius,
-        _xray_pos: XrayPos,
-        _push: &mut dyn FnMut(BackgroundEffectElement),
-    ) {
+    fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool {
+        Rectangle::from_size(self.size().to_f64()).contains(point)
     }
 
     /// Requests the element to change its size.
@@ -231,22 +185,28 @@ pub trait LayoutElement {
 
     fn min_size(&self) -> Size<i32, Logical>;
     fn max_size(&self) -> Size<i32, Logical>;
-    fn is_wl_surface(&self, wl_surface: &WlSurface) -> bool;
-    fn has_ssd(&self) -> bool;
-    fn set_preferred_scale_transform(&self, scale: output::Scale, transform: Transform);
-    fn output_enter(&self, output: &Output);
-    fn output_leave(&self, output: &Output);
-    fn set_offscreen_data(&self, data: Option<OffscreenData>);
-    fn set_activated(&mut self, active: bool);
-    fn set_active_in_column(&mut self, active: bool);
-    fn set_floating(&mut self, floating: bool);
-    fn set_bounds(&self, bounds: Size<i32, Logical>);
-    fn is_ignoring_opacity_window_rule(&self) -> bool;
+    fn has_ssd(&self) -> bool {
+        false
+    }
+    fn set_preferred_scale_transform(&self, _scale: output::Scale, _transform: Transform) {}
+    fn output_enter(&self, _output: &Output) {}
+    fn output_leave(&self, _output: &Output) {}
+    fn set_activated(&mut self, _active: bool) {}
+    fn set_active_in_column(&mut self, _active: bool) {}
+    fn set_floating(&mut self, _floating: bool) {}
+    fn set_bounds(&self, _bounds: Size<i32, Logical>) {}
+    fn is_ignoring_opacity_window_rule(&self) -> bool {
+        false
+    }
 
-    fn is_urgent(&self) -> bool;
+    fn is_urgent(&self) -> bool {
+        false
+    }
 
-    fn configure_intent(&self) -> ConfigureIntent;
-    fn send_pending_configure(&mut self);
+    fn configure_intent(&self) -> ConfigureIntent {
+        ConfigureIntent::CanSend
+    }
+    fn send_pending_configure(&mut self) {}
 
     /// The element's current sizing mode.
     ///
@@ -322,20 +282,26 @@ pub trait LayoutElement {
         rules.geometry_corner_radius.unwrap_or_default()
     }
 
-    fn is_child_of(&self, parent: &Self) -> bool;
+    fn is_child_of(&self, _parent: &Self) -> bool {
+        false
+    }
 
     fn rules(&self) -> &ResolvedWindowRules;
 
     /// Runs periodic clean-up tasks.
-    fn refresh(&self);
+    fn refresh(&self) {}
 
-    fn take_animation_snapshot(&mut self) -> Option<LayoutElementRenderSnapshot>;
+    fn take_animation_snapshot(&mut self) -> Option<AnimationSnapshot> {
+        None
+    }
 
-    fn set_interactive_resize(&mut self, data: Option<InteractiveResizeData>);
-    fn cancel_interactive_resize(&mut self);
-    fn interactive_resize_data(&self) -> Option<InteractiveResizeData>;
+    fn set_interactive_resize(&mut self, _data: Option<InteractiveResizeData>) {}
+    fn cancel_interactive_resize(&mut self) {}
+    fn interactive_resize_data(&self) -> Option<InteractiveResizeData> {
+        None
+    }
 
-    fn on_commit(&mut self, serial: Serial);
+    fn on_commit(&mut self, _serial: Serial) {}
 }
 
 #[derive(Debug)]
@@ -1399,9 +1365,10 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn find_window_and_output(&self, wl_surface: &WlSurface) -> Option<(&W, Option<&Output>)> {
+    // makiwm: lookup by window ID replaces Wayland WlSurface lookup.
+    pub fn find_window_and_output(&self, window: &W::Id) -> Option<(&W, Option<&Output>)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
-            if move_.tile.window().is_wl_surface(wl_surface) {
+            if move_.tile.window().id() == window {
                 return Some((move_.tile.window(), Some(&move_.output)));
             }
         }
@@ -1410,16 +1377,16 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
                     for ws in &mon.workspaces {
-                        if let Some(window) = ws.find_wl_surface(wl_surface) {
-                            return Some((window, Some(&mon.output)));
+                        if let Some(win) = ws.windows().find(|w| w.id() == window) {
+                            return Some((win, Some(&mon.output)));
                         }
                     }
                 }
             }
             MonitorSet::NoOutputs { workspaces } => {
                 for ws in workspaces {
-                    if let Some(window) = ws.find_wl_surface(wl_surface) {
-                        return Some((window, None));
+                    if let Some(win) = ws.windows().find(|w| w.id() == window) {
+                        return Some((win, None));
                     }
                 }
             }
@@ -1430,10 +1397,10 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn find_window_and_output_mut(
         &mut self,
-        wl_surface: &WlSurface,
+        window: &W::Id,
     ) -> Option<(&mut W, Option<&Output>)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
-            if move_.tile.window().is_wl_surface(wl_surface) {
+            if move_.tile.window().id() == window {
                 return Some((move_.tile.window_mut(), Some(&move_.output)));
             }
         }
@@ -1442,16 +1409,16 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
                     for ws in &mut mon.workspaces {
-                        if let Some(window) = ws.find_wl_surface_mut(wl_surface) {
-                            return Some((window, Some(&mon.output)));
+                        if let Some(win) = ws.windows_mut().find(|w| w.id() == window) {
+                            return Some((win, Some(&mon.output)));
                         }
                     }
                 }
             }
             MonitorSet::NoOutputs { workspaces } => {
                 for ws in workspaces {
-                    if let Some(window) = ws.find_wl_surface_mut(wl_surface) {
-                        return Some((window, None));
+                    if let Some(win) = ws.windows_mut().find(|w| w.id() == window) {
+                        return Some((win, None));
                     }
                 }
             }
@@ -1500,8 +1467,6 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn update_output_size(&mut self, output: &Output) {
-        let _span = tracy_client::span!("Layout::update_output_size");
-
         let Some(mon) = self.monitor_for_output_mut(output) else {
             error!("monitor missing in update_output_size()");
             return;
@@ -2437,6 +2402,138 @@ impl<W: LayoutElement> Layout<W> {
         self.focus_with_output().map(|(win, _out)| win)
     }
 
+    // makiwm: convenience accessor for the focused window's ID.
+    pub fn focus_window_id(&self) -> Option<&W::Id> {
+        self.focus().map(LayoutElement::id)
+    }
+
+    // makiwm: computes the visual placement of every window in global logical coordinates using
+    // the same math as niri's renderer (monitor->workspace render geo incl. workspace switch
+    // animations and overview zoom, scrolling view offset animation, tile render positions incl.
+    // move/resize/open animations, floating, fullscreen, and interactive move).
+    pub fn window_placements(&self) -> Vec<WindowPlacement<W::Id>> {
+        let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
+            return Vec::new();
+        };
+
+        let focused_id = self.focus_window_id();
+        let mut placements = Vec::new();
+
+        let tile_ws_rect = |tile: &Tile<W>, tile_pos: Point<f64, Logical>| -> (Rectangle<f64, Logical>, f64) {
+            let local_loc = tile.bob_offset() + tile.window_loc();
+            let local_size = tile.animated_window_size();
+
+            if let Some(open) = tile.open_animation() {
+                let open_scale = open.scale();
+                let center = tile.animated_tile_size().to_point().downscale(2.);
+                let scaled_loc = center + (local_loc - center).upscale(open_scale);
+                let scaled_size = local_size.upscale(open_scale);
+                (Rectangle::new(tile_pos + scaled_loc, scaled_size), open_scale)
+            } else {
+                (Rectangle::new(tile_pos + local_loc, local_size), 1.)
+            }
+        };
+
+        for mon in monitors {
+            let output_name = mon.output.name();
+            let output_loc = mon.output.current_location().to_f64();
+            let output_geo = Rectangle::from_size(mon.view_size());
+            let zoom = mon.overview_zoom();
+
+            if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+                if move_.output == mon.output {
+                    let pos_in_output = move_.tile_render_location(zoom);
+                    let (win_rect, open_scale) = tile_ws_rect(&move_.tile, Point::from((0., 0.)));
+                    let rect_in_output = Rectangle::new(
+                        pos_in_output + win_rect.loc.upscale(zoom),
+                        win_rect.size.upscale(zoom),
+                    );
+                    let rect_global =
+                        Rectangle::new(output_loc + rect_in_output.loc, rect_in_output.size);
+                    let workspace_id = mon
+                        .workspace_under(move_.pointer_pos_within_output)
+                        .map(|(ws, _)| ws.id())
+                        .unwrap_or_else(|| mon.active_workspace_ref().id());
+
+                    placements.push(WindowPlacement {
+                        id: move_.tile.window().id().clone(),
+                        output_name: output_name.clone(),
+                        workspace_id,
+                        rect: rect_global,
+                        visible: rect_in_output.intersection(output_geo).is_some(),
+                        is_active: focused_id == Some(move_.tile.window().id()),
+                        is_floating: move_.is_floating,
+                        is_fullscreen: move_.tile.sizing_mode().is_fullscreen(),
+                        scale: zoom * open_scale,
+                    });
+                }
+            }
+
+            for (ws, ws_geo) in mon.workspaces_with_render_geo_cull(false) {
+                let workspace_id = ws.id();
+                let ws_shown = ws_geo.intersection(output_geo).is_some();
+                let floating_visible = ws.is_floating_visible();
+
+                for (tile, tile_pos) in ws.floating_space().tiles_with_render_positions() {
+                    let (win_rect_ws, open_scale) = tile_ws_rect(tile, tile_pos);
+                    let rect_in_output = Rectangle::new(
+                        ws_geo.loc + win_rect_ws.loc.upscale(zoom),
+                        win_rect_ws.size.upscale(zoom),
+                    );
+                    let rect_global =
+                        Rectangle::new(output_loc + rect_in_output.loc, rect_in_output.size);
+                    let moving_between = tile.is_moving_between_workspaces();
+                    let visible = (ws_shown || moving_between)
+                        && (floating_visible || moving_between)
+                        && rect_in_output.intersection(output_geo).is_some();
+
+                    placements.push(WindowPlacement {
+                        id: tile.window().id().clone(),
+                        output_name: output_name.clone(),
+                        workspace_id,
+                        rect: rect_global,
+                        visible,
+                        is_active: focused_id == Some(tile.window().id()),
+                        is_floating: true,
+                        is_fullscreen: tile.sizing_mode().is_fullscreen(),
+                        scale: zoom * open_scale,
+                    });
+                }
+
+                for (tile, tile_pos, tab_visible) in
+                    ws.scrolling_space().tiles_with_render_positions()
+                {
+                    let (win_rect_ws, open_scale) = tile_ws_rect(tile, tile_pos);
+                    let rect_in_output = Rectangle::new(
+                        ws_geo.loc + win_rect_ws.loc.upscale(zoom),
+                        win_rect_ws.size.upscale(zoom),
+                    );
+                    let rect_global =
+                        Rectangle::new(output_loc + rect_in_output.loc, rect_in_output.size);
+                    let moving_between = tile.is_moving_between_workspaces();
+                    let tile_visible = tab_visible || tile.alpha_animation.is_some();
+                    let visible = (ws_shown || moving_between)
+                        && tile_visible
+                        && rect_in_output.intersection(output_geo).is_some();
+
+                    placements.push(WindowPlacement {
+                        id: tile.window().id().clone(),
+                        output_name: output_name.clone(),
+                        workspace_id,
+                        rect: rect_global,
+                        visible,
+                        is_active: focused_id == Some(tile.window().id()),
+                        is_floating: false,
+                        is_fullscreen: tile.sizing_mode().is_fullscreen(),
+                        scale: zoom * open_scale,
+                    });
+                }
+            }
+        }
+
+        placements
+    }
+
     pub fn focus_with_output(&self) -> Option<(&W, &Output)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             return Some((move_.tile.window(), &move_.output));
@@ -2730,8 +2827,6 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn advance_animations(&mut self) {
-        let _span = tracy_client::span!("Layout::advance_animations");
-
         let mut dnd_scroll = None;
         let mut is_dnd = false;
         if let Some(dnd) = &self.dnd {
@@ -2910,8 +3005,6 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
-        let _span = tracy_client::span!("Layout::update_render_elements");
-
         self.update_render_elements_time = self.clock.now();
 
         let zoom = self.overview_zoom();
@@ -2959,28 +3052,7 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn update_shaders(&mut self) {
-        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
-            move_.tile.update_shaders();
-        }
-
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    mon.update_shaders();
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    ws.update_shaders();
-                }
-            }
-        }
-    }
-
     fn update_insert_hint(&mut self, output: Option<&Output>) {
-        let _span = tracy_client::span!("Layout::update_insert_hint");
-
         for mon in self.monitors_mut() {
             mon.insert_hint = None;
         }
@@ -2995,8 +3067,6 @@ impl<W: LayoutElement> Layout<W> {
             self.interactive_move = Some(InteractiveMoveState::Moving(move_));
             return;
         }
-
-        let _span = tracy_client::span!("Layout::update_insert_hint::update");
 
         if let Some(mon) = self.monitor_for_output_mut(&move_.output) {
             let zoom = mon.overview_zoom();
@@ -4819,116 +4889,17 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn store_unmap_snapshot(
-        &mut self,
-        renderer: &mut GlesRenderer,
-        xray: Option<&mut Xray>,
-        xray_has_blocked_out_layers: bool,
-        window: &W::Id,
-    ) {
-        let _span = tracy_client::span!("Layout::store_unmap_snapshot");
-
-        let zoom = self.overview_zoom();
-
-        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
-            if move_.tile.window().id() == window {
-                let pos_within_output = move_.tile_render_location(zoom);
-
-                // Computation matches update_render_elements().
-                let view_rect =
-                    Rectangle::new(pos_within_output.upscale(-1.), output_size(&move_.output))
-                        .downscale(zoom);
-                move_.tile.update_render_elements(false, view_rect);
-
-                move_.tile.store_unmap_snapshot_if_empty(
-                    renderer,
-                    xray,
-                    xray_has_blocked_out_layers,
-                    XrayPos::new(pos_within_output, zoom),
-                );
-                return;
-            }
-        }
-
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for (ws, geo) in mon.workspaces_with_render_geo_mut(false) {
-                        if ws.has_window(window) {
-                            ws.store_unmap_snapshot_if_empty(
-                                renderer,
-                                xray,
-                                xray_has_blocked_out_layers,
-                                XrayPos::new(geo.loc, zoom),
-                                window,
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        ws.store_unmap_snapshot_if_empty(
-                            renderer,
-                            xray,
-                            xray_has_blocked_out_layers,
-                            XrayPos::default(),
-                            window,
-                        );
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn clear_unmap_snapshot(&mut self, window: &W::Id) {
-        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
-            if move_.tile.window().id() == window {
-                let _ = move_.tile.take_unmap_snapshot();
-                return;
-            }
-        }
-
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(window) {
-                            ws.clear_unmap_snapshot(window);
-                            return;
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        ws.clear_unmap_snapshot(window);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
+    // makiwm: unmap snapshots and render_interactive_move_for_output removed; close animation is
+    // headless.
     pub fn start_close_animation_for_window(
         &mut self,
-        renderer: &mut GlesRenderer,
         window: &W::Id,
         blocker: TransactionBlocker,
     ) {
-        let _span = tracy_client::span!("Layout::start_close_animation_for_window");
-
         let zoom = self.overview_zoom();
 
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
-                let Some(snapshot) = move_.tile.take_unmap_snapshot() else {
-                    return;
-                };
                 let tile_pos = move_.tile_render_location(zoom);
                 let tile_size = move_.tile.tile_size();
 
@@ -4944,7 +4915,7 @@ impl<W: LayoutElement> Layout<W> {
                 let ws = &mut mon.workspaces[idx];
 
                 let tile_pos = tile_pos - ws_geo.loc;
-                ws.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+                ws.start_close_animation_for_tile(tile_size, tile_pos, blocker);
                 return;
             }
         }
@@ -4954,7 +4925,7 @@ impl<W: LayoutElement> Layout<W> {
                 for mon in monitors {
                     for ws in &mut mon.workspaces {
                         if ws.has_window(window) {
-                            ws.start_close_animation_for_window(renderer, window, blocker);
+                            ws.start_close_animation_for_window(window, blocker);
                             return;
                         }
                     }
@@ -4963,7 +4934,7 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::NoOutputs { workspaces, .. } => {
                 for ws in workspaces {
                     if ws.has_window(window) {
-                        ws.start_close_animation_for_window(renderer, window, blocker);
+                        ws.start_close_animation_for_window(window, blocker);
                         return;
                     }
                 }
@@ -4971,43 +4942,7 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn render_interactive_move_for_output<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        output: &Output,
-        push: &mut dyn FnMut(RescaleRenderElement<TileRenderElement<R>>),
-    ) {
-        if self.update_render_elements_time != self.clock.now() {
-            error!("clock moved between updating render elements and rendering");
-        }
-
-        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
-            return;
-        };
-
-        if &move_.output != output {
-            return;
-        }
-
-        let scale = Scale::from(move_.output.current_scale().fractional_scale());
-        let zoom = self.overview_zoom();
-        let pos_in_backdrop = move_.tile_render_location(zoom);
-        let xray_pos = XrayPos::new(pos_in_backdrop, zoom);
-
-        move_
-            .tile
-            .render(ctx, pos_in_backdrop, xray_pos, true, &mut |elem| {
-                push(RescaleRenderElement::from_element(
-                    elem,
-                    pos_in_backdrop.to_physical_precise_round(scale),
-                    zoom,
-                ));
-            });
-    }
-
     pub fn refresh(&mut self, is_active: bool) {
-        let _span = tracy_client::span!("Layout::refresh");
-
         self.is_active = is_active;
 
         let mut ongoing_scrolling_dnd = self.dnd.is_some().then_some(true);

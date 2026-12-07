@@ -1,7 +1,6 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use portable_atomic::AtomicU64;
-
+// makiwm: std AtomicU64 instead of portable_atomic.
 /// Counter that returns unique IDs.
 pub struct IdCounter {
     value: AtomicU64,
