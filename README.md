@@ -86,7 +86,8 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | Command | What it does |
 | --- | --- |
 | `makiwm` | Run the window manager daemon |
-| `makiwm setup` | Interactive first-run permission check, System Settings prompts, and default config creation |
+| `makiwm setup` | Interactive first-run permission check, System Settings prompts, and default config creation (supports `--sign`, `--autostart`, `--no-autostart`) |
+| `makiwm doctor` | Print a single diagnostic report (version, signing, permissions, SA, config, live daemon, logs) |
 | `makiwm --dry-run` | Enumerate real displays & windows and print computed placements without moving anything |
 | `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) and list any binds makiwm will ignore on macOS |
 | `makiwm default-config` | Print the built-in macOS default KDL config to stdout |

@@ -46,13 +46,33 @@ pub enum Sub {
 
         /// Sign makiwm.app with a local certificate (`makiwm-cert`, created if missing) so
         /// macOS keeps its permissions across upgrades.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["autostart", "no_autostart"])]
         sign: bool,
 
-        /// App bundle to sign with --sign (default: the running bundle, else
+        /// Install a LaunchAgent (`~/Library/LaunchAgents/dev.chauveau.makiwm.plist`) so
+        /// makiwm starts automatically at login.
+        #[arg(long, conflicts_with = "no_autostart")]
+        autostart: bool,
+
+        /// Remove the makiwm LaunchAgent so makiwm no longer starts automatically at login.
+        #[arg(long)]
+        no_autostart: bool,
+
+        /// App bundle to target with --sign or --autostart (default: the running bundle, else
         /// /Applications/makiwm.app).
-        #[arg(long, requires = "sign")]
+        #[arg(long)]
         app: Option<PathBuf>,
+    },
+
+    /// Print a single diagnostic report (version, signing, permissions, SA, config, daemon, logs).
+    Doctor {
+        /// Path to config file.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Path to the IPC socket.
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
     },
 
     /// Communicate with the running makiwm instance.

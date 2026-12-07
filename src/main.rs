@@ -37,8 +37,17 @@ fn main() -> Result<()> {
             sign: true, app, ..
         }) => signing::run(app),
         Some(Sub::Setup {
+            autostart: true,
+            app,
+            ..
+        }) => setup::install_autostart(app),
+        Some(Sub::Setup {
+            no_autostart: true, ..
+        }) => setup::uninstall_autostart(),
+        Some(Sub::Setup {
             config, no_wait, ..
         }) => setup::run_setup(config, no_wait),
+        Some(Sub::Doctor { config, socket }) => setup::run_doctor(config, socket),
         Some(Sub::Validate { config }) => {
             let path = resolve_config_path(config);
             let res = path.load();
