@@ -79,6 +79,7 @@ pub struct MacWindow {
     is_floating: Cell<bool>,
     is_urgent: Cell<bool>,
     ignoring_opacity_rule: Cell<bool>,
+    rules_dirty: Cell<bool>,
     rules: ResolvedWindowRules,
 }
 
@@ -113,10 +114,28 @@ impl MacWindow {
             is_floating: Cell::new(is_floating),
             is_urgent: Cell::new(false),
             ignoring_opacity_rule: Cell::new(false),
+            rules_dirty: Cell::new(false),
             rules: ResolvedWindowRules::default(),
         };
         win.recompute_rules(config, is_at_startup);
         win
+    }
+
+    pub fn effective_opacity(&self) -> f32 {
+        if self.ignoring_opacity_rule.get() {
+            1.0
+        } else {
+            self.rules.opacity.unwrap_or(1.0).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn toggle_opacity_rule(&self) {
+        self.ignoring_opacity_rule
+            .set(!self.ignoring_opacity_rule.get());
+    }
+
+    pub fn take_rules_dirty(&self) -> bool {
+        self.rules_dirty.replace(false)
     }
 
     pub fn recompute_rules(&mut self, config: &Config, is_at_startup: bool) {
@@ -287,15 +306,21 @@ impl LayoutElement for MacWindow {
     }
 
     fn set_activated(&mut self, active: bool) {
-        self.is_activated.set(active);
+        if self.is_activated.replace(active) != active {
+            self.rules_dirty.set(true);
+        }
     }
 
     fn set_active_in_column(&mut self, active: bool) {
-        self.is_active_in_column.set(active);
+        if self.is_active_in_column.replace(active) != active {
+            self.rules_dirty.set(true);
+        }
     }
 
     fn set_floating(&mut self, floating: bool) {
-        self.is_floating.set(floating);
+        if self.is_floating.replace(floating) != floating {
+            self.rules_dirty.set(true);
+        }
     }
 
     fn is_urgent(&self) -> bool {
@@ -819,6 +844,14 @@ impl DaemonState {
         self.wm.layout.advance_animations();
         self.wm.layout.refresh(true);
 
+        // Recompute window rules when focus, active-in-column, or floating state changed.
+        let cfg_ref = &self.config;
+        self.wm.layout.with_windows_mut(|w, _| {
+            if w.take_rules_dirty() {
+                w.recompute_rules(cfg_ref, false);
+            }
+        });
+
         // One more commit pass in case refresh() requested configures.
         let mut updated_ids2 = Vec::new();
         self.wm.layout.with_windows(|win, _, _, _| {
@@ -967,8 +1000,8 @@ impl DaemonState {
             .map(|m| m.active_workspace_ref().id())
             .collect();
 
-        // Gather (pid, wid, element) for each placement.
-        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, bool)> = Vec::new();
+        // Gather (pid, wid, element, rect, opacity) for each placement.
+        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, f32)> = Vec::new();
 
         for p in placements {
             // macOS has it on another desktop: moving it there would only fight macOS. It's
@@ -1042,17 +1075,23 @@ impl DaemonState {
                 }
             };
 
+            let opacity = if off_screen {
+                0.0
+            } else {
+                win.effective_opacity()
+            };
+
             targets.push((
                 win.pid,
                 win.wid,
                 win.element.clone(),
                 target_rect,
-                off_screen,
+                opacity,
             ));
         }
 
-        for (pid, wid, element, rect, off_screen) in targets {
-            self.mover.set_frame(pid, wid, element, rect, off_screen);
+        for (pid, wid, element, rect, opacity) in targets {
+            self.mover.set_frame(pid, wid, element, rect, opacity);
         }
     }
 
@@ -1528,6 +1567,12 @@ impl DaemonState {
                 return;
             }
             Action::CloseWindowById(id) => self.close_window_by_id(id),
+            Action::ToggleWindowRuleOpacity => {
+                if let Some(id) = self.wm.layout.focus_window_id().copied() {
+                    self.toggle_window_rule_opacity(id);
+                }
+            }
+            Action::ToggleWindowRuleOpacityById(id) => self.toggle_window_rule_opacity(id),
             Action::SwitchLayout(target) => {
                 if let Some((idx, name)) = crate::platform::keymap::switch_keyboard_layout(target) {
                     tracing::debug!("switched keyboard layout to [{idx}] {name:?}");
@@ -1569,6 +1614,18 @@ impl DaemonState {
     fn close_window_by_id(&mut self, id: u64) {
         if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
             win.element.close(win.pid);
+        }
+    }
+
+    fn toggle_window_rule_opacity(&mut self, id: u64) {
+        if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
+            win.toggle_opacity_rule();
+            if !self.sa.is_active() {
+                tracing::debug!(
+                    "toggle-window-rule-opacity toggled for window {id}, \
+                     but window opacity needs the Dock scripting addition"
+                );
+            }
         }
     }
 
@@ -1623,6 +1680,10 @@ impl DaemonState {
         }
         self.config_error_shown = false;
         self.sa.set_enabled(cfg.macos.scripting_addition);
+        let sa_now = self.sa.is_active();
+        if sa_now != self.layout_sa_active {
+            self.mover.invalidate_all();
+        }
         *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
         // Redraw open overlays with the new binds and style on the next sync.
         if let Some(overlay) = &mut self.hotkey_overlay {
@@ -1967,6 +2028,7 @@ impl DaemonState {
         if self.last_sa_poll.elapsed() >= Duration::from_secs(5) {
             self.last_sa_poll = Instant::now();
             if self.sa.reprobe_if_needed() {
+                self.mover.invalidate_all();
                 self.commit_and_sync(false);
             }
         }

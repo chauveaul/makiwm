@@ -27,9 +27,9 @@ pub struct MoveRequest {
     pub wid: CGWindowID,
     pub element: AxElement,
     pub target: CGRect,
+    pub frame_changed: bool,
     pub size_changed: bool,
-    #[allow(dead_code)]
-    pub off_screen: bool,
+    pub opacity: f32,
 }
 
 #[derive(Default)]
@@ -88,8 +88,9 @@ pub struct WindowMover {
     sa: Arc<ScriptingAddition>,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
-    /// Last submitted target per window so we don't re-send identical frames on every tick.
-    last_submitted: HashMap<CGWindowID, CGRect>,
+    /// Last submitted target frame and opacity per window so we don't re-send identical updates
+    /// on every tick.
+    last_submitted: HashMap<CGWindowID, (CGRect, f32)>,
 }
 
 impl WindowMover {
@@ -102,26 +103,31 @@ impl WindowMover {
         }
     }
 
-    /// Submits a target frame for `(pid, wid)`. No-op if the frame matches the last submitted one.
+    /// Submits a target frame and opacity for `(pid, wid)`. No-op if both match the last
+    /// submitted values.
     pub fn set_frame(
         &mut self,
         pid: pid_t,
         wid: CGWindowID,
         element: AxElement,
         target: CGRect,
-        off_screen: bool,
+        opacity: f32,
     ) {
-        let size_changed = match self.last_submitted.get(&wid) {
-            Some(prev) => {
-                if rects_close(*prev, target) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        let (frame_changed, size_changed) = match self.last_submitted.get(&wid) {
+            Some(&(prev_rect, prev_opacity)) => {
+                let frame_changed = !rects_close(prev_rect, target);
+                let opacity_changed = (prev_opacity - opacity).abs() > 0.001;
+                if !frame_changed && !opacity_changed {
                     return;
                 }
-                (prev.size.width - target.size.width).abs() > 0.5
-                    || (prev.size.height - target.size.height).abs() > 0.5
+                let size_changed = (prev_rect.size.width - target.size.width).abs() > 0.5
+                    || (prev_rect.size.height - target.size.height).abs() > 0.5;
+                (frame_changed, size_changed)
             }
-            None => true,
+            None => (true, true),
         };
-        self.last_submitted.insert(wid, target);
+        self.last_submitted.insert(wid, (target, opacity));
 
         let worker = self.workers.entry(pid).or_insert_with(|| {
             AppWorker::spawn(pid, Arc::clone(&self.sa), Arc::clone(&self.last_applied))
@@ -130,8 +136,9 @@ impl WindowMover {
             wid,
             element,
             target,
+            frame_changed,
             size_changed,
-            off_screen,
+            opacity,
         });
     }
 
@@ -140,6 +147,11 @@ impl WindowMover {
     /// titlebar double-click zooms).
     pub fn invalidate_window(&mut self, wid: CGWindowID) {
         self.last_submitted.remove(&wid);
+    }
+
+    /// Clears cached targets for all windows (e.g. when the Dock scripting addition attaches).
+    pub fn invalidate_all(&mut self) {
+        self.last_submitted.clear();
     }
 
     /// Drops cached state for a destroyed window.
@@ -206,6 +218,14 @@ fn worker_loop(
 fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
     let target = req.target;
 
+    // Opacity-only update (e.g. toggle-window-rule-opacity or focus-rule opacity change).
+    if !req.frame_changed {
+        if sa.is_active() {
+            let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
+        }
+        return;
+    }
+
     // Fast path: if only position changed and the Dock scripting addition is active,
     // move directly through SkyLight (instant + allows fully off-screen coordinates).
     if !req.size_changed
@@ -216,7 +236,7 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
             target.origin.y.round() as i32,
         )
     {
-        let _ = sa.set_opacity(req.wid, if req.off_screen { 0.0 } else { 1.0 }, 0.0);
+        let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
         return;
     }
 
@@ -242,7 +262,7 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
 
     let moved_via_sa = sa.is_active() && sa.move_window(req.wid, pos.x as i32, pos.y as i32);
     if moved_via_sa {
-        let _ = sa.set_opacity(req.wid, if req.off_screen { 0.0 } else { 1.0 }, 0.0);
+        let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
     } else {
         req.element.set_position(pos);
     }

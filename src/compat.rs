@@ -28,8 +28,14 @@ impl Unsupported {
 /// `None` when makiwm runs `action`; otherwise why it doesn't.
 ///
 /// Keep this in step with `DaemonState::dispatch_action`: every action listed here falls through
-/// to its catch-all arm, and every action that falls through to it should be listed here.
+/// to its catch-all arm (or needs the Dock scripting addition), and every action that falls
+/// through to it should be listed here.
 pub fn action_support(action: &Action) -> Option<Unsupported> {
+    action_support_with_sa(action, false)
+}
+
+/// Like [`action_support`], taking whether the Dock scripting addition is enabled.
+pub fn action_support_with_sa(action: &Action, scripting_addition: bool) -> Option<Unsupported> {
     use Unsupported::*;
     let reason = match action {
         Action::Screenshot(..)
@@ -66,11 +72,16 @@ pub fn action_support(action: &Action) -> Option<Unsupported> {
         | Action::GlobalShortcutDeactivateAction(_)
         | Action::TestAction => Unavailable("makiwm doesn't composite the screen itself"),
 
+        Action::ToggleWindowRuleOpacity | Action::ToggleWindowRuleOpacityById(_) => {
+            if scripting_addition {
+                return None;
+            }
+            Unavailable("needs the Dock scripting addition")
+        }
+
         Action::SetWindowUrgent(_)
         | Action::UnsetWindowUrgent(_)
-        | Action::ToggleWindowUrgent(_)
-        | Action::ToggleWindowRuleOpacity
-        | Action::ToggleWindowRuleOpacityById(_) => NotYet,
+        | Action::ToggleWindowUrgent(_) => NotYet,
 
         _ => return None,
     };
@@ -80,8 +91,15 @@ pub fn action_support(action: &Action) -> Option<Unsupported> {
 /// One warning line per bind or config section makiwm will ignore, in config order.
 pub fn config_warnings(config: &Config) -> Vec<String> {
     let mut warnings = Vec::new();
+    let sa = config.macos.scripting_addition;
     for bind in &config.binds.0 {
-        bind_warnings(bind, "binds", &mut warnings);
+        bind_warnings(bind, "binds", sa, &mut warnings);
+    }
+    if !sa && config.window_rules.iter().any(|r| r.opacity.is_some()) {
+        warnings.push(format!(
+            "window-rule opacity: {}",
+            Unsupported::Unavailable("needs the Dock scripting addition").describe()
+        ));
     }
     let switches = &config.switch_events;
     let switch_names = [
@@ -101,7 +119,7 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
     warnings
 }
 
-fn bind_warnings(bind: &Bind, section: &str, out: &mut Vec<String>) {
+fn bind_warnings(bind: &Bind, section: &str, sa: bool, out: &mut Vec<String>) {
     let key = format_key(&bind.key);
     if matches!(
         bind.key.trigger,
@@ -118,7 +136,7 @@ fn bind_warnings(bind: &Bind, section: &str, out: &mut Vec<String>) {
         BoundAction::Both { press, release } => &[press, release],
     };
     for action in actions {
-        if let Some(reason) = action_support(action) {
+        if let Some(reason) = action_support_with_sa(action, sa) {
             out.push(format!(
                 "{section} {key} {{ {}; }}: {}",
                 action_name(action),
@@ -238,9 +256,40 @@ mod tests {
         assert!(warnings[0].starts_with("binds Print { screenshot; }: not available on macOS"));
         assert_eq!(
             warnings[1],
-            "binds Mod+Shift+Slash { toggle-window-rule-opacity; }: not implemented in makiwm yet"
+            "binds Mod+Shift+Slash { toggle-window-rule-opacity; }: not available on macOS: needs the Dock scripting addition"
         );
         assert!(warnings[2].starts_with("binds Ctrl+Alt+F2 { change-vt; }"));
+    }
+
+    #[test]
+    fn opacity_rules_and_toggle_warn_once_without_sa_and_stay_quiet_with_sa() {
+        let without_sa = parse(
+            r#"
+            binds {
+                Mod+O { toggle-window-rule-opacity; }
+            }
+            window-rule { opacity 0.9; }
+            window-rule { opacity 0.8; }
+            "#,
+        );
+        assert_eq!(
+            config_warnings(&without_sa),
+            vec![
+                "binds Mod+O { toggle-window-rule-opacity; }: not available on macOS: needs the Dock scripting addition",
+                "window-rule opacity: not available on macOS: needs the Dock scripting addition",
+            ]
+        );
+
+        let with_sa = parse(
+            r#"
+            macos { scripting-addition; }
+            binds {
+                Mod+O { toggle-window-rule-opacity; }
+            }
+            window-rule { opacity 0.9; }
+            "#,
+        );
+        assert_eq!(config_warnings(&with_sa), Vec::<String>::new());
     }
 
     #[test]
