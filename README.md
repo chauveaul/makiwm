@@ -65,7 +65,9 @@ Setup checks **Accessibility**, **Input Monitoring**, and **Screen Recording** p
 
 If you toggle permissions while `makiwm` is already running, it hot-attaches automatically—no restart required.
 
-> **Keep permissions across upgrades (optional):** Because public pre-releases are ad-hoc signed, macOS resets Accessibility/Input Monitoring on upgrade unless the app is signed with a persistent certificate. Create a self-signed Code Signing certificate named `makiwm-cert` once in **Keychain Access** (`Certificate Assistant → Create a Certificate…`, Self-Signed Root, Code Signing), and `brew upgrade --cask chauveaul/tap/makiwm` will automatically re-sign `/Applications/makiwm.app` for you on every upgrade.
+> **Keep permissions across upgrades (optional):** Because public pre-releases are ad-hoc signed, macOS resets Accessibility/Input Monitoring on upgrade unless the app is signed with a persistent certificate. Run `makiwm setup --sign` once: it creates a self-signed Code Signing certificate named `makiwm-cert` in your login keychain (macOS asks for your password to trust it, and may ask once to let `codesign` use the key: choose **Always Allow**), then signs `/Applications/makiwm.app` with it. Grant the permissions one last time afterwards. From then on, `brew upgrade --cask chauveaul/tap/makiwm` re-signs the app with the same certificate; if permissions ever reset after an upgrade, run `makiwm setup --sign` again.
+>
+> **First launch:** builds aren't notarized, so macOS may refuse to open the app the first time. Right-click `makiwm.app` → **Open**, or allow it in System Settings → Privacy & Security.
 
 Start `makiwm` in the foreground, or run it on login via Homebrew:
 
@@ -135,7 +137,7 @@ If you have SIP partially disabled and want true off-screen columns and zero-AX-
 - **Windows stuck off-screen.** makiwm parks windows of other workspaces at a screen corner. If makiwm stops, its watchdog brings them back; run `makiwm rescue` to do it by hand.
 - **A window is missing from the layout or the switcher.** It's probably on another macOS desktop (see Getting started); move it to the current one.
 - **Blank previews in the switcher or Overview.** Grant Screen Recording to makiwm in System Settings → Privacy & Security.
-- **Keybinds stopped working after an upgrade.** macOS resets Accessibility and Input Monitoring for ad-hoc signed apps; re-enable them, or sign the app with your own `makiwm-cert` as described in Getting started.
+- **Keybinds stopped working after an upgrade.** macOS resets Accessibility and Input Monitoring for ad-hoc signed apps; re-enable them, then run `makiwm setup --sign` so the next upgrade keeps them.
 - **makiwm crashed or did something odd.** It logs to `~/Library/Logs/makiwm/makiwm.log` (warnings, errors and every crash with a backtrace, plus a pointer to macOS's crash report if it died outright). For more detail, run it from a terminal with `RUST_LOG=makiwm=debug makiwm`.
 
 ## Architecture

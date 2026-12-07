@@ -10,6 +10,7 @@ mod platform;
 mod rescue;
 mod session;
 mod setup;
+mod signing;
 mod wm;
 
 use anyhow::Result;
@@ -29,7 +30,12 @@ fn main() -> Result<()> {
     });
 
     match cli.subcommand {
-        Some(Sub::Setup { config, no_wait }) => setup::run_setup(config, no_wait),
+        Some(Sub::Setup {
+            sign: true, app, ..
+        }) => signing::run(app),
+        Some(Sub::Setup {
+            config, no_wait, ..
+        }) => setup::run_setup(config, no_wait),
         Some(Sub::Validate { config }) => {
             let path = resolve_config_path(config);
             let res = path.load();

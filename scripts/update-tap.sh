@@ -91,9 +91,12 @@ cask "makiwm" do
       makiwm setup
 
     Launch makiwm.app from Spotlight/Applications or run \`makiwm\` in a terminal.
-    Tip: Create a self-signed Code Signing certificate named \`makiwm-cert\` in
-    Keychain Access once and Homebrew will automatically re-sign makiwm.app on
-    every upgrade so macOS TCC permissions persist permanently.
+
+    To keep Accessibility and Input Monitoring across upgrades, run once:
+      makiwm setup --sign
+    It signs makiwm.app with a local certificate (\`makiwm-cert\`), and Homebrew
+    re-signs with it on every upgrade. If permissions reset after an upgrade
+    anyway, run the same command again.
   EOS
 end
 EOF

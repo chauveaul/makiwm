@@ -43,6 +43,16 @@ pub enum Sub {
         /// Check & trigger permission prompts without waiting for toggles.
         #[arg(long)]
         no_wait: bool,
+
+        /// Sign makiwm.app with a local certificate (`makiwm-cert`, created if missing) so
+        /// macOS keeps its permissions across upgrades.
+        #[arg(long)]
+        sign: bool,
+
+        /// App bundle to sign with --sign (default: the running bundle, else
+        /// /Applications/makiwm.app).
+        #[arg(long, requires = "sign")]
+        app: Option<PathBuf>,
     },
 
     /// Communicate with the running makiwm instance.
