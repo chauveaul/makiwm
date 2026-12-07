@@ -237,6 +237,7 @@ unsafe extern "C" {
     pub fn CGPreflightListenEventAccess() -> bool;
     pub fn CGRequestListenEventAccess() -> bool;
     pub fn CGPreflightScreenCaptureAccess() -> bool;
+    pub fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 #[link(name = "Carbon", kind = "framework")]

@@ -323,10 +323,14 @@ struct DaemonState {
     last_config_poll: Instant,
     /// Last SA reprobe timestamp (when SA is enabled in config but not yet loaded).
     last_sa_poll: Instant,
+    /// Whether Accessibility permission was granted and initial window discovery ran.
+    ax_ready: bool,
     /// Pending IPC server (None in dry-run).
     ipc_server: Option<IpcServer>,
     /// Window watcher (for watching newly launched apps).
     watcher: Option<WindowWatcher>,
+    /// Global CGEventTap (stored on state so it can hot-attach as soon as permissions are granted).
+    event_tap: Option<EventTap>,
     /// Visual focus ring overlay (None in dry-run).
     focus_ring: Option<FocusRingOverlay>,
     /// Interactive live Overview overlay (None in dry-run).
@@ -397,8 +401,10 @@ impl DaemonState {
             ignore_focus_until: Instant::now(),
             last_config_poll: Instant::now(),
             last_sa_poll: Instant::now(),
+            ax_ready: ax::is_trusted(false),
             ipc_server: None,
             watcher: None,
+            event_tap: None,
             focus_ring,
             overview,
             overview_open_flag: Rc::new(Cell::new(false)),
@@ -407,7 +413,9 @@ impl DaemonState {
 
         state.sync_displays(mtm);
         state.ensure_named_workspaces();
-        state.discover_initial_windows();
+        if state.ax_ready {
+            state.discover_initial_windows();
+        }
         state
     }
 
@@ -1738,12 +1746,47 @@ impl DaemonState {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self, self_rc: &Rc<RefCell<DaemonState>>) {
         self.drain_ipc();
 
-        // Poll config file changes once per second for lightweight hot reload.
+        // Poll config file changes & missing permissions once per second.
         if self.last_config_poll.elapsed() >= Duration::from_secs(1) {
             self.last_config_poll = Instant::now();
+
+            // Hot-attach Accessibility observers & initial windows as soon as granted.
+            if !self.ax_ready && ax::is_trusted(false) {
+                tracing::info!(
+                    "Accessibility permission granted — attaching window observers and discovering windows"
+                );
+                self.ax_ready = true;
+                if let Some(ref mut watcher) = self.watcher {
+                    watcher.watch_all_running_apps();
+                }
+                self.discover_initial_windows();
+            }
+
+            // Hot-attach CGEventTap as soon as Accessibility + Input Monitoring are granted,
+            // so users never need to restart makiwm after toggling permissions in System Settings.
+            if self.event_tap.is_none()
+                && self.ax_ready
+                && unsafe { crate::platform::ffi::CGPreflightListenEventAccess() }
+            {
+                let matcher = Rc::clone(&self.bind_matcher);
+                let overview_flag = Rc::clone(&self.overview_open_flag);
+                let ffm = self.config.input.focus_follows_mouse.is_some();
+                let state_tap = Rc::clone(self_rc);
+                if let Some(tap) =
+                    EventTap::install(matcher, overview_flag, ffm, false, move |ev| {
+                        if let Ok(mut st) = state_tap.try_borrow_mut() {
+                            st.handle_tap_event(ev);
+                        }
+                    })
+                {
+                    tracing::info!("CGEventTap attached — global keybinds are now active");
+                    self.event_tap = Some(tap);
+                }
+            }
+
             if let Some(res) = self.config_watcher.poll_reload() {
                 match res {
                     Ok(cfg) => self.apply_reloaded_config(cfg),
@@ -1914,9 +1957,16 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let mtm = MainThreadMarker::new().expect("makiwm must run on the main thread");
     crate::platform::init_app(mtm);
 
-    if !ax::is_trusted(true) {
+    if !ax::is_trusted(false) {
+        let _ = ax::is_trusted(true);
         tracing::warn!(
-            "Accessibility permission is not yet granted; grant access in System Settings -> Privacy & Security -> Accessibility"
+            "Accessibility permission not yet granted — prompted macOS; makiwm will attach automatically once enabled (or run `makiwm setup`)"
+        );
+    }
+    if !unsafe { crate::platform::ffi::CGPreflightListenEventAccess() } {
+        let _ = unsafe { crate::platform::ffi::CGRequestListenEventAccess() };
+        tracing::warn!(
+            "Input Monitoring permission not yet granted — prompted macOS; makiwm will attach hotkeys automatically once enabled (or run `makiwm setup`)"
         );
     }
 
@@ -1951,21 +2001,22 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     });
     state.borrow_mut().watcher = Some(watcher);
 
-    // 3. Install global CGEventTap for niri keybinds & mouse/wheel binds.
+    // 3. Install global CGEventTap for niri keybinds & mouse/wheel binds (or retry in tick()).
     let matcher = Rc::clone(&state.borrow().bind_matcher);
     let overview_open_flag = Rc::clone(&state.borrow().overview_open_flag);
     let state_tap = Rc::clone(&state);
-    let _event_tap = EventTap::install(matcher, overview_open_flag, ffm, false, move |ev| {
+    let tap = EventTap::install(matcher, overview_open_flag, ffm, false, move |ev| {
         if let Ok(mut st) = state_tap.try_borrow_mut() {
             st.handle_tap_event(ev);
         }
     });
+    state.borrow_mut().event_tap = tap;
 
-    // 4. Start repeating frame timer for animations & config hot-reload polling.
+    // 4. Start repeating frame timer for animations, permission hot-attach & config hot-reload.
     let state_tick = Rc::clone(&state);
     let _timer = RunLoopTimer::repeating(1.0 / fps, move || {
         if let Ok(mut st) = state_tick.try_borrow_mut() {
-            st.tick();
+            st.tick(&state_tick);
         }
     });
 

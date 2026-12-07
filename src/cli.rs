@@ -34,6 +34,17 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Sub {
+    /// Interactive first-run setup: check & prompt macOS permissions and create default config.
+    Setup {
+        /// Path to config file.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Check & trigger permission prompts without waiting for toggles.
+        #[arg(long)]
+        no_wait: bool,
+    },
+
     /// Communicate with the running makiwm instance.
     Msg {
         /// Path to the IPC socket.

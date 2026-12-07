@@ -3,6 +3,7 @@ mod config_loader;
 mod daemon;
 mod ipc;
 mod platform;
+mod setup;
 
 use anyhow::Result;
 use clap::Parser;
@@ -22,6 +23,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.subcommand {
+        Some(Sub::Setup { config, no_wait }) => setup::run_setup(config, no_wait),
         Some(Sub::Validate { config }) => {
             let path = resolve_config_path(config);
             let res = path.load();

@@ -45,30 +45,30 @@ The binary is built at `./target/release/makiwm`.
 
 ## Getting started
 
-1. Stop any other tiling window manager or hotkey daemon (`yabai`, `skhd`, AeroSpace) so they don't compete over windows or keybinds.
-2. Grant **Accessibility** and **Input Monitoring** permissions to your terminal (or `makiwm`) in **System Settings → Privacy & Security**. *(Screen Recording is also recommended for live Overview thumbnails.)*
-3. Run a read-only check first—this enumerates your real displays and windows without moving anything:
-   ```bash
-   makiwm --dry-run
-   ```
-4. Start the daemon:
-   ```bash
-   makiwm
-   ```
+```bash
+makiwm setup
+```
 
-On first launch, makiwm writes a macOS-adapted default config to `~/.config/makiwm/config.kdl` with **`Mod` mapped to Option (`Alt`)** so native macOS `Cmd` shortcuts keep working. Edit the file anytime—changes hot-reload automatically.
+Setup checks **Accessibility**, **Input Monitoring**, and **Screen Recording** permissions, opens the exact System Settings panes if any are missing, creates `~/.config/makiwm/config.kdl` if needed, and checks for competing window managers (`yabai`, `skhd`, AeroSpace).
 
-To run makiwm in the background via Homebrew:
+If you toggle permissions while `makiwm` is already running, it hot-attaches automatically—no restart required.
+
+Start `makiwm` in the foreground, or run it on login via Homebrew:
 
 ```bash
-brew services start makiwm
+makiwm
+# or
+brew services start chauveaul/tap/makiwm
 ```
+
+By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcuts keep working. Edit `~/.config/makiwm/config.kdl` anytime—changes hot-reload automatically.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `makiwm` | Run the window manager daemon |
+| `makiwm setup` | Interactive first-run permission check, System Settings prompts, and default config creation |
 | `makiwm --dry-run` | Enumerate real displays & windows and print computed placements without moving anything |
 | `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) |
 | `makiwm default-config` | Print the built-in macOS default KDL config to stdout |
