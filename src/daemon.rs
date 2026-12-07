@@ -2196,7 +2196,8 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let server = IpcServer::bind(socket_path, waker.clone())?;
     // Brings windows back on screen once this process ends, even if it crashes. Started only
     // now: a second instance that bails out above must not rescue the running one's windows.
-    crate::rescue::spawn_watchdog();
+    crate::rescue::spawn_watchdog(state.borrow().config.macos.restart_on_crash);
+    crate::rescue::install_exit_signal_handlers();
     let natural_scroll = state.borrow().config.input.touchpad.natural_scroll;
     let gestures = TrackpadGestures::start(natural_scroll, waker);
     {
@@ -2251,6 +2252,8 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     );
     crate::platform::run_loop();
 
+    // The run loop only returns when makiwm was asked to quit.
+    crate::rescue::mark_clean_exit();
     Ok(())
 }
 

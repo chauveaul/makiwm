@@ -32,7 +32,7 @@ extendedKeyUsage = critical,codeSigning
 
 pub fn run(app: Option<PathBuf>) -> Result<()> {
     let app = app
-        .or_else(running_app_bundle)
+        .or_else(crate::platform::running_app_bundle)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_APP));
     if !app.join("Contents/Info.plist").exists() {
         bail!(
@@ -87,13 +87,6 @@ pub fn run(app: Option<PathBuf>) -> Result<()> {
          `makiwm setup --sign` after upgrading."
     );
     Ok(())
-}
-
-/// The bundle this binary runs from, if it's inside one (`…/makiwm.app/Contents/MacOS/makiwm`).
-fn running_app_bundle() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let bundle = exe.parent()?.parent()?.parent()?;
-    (bundle.extension()? == "app").then(|| bundle.to_path_buf())
 }
 
 #[derive(Debug, PartialEq, Eq)]

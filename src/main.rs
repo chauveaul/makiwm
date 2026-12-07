@@ -25,6 +25,7 @@ fn main() -> Result<()> {
         None if !cli.dry_run => logging::Process::Daemon,
         Some(Sub::Rescue {
             after_exit: Some(_),
+            ..
         }) => logging::Process::Watchdog,
         _ => logging::Process::Cli,
     });
@@ -65,7 +66,10 @@ fn main() -> Result<()> {
             print!("{}", include_str!("../crates/resources/default-config.kdl"));
             Ok(())
         }
-        Some(Sub::Rescue { after_exit }) => rescue::run(after_exit),
+        Some(Sub::Rescue {
+            after_exit,
+            restart,
+        }) => rescue::run(after_exit, restart),
         Some(Sub::SaStatus) => {
             platform::sa::print_status_report();
             Ok(())

@@ -109,6 +109,14 @@ pub fn run_loop() {
     unsafe { CFRunLoopRun() };
 }
 
+/// The app bundle this binary runs from, if it's inside one
+/// (`…/makiwm.app/Contents/MacOS/makiwm`).
+pub fn running_app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bundle = exe.parent()?.parent()?.parent()?;
+    (bundle.extension()? == "app").then(|| bundle.to_path_buf())
+}
+
 /// Stops the current thread's `CFRunLoop`.
 pub fn stop_run_loop() {
     unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };

@@ -6,8 +6,17 @@
 //! watchdog, `makiwm rescue --after-exit <pid>`, in its own process group: once the daemon is
 //! gone, however that happened, it moves every window that is mostly off-screen back onto the
 //! main display, cascaded. `makiwm rescue` does the same on demand.
+//!
+//! When makiwm runs as an app and crashed (it exited without saying it was stopping on purpose),
+//! the watchdog then starts it again, unless it already crashed 3 times within a minute. A
+//! deliberate stop (the quit action, SIGTERM from launchd or `kill`, SIGINT, SIGHUP) leaves a
+//! clean-exit marker behind first; the watchdog can't see the exit status of a process it
+//! didn't start.
 
-use std::time::Duration;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use objc2::MainThreadMarker;
@@ -24,10 +33,62 @@ const MIN_VISIBLE_SIDE: f64 = 80.0;
 const CASCADE_STEP: f64 = 32.0;
 /// How often the watchdog checks whether the daemon is still alive.
 const POLL: Duration = Duration::from_millis(250);
+/// Crashes within this window that stop automatic restarts.
+const CRASH_WINDOW_SECS: u64 = 60;
+const MAX_CRASHES: usize = 3;
+
+/// Marker the daemon `pid` leaves when it stops on purpose.
+fn clean_exit_marker(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("makiwm-clean-exit-{pid}"))
+}
+
+/// Records that this process is stopping on purpose, so the watchdog doesn't restart it.
+pub fn mark_clean_exit() {
+    let _ = std::fs::write(clean_exit_marker(std::process::id()), b"");
+}
+
+static MARKER_PATH: OnceLock<CString> = OnceLock::new();
+
+/// Makes SIGTERM, SIGINT and SIGHUP leave the clean-exit marker before the process ends as it
+/// would have without a handler.
+pub fn install_exit_signal_handlers() {
+    let path = clean_exit_marker(std::process::id());
+    let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    let _ = MARKER_PATH.set(path);
+
+    extern "C" fn on_exit_signal(sig: libc::c_int) {
+        // Only async-signal-safe calls in here.
+        if let Some(path) = MARKER_PATH.get() {
+            unsafe {
+                let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o600);
+                if fd >= 0 {
+                    libc::close(fd);
+                }
+            }
+        }
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        unsafe {
+            libc::signal(
+                sig,
+                on_exit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            )
+        };
+    }
+}
 
 /// Starts the watchdog for the running daemon. It lives in its own process group so stopping
 /// the daemon's group (as launchd does) doesn't take it down too.
-pub fn spawn_watchdog() {
+///
+/// With `restart_on_crash`, and only when running from an app bundle (`brew services` has
+/// launchd restart the formula's binary), the watchdog also relaunches the app after a crash.
+pub fn spawn_watchdog(restart_on_crash: bool) {
     use std::os::unix::process::CommandExt;
 
     let exe = match std::env::current_exe() {
@@ -38,28 +99,106 @@ pub fn spawn_watchdog() {
         }
     };
     let pid = std::process::id().to_string();
-    match std::process::Command::new(exe)
-        .args(["rescue", "--after-exit", &pid])
-        .process_group(0)
-        .spawn()
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["rescue", "--after-exit", &pid]);
+    if let Some(bundle) = restart_on_crash
+        .then(crate::platform::running_app_bundle)
+        .flatten()
     {
+        cmd.arg("--restart").arg(bundle);
+    }
+    match cmd.process_group(0).spawn() {
         Ok(child) => tracing::debug!("window-rescue watchdog running as pid {}", child.id()),
         Err(err) => tracing::warn!("can't start the window-rescue watchdog: {err}"),
     }
 }
 
-/// `makiwm rescue`: optionally waits for `after_exit` to end, then rescues windows.
-pub fn run(after_exit: Option<u32>) -> Result<()> {
+/// `makiwm rescue`: optionally waits for `after_exit` to end, then rescues windows. With
+/// `restart`, relaunches that app bundle if the daemon crashed.
+pub fn run(after_exit: Option<u32>, restart: Option<PathBuf>) -> Result<()> {
+    let mut crashed = false;
     if let Some(pid) = after_exit {
         while process_alive(pid as pid_t) {
             std::thread::sleep(POLL);
         }
-        tracing::info!("makiwm (pid {pid}) exited; bringing windows back on screen");
+        let marker = clean_exit_marker(pid);
+        crashed = !marker.exists();
+        let _ = std::fs::remove_file(marker);
+        if crashed {
+            tracing::warn!("makiwm (pid {pid}) crashed; bringing windows back on screen");
+        } else {
+            tracing::info!("makiwm (pid {pid}) exited; bringing windows back on screen");
+        }
     }
     let mtm = MainThreadMarker::new().context("rescue must run on the main thread")?;
     let moved = restore_windows(mtm);
     println!("makiwm: moved {moved} window(s) back on screen.");
+    if let (true, Some(bundle)) = (crashed, restart) {
+        restart_after_crash(&bundle);
+    }
     Ok(())
+}
+
+fn restart_after_crash(bundle: &Path) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let history_path = crash_history_path();
+    let history = history_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let (restart, recent) = should_restart(&history, now);
+    if let Some(path) = &history_path {
+        let text: String = recent.iter().map(|t| format!("{t}\n")).collect();
+        let _ = std::fs::write(path, text);
+    }
+    if !restart {
+        tracing::error!(
+            "makiwm crashed {MAX_CRASHES} times within {CRASH_WINDOW_SECS} s; not restarting it"
+        );
+        let log = crate::logging::log_file()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let script = format!(
+            "display notification \"makiwm crashed {MAX_CRASHES} times in a minute and was not \
+             restarted. Details: {log}\" with title \"makiwm\""
+        );
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .status();
+        return;
+    }
+    tracing::info!("restarting {}", bundle.display());
+    // `-n`: this watchdog runs from the same bundle, so LaunchServices might otherwise just
+    // activate it instead of starting the app.
+    if let Err(err) = std::process::Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(bundle)
+        .status()
+    {
+        tracing::warn!("couldn't restart makiwm: {err}");
+    }
+}
+
+fn crash_history_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join("Library/Application Support/makiwm");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("crash-times"))
+}
+
+/// Given the saved crash times (one Unix time per line) and now, whether to restart, and the
+/// crash times to keep (the recent ones, now included).
+fn should_restart(history: &str, now: u64) -> (bool, Vec<u64>) {
+    let mut recent: Vec<u64> = history
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .filter(|&t: &u64| t <= now && now - t < CRASH_WINDOW_SECS)
+        .collect();
+    recent.push(now);
+    (recent.len() < MAX_CRASHES, recent)
 }
 
 fn process_alive(pid: pid_t) -> bool {
@@ -177,6 +316,56 @@ mod tests {
 
     fn target(frame: CGRect, index: usize) -> Option<CGRect> {
         rescue_target(frame, &[SCREEN], SAFE, index)
+    }
+
+    #[test]
+    fn restarts_until_three_crashes_in_a_minute() {
+        assert_eq!(should_restart("", 1000), (true, vec![1000]));
+        assert_eq!(should_restart("990\n", 1000), (true, vec![990, 1000]));
+        // The third crash within a minute stops the restarts.
+        assert!(!should_restart("950\n990\n", 1000).0);
+        // Old crashes and garbage don't count.
+        assert_eq!(
+            should_restart("100\nxyz\n990\n", 1000),
+            (true, vec![990, 1000])
+        );
+    }
+
+    /// Runs in a child process started by `termination_signal_leaves_the_marker`.
+    #[test]
+    #[ignore]
+    fn signal_child() {
+        if std::env::var_os("MAKIWM_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        install_exit_signal_handlers();
+        unsafe { libc::raise(libc::SIGTERM) };
+        unreachable!("SIGTERM should have ended the process");
+    }
+
+    #[test]
+    fn termination_signal_leaves_the_marker() {
+        use std::os::unix::process::ExitStatusExt;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rescue::tests::signal_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MAKIWM_SIGNAL_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let status = child.wait_with_output().unwrap().status;
+        // It still dies from the signal, as it would without the handler...
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        // ...after leaving the marker.
+        let marker = clean_exit_marker(pid);
+        assert!(marker.exists());
+        std::fs::remove_file(marker).unwrap();
     }
 
     #[test]

@@ -3032,6 +3032,7 @@ mod tests {
                 off_screen_peek: 1,
                 animation_fps: 120,
                 restore_layout: true,
+                restart_on_crash: true,
             },
         }
         "#);

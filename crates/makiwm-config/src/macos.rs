@@ -7,6 +7,7 @@
 //!     off-screen-peek 1             // px of a parked window left on screen
 //!     animation-fps 120
 //!     restore-layout true           // put windows back where they were after a restart
+//!     restart-on-crash true         // relaunch makiwm.app after a crash
 //! }
 //! ```
 
@@ -30,6 +31,8 @@ pub struct Macos {
     pub animation_fps: u32,
     /// Save the layout and restore it when makiwm restarts.
     pub restore_layout: bool,
+    /// Relaunch the app after a crash (app installs only).
+    pub restart_on_crash: bool,
 }
 
 impl Default for Macos {
@@ -40,6 +43,7 @@ impl Default for Macos {
             off_screen_peek: 1,
             animation_fps: 120,
             restore_layout: true,
+            restart_on_crash: true,
         }
     }
 }
@@ -56,6 +60,8 @@ pub struct MacosPart {
     pub animation_fps: Option<u32>,
     #[knuffel(child, unwrap(argument))]
     pub restore_layout: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub restart_on_crash: Option<bool>,
 }
 
 impl MergeWith<MacosPart> for Macos {
@@ -66,7 +72,8 @@ impl MergeWith<MacosPart> for Macos {
             hide_corner,
             off_screen_peek,
             animation_fps,
-            restore_layout
+            restore_layout,
+            restart_on_crash
         );
         // An fps of 0 makes no sense; clamp to at least 1.
         self.animation_fps = self.animation_fps.max(1);
@@ -87,6 +94,7 @@ mod tests {
         assert_eq!(config.macos.off_screen_peek, 1);
         assert_eq!(config.macos.animation_fps, 120);
         assert!(config.macos.restore_layout);
+        assert!(config.macos.restart_on_crash);
     }
 
     #[test]
@@ -99,6 +107,7 @@ mod tests {
                 off-screen-peek 3
                 animation-fps 60
                 restore-layout false
+                restart-on-crash false
             }
             "#,
         )
@@ -111,6 +120,7 @@ mod tests {
                 off_screen_peek: 3,
                 animation_fps: 60,
                 restore_layout: false,
+                restart_on_crash: false,
             }
         );
     }

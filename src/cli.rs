@@ -88,6 +88,10 @@ pub enum Sub {
         /// Wait for this process (the daemon) to exit first.
         #[arg(long, hide = true)]
         after_exit: Option<u32>,
+
+        /// Relaunch this app bundle afterwards if the daemon crashed.
+        #[arg(long, hide = true, requires = "after_exit")]
+        restart: Option<PathBuf>,
     },
 }
 
