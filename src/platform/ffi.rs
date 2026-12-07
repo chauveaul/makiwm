@@ -284,6 +284,12 @@ pub struct SkyLight {
     pub get_window_bounds: Option<unsafe extern "C" fn(i32, u32, *mut CGRect) -> i32>,
     pub get_window_level: Option<unsafe extern "C" fn(i32, u32, *mut i32) -> i32>,
     pub get_active_space: Option<unsafe extern "C" fn(i32) -> u64>,
+    /// The Spaces the given windows (a CFArray of CFNumber ids) are on; selector 0x7 = all.
+    /// Returns an owned CFArray of Space ids; windows that are ordered out have none.
+    pub copy_spaces_for_windows: Option<unsafe extern "C" fn(i32, i32, CFArrayRef) -> CFArrayRef>,
+    /// Per display: its Spaces and the one it currently shows. Returns an owned CFArray of
+    /// dictionaries (`"Current Space"` → `"ManagedSpaceID"`).
+    pub copy_managed_display_spaces: Option<unsafe extern "C" fn(i32) -> CFArrayRef>,
     pub copy_managed_display_for_window: Option<unsafe extern "C" fn(i32, u32) -> CFStringRef>,
     pub disable_update: Option<unsafe extern "C" fn(i32) -> i32>,
     pub reenable_update: Option<unsafe extern "C" fn(i32) -> i32>,
@@ -327,6 +333,8 @@ pub fn skylight() -> &'static SkyLight {
             get_window_bounds: sym(handle, c"SLSGetWindowBounds"),
             get_window_level: sym(handle, c"SLSGetWindowLevel"),
             get_active_space: sym(handle, c"SLSGetActiveSpace"),
+            copy_spaces_for_windows: sym(handle, c"SLSCopySpacesForWindows"),
+            copy_managed_display_spaces: sym(handle, c"SLSCopyManagedDisplaySpaces"),
             copy_managed_display_for_window: sym(handle, c"SLSCopyManagedDisplayForWindow"),
             disable_update: sym(handle, c"SLSDisableUpdate"),
             reenable_update: sym(handle, c"SLSReenableUpdate"),

@@ -139,6 +139,7 @@ If you have SIP partially disabled and want true off-screen columns and zero-AX-
 - **Windows stuck off-screen.** makiwm parks windows of other workspaces at a screen corner. If makiwm stops, its watchdog brings them back; run `makiwm rescue` to do it by hand.
 - **A window is missing from the layout or the switcher.** It's probably on another macOS desktop (see Getting started); move it to the current one.
 - **Blank previews in the switcher or Overview.** Grant Screen Recording to makiwm in System Settings → Privacy & Security.
+- **Some windows aren't tiled, or a window's column is empty.** makiwm's workspaces replace macOS desktops (Spaces), and it can only place windows on the desktop you're on. Windows on other desktops are adopted when you switch there, and left alone (not moved) while their desktop isn't shown; the log lists them. For the smoothest experience, keep your windows on one desktop: drag them over in Mission Control.
 - **Keybinds stopped working after an upgrade.** macOS resets Accessibility and Input Monitoring for ad-hoc signed apps; re-enable them, then run `makiwm setup --sign` so the next upgrade keeps them.
 - **makiwm crashed or did something odd.** It logs to `~/Library/Logs/makiwm/makiwm.log` (warnings, errors and every crash with a backtrace, plus a pointer to macOS's crash report if it died outright). For more detail, run it from a terminal with `RUST_LOG=makiwm=debug makiwm`.
 

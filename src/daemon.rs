@@ -381,6 +381,10 @@ struct DaemonState {
     last_vanished_check: Instant,
     /// Managed windows missing from the window server at the last check.
     missing_windows: HashSet<u64>,
+    /// Managed windows that macOS has on another Space (desktop); they aren't moved.
+    other_space_windows: HashSet<u64>,
+    /// Unmanaged windows on other Spaces at the last check, to log only changes.
+    other_space_unmanaged: Vec<CGWindowID>,
     /// Where the layout is saved for the next start (`macos { restore-layout }`).
     layout_path: Option<PathBuf>,
     /// The layout as last saved, to only write when it changed.
@@ -424,6 +428,35 @@ struct DaemonState {
     last_ipc_windows_json: String,
     last_ipc_focused: Option<u64>,
     last_ipc_overview: bool,
+}
+
+fn describe_windows(windows: &[windows::OtherSpaceWindow]) -> String {
+    let mut names: Vec<&str> = windows.iter().map(|w| w.app_name.as_str()).collect();
+    names.dedup();
+    names.join(", ")
+}
+
+/// Tells the user, once per Mac account, that makiwm only tiles the desktop they're on.
+fn notify_other_spaces_once(count: usize) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let marker = PathBuf::from(home).join("Library/Application Support/makiwm/other-spaces-notice");
+    if marker.exists() {
+        return;
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&marker, b"");
+    let script = format!(
+        "display notification \"{count} window(s) are on other desktops. makiwm tiles the desktop \
+         you're on: switch to a desktop to tile its windows, or move them here in Mission \
+         Control.\" with title \"makiwm\""
+    );
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .spawn();
 }
 
 impl DaemonState {
@@ -497,6 +530,8 @@ impl DaemonState {
             last_sa_poll: Instant::now(),
             last_vanished_check: Instant::now(),
             missing_windows: HashSet::new(),
+            other_space_windows: HashSet::new(),
+            other_space_unmanaged: Vec::new(),
             layout_path: session::default_path(),
             saved_layout: None,
             last_layout_save: Instant::now(),
@@ -613,6 +648,7 @@ impl DaemonState {
             }
         }
         self.layout_ready = true;
+        self.check_other_spaces(true);
 
         if let Some(foc_id) = sys_focused {
             if self.wm.layout.has_window(&foc_id) {
@@ -902,6 +938,11 @@ impl DaemonState {
         let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, bool)> = Vec::new();
 
         for p in placements {
+            // macOS has it on another desktop: moving it there would only fight macOS. It's
+            // placed again once that desktop is shown.
+            if self.other_space_windows.contains(&p.id) {
+                continue;
+            }
             let Some((win, _)) = self.wm.layout.find_window_and_output(&p.id) else {
                 continue;
             };
@@ -1247,7 +1288,8 @@ impl DaemonState {
                         added = true;
                     }
                 }
-                if added {
+                let moved = self.check_other_spaces(false);
+                if added || moved {
                     self.commit_and_sync(false);
                 }
             }
@@ -1823,6 +1865,9 @@ impl DaemonState {
             for pid in ready {
                 self.adopt_app_windows(pid);
             }
+            if self.check_other_spaces(false) {
+                self.commit_and_sync(false);
+            }
 
             self.last_vanished_check = Instant::now();
             self.remove_vanished_windows();
@@ -1837,6 +1882,44 @@ impl DaemonState {
         if self.wm.layout.are_animations_ongoing(None) {
             self.commit_and_sync(false);
         }
+    }
+
+    /// Re-reads which windows sit on other macOS Spaces (desktops). Managed ones stop being
+    /// moved until their desktop is shown; unmanaged ones are logged when the list changes, and
+    /// at startup the user is told once ever. Returns whether the managed set changed (windows
+    /// that came back need placing).
+    fn check_other_spaces(&mut self, at_startup: bool) -> bool {
+        let others = windows::windows_on_other_spaces();
+        let (managed, unmanaged): (Vec<_>, Vec<_>) = others
+            .into_iter()
+            .partition(|w| self.wm.layout.has_window(&(w.wid as u64)));
+
+        let managed_ids: HashSet<u64> = managed.iter().map(|w| w.wid as u64).collect();
+        let changed = managed_ids != self.other_space_windows;
+        if changed && !managed.is_empty() {
+            tracing::info!(
+                "not moving {} managed window(s) that macOS has on other desktops: {}",
+                managed.len(),
+                describe_windows(&managed)
+            );
+        }
+        self.other_space_windows = managed_ids;
+
+        let unmanaged_ids: Vec<CGWindowID> = unmanaged.iter().map(|w| w.wid).collect();
+        if unmanaged_ids != self.other_space_unmanaged {
+            if !unmanaged.is_empty() {
+                tracing::info!(
+                    "{} window(s) on other desktops aren't managed until you switch there: {}",
+                    unmanaged.len(),
+                    describe_windows(&unmanaged)
+                );
+            }
+            self.other_space_unmanaged = unmanaged_ids;
+        }
+        if at_startup && !unmanaged.is_empty() {
+            notify_other_spaces_once(unmanaged.len());
+        }
+        changed
     }
 
     fn adopt_app_windows(&mut self, pid: pid_t) {

@@ -209,6 +209,150 @@ pub fn existing_window_ids() -> Option<HashSet<CGWindowID>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+/// A window of a regular app that sits on another macOS Space (desktop): no display shows it,
+/// and makiwm can't place it.
+#[derive(Debug, Clone)]
+pub struct OtherSpaceWindow {
+    pub wid: CGWindowID,
+    pub app_name: String,
+}
+
+/// Finds normal-level windows of regular, visible apps whose Spaces are all ones no display
+/// currently shows. Windows on every Space, minimized windows and ordered-out helper windows
+/// don't count. Empty if SkyLight's Space functions aren't available.
+pub fn windows_on_other_spaces() -> Vec<OtherSpaceWindow> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let Some(current) = current_spaces() else {
+        return Vec::new();
+    };
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID) };
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let list: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let number = |info: &CFDictionary<CFString, CFType>, key: &'static str| -> Option<f64> {
+        info.find(CFString::from_static_string(key))?
+            .downcast::<CFNumber>()?
+            .to_f64()
+    };
+    let bounds_key = CFString::from_static_string("kCGWindowBounds");
+
+    // App name per pid for regular, visible apps; looked up only for candidate windows.
+    let mut apps: HashMap<pid_t, Option<String>> = HashMap::new();
+    let mut out = Vec::new();
+    for info in list.iter() {
+        let (Some(wid), Some(pid), Some(layer)) = (
+            number(&info, "kCGWindowNumber"),
+            number(&info, "kCGWindowOwnerPID"),
+            number(&info, "kCGWindowLayer"),
+        ) else {
+            continue;
+        };
+        let (wid, pid) = (wid as CGWindowID, pid as pid_t);
+        if layer != 0.0 || number(&info, "kCGWindowAlpha") == Some(0.0) {
+            continue;
+        }
+        // Tiny windows are helpers, not something to bring over.
+        let big_enough = info
+            .find(&bounds_key)
+            .and_then(|b| b.downcast::<CFDictionary>())
+            .map(|b| {
+                let b: CFDictionary<CFString, CFType> =
+                    unsafe { CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef()) };
+                number(&b, "Width").unwrap_or(0.0) >= 100.0
+                    && number(&b, "Height").unwrap_or(0.0) >= 100.0
+            })
+            .unwrap_or(false);
+        if !big_enough {
+            continue;
+        }
+        if !is_on_other_space(&window_spaces(wid), &current) {
+            continue;
+        }
+        let app_name = apps.entry(pid).or_insert_with(|| {
+            let app = running_app_for_pid(pid)?;
+            (app.activationPolicy() == NSApplicationActivationPolicy::Regular && !app.isHidden())
+                .then(|| {
+                    app.localizedName()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default()
+                })
+        });
+        if let Some(app_name) = app_name {
+            out.push(OtherSpaceWindow {
+                wid,
+                app_name: app_name.clone(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.app_name.cmp(&b.app_name).then(a.wid.cmp(&b.wid)));
+    out
+}
+
+/// On another Space: it belongs to some Space (ordered-out windows belong to none), and none
+/// of them is shown right now (windows on every Space list the current one too).
+fn is_on_other_space(window_spaces: &[u64], current: &HashSet<u64>) -> bool {
+    !window_spaces.is_empty() && !window_spaces.iter().any(|s| current.contains(s))
+}
+
+/// The Spaces the displays currently show.
+fn current_spaces() -> Option<HashSet<u64>> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let sl = skylight();
+    let (conn, copy) = (sl.main_connection_id?, sl.copy_managed_display_spaces?);
+    let raw = unsafe { copy(conn()) };
+    if raw.is_null() {
+        return None;
+    }
+    let displays: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let current_key = CFString::from_static_string("Current Space");
+    let id_key = CFString::from_static_string("ManagedSpaceID");
+    let ids: HashSet<u64> = displays
+        .iter()
+        .filter_map(|d| {
+            let cur = d.find(&current_key)?.downcast::<CFDictionary>()?;
+            let cur: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(cur.as_concrete_TypeRef()) };
+            cur.find(&id_key)?.downcast::<CFNumber>()?.to_i64()
+        })
+        .map(|id| id as u64)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn window_spaces(wid: CGWindowID) -> Vec<u64> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::TCFType;
+    use core_foundation::number::CFNumber;
+
+    let sl = skylight();
+    let (Some(conn), Some(copy)) = (sl.main_connection_id, sl.copy_spaces_for_windows) else {
+        return Vec::new();
+    };
+    let ids = CFArray::from_CFTypes(&[CFNumber::from(wid as i64)]);
+    // 0x7: every kind of Space.
+    let spaces = unsafe { copy(conn(), 0x7, ids.as_concrete_TypeRef()) };
+    if spaces.is_null() {
+        return Vec::new();
+    }
+    let spaces: CFArray<CFNumber> = unsafe { CFArray::wrap_under_create_rule(spaces) };
+    spaces
+        .iter()
+        .filter_map(|n| n.to_i64())
+        .map(|n| n as u64)
+        .collect()
+}
+
 pub fn inspect_window(
     pid: pid_t,
     app_id: &str,
@@ -739,5 +883,31 @@ mod tests {
         };
         assert!(!on_screen.is_empty());
         assert!(all.len() >= on_screen.len() as usize);
+    }
+
+    /// Lists windows on other Spaces on this machine. Ignored by default: it depends on what's
+    /// open. `cargo test -- --ignored other_spaces --nocapture`
+    #[test]
+    #[ignore]
+    fn lists_windows_on_other_spaces() {
+        // The first call loads SkyLight and warms up the window server connection.
+        windows_on_other_spaces();
+        let started = std::time::Instant::now();
+        let found = windows_on_other_spaces();
+        eprintln!("{} window(s) in {:?}", found.len(), started.elapsed());
+        for w in &found {
+            eprintln!("  {} window {}", w.app_name, w.wid);
+        }
+    }
+
+    #[test]
+    fn other_space_means_no_current_space() {
+        let current: HashSet<u64> = [13].into();
+        assert!(is_on_other_space(&[6], &current));
+        assert!(!is_on_other_space(&[13], &current));
+        // On every Space: lists the current one too.
+        assert!(!is_on_other_space(&[6, 13], &current));
+        // Ordered out: no Space at all.
+        assert!(!is_on_other_space(&[], &current));
     }
 }
