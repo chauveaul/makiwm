@@ -115,7 +115,7 @@ macos {
     hide-corner "bottom-right" // or "bottom-left"
     off-screen-peek 1          // px kept on-screen when SA is not loaded
     animation-fps 120
-    restore-layout true        // put windows back in their columns after a restart
+    restore-layout true        // put windows back after a restart, and when re-docking (per display set)
     restart-on-crash true      // relaunch makiwm.app after a crash (3 tries a minute)
     workspace-switch "auto"    // "animated" / "instant"; auto = animated only with the SA
     menubar true               // show the native menu bar workspace strip & dropdown

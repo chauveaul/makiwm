@@ -422,6 +422,14 @@ impl Overlays {
         false
     }
 
+    /// `output "…" { backdrop-color }` per display name, for the Overview.
+    pub fn set_output_backdrops(
+        &mut self,
+        colors: HashMap<String, niri_config::appearance::Color>,
+    ) {
+        self.overview.set_output_backdrops(colors);
+    }
+
     pub fn hit_test_overview(&self, pt: CGPoint) -> Option<u64> {
         self.overview.hit_test(pt)
     }

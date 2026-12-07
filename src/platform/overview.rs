@@ -62,6 +62,8 @@ pub struct OverviewOverlay {
     mtm: MainThreadMarker,
     open: bool,
     backdrop_color: Color,
+    /// `output "…" { backdrop-color }`, by display name.
+    output_backdrops: HashMap<String, Color>,
     ring_color: Color,
     ring_width: f64,
     corner_radius: f64,
@@ -85,6 +87,7 @@ impl OverviewOverlay {
             mtm,
             open: false,
             backdrop_color,
+            output_backdrops: HashMap::new(),
             ring_color,
             ring_width: ring_width.max(2.0),
             corner_radius: corner_radius.max(4.0),
@@ -109,6 +112,11 @@ impl OverviewOverlay {
         self.corner_radius = corner_radius.max(4.0);
     }
 
+    /// Per-display backdrop colors overriding `overview { backdrop-color }`.
+    pub fn set_output_backdrops(&mut self, colors: HashMap<String, Color>) {
+        self.output_backdrops = colors;
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -118,16 +126,20 @@ impl OverviewOverlay {
         self.capturer.request(window_ids.iter().copied());
         self.ensure_backdrops(displays);
 
-        let bg = CGColor::new_srgb(
-            self.backdrop_color.r as f64,
-            self.backdrop_color.g as f64,
-            self.backdrop_color.b as f64,
-            (self.backdrop_color.a as f64).min(0.92),
-        );
-
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        for bd in self.backdrops.values() {
+        for (name, bd) in &self.backdrops {
+            let color = self
+                .output_backdrops
+                .get(name)
+                .copied()
+                .unwrap_or(self.backdrop_color);
+            let bg = CGColor::new_srgb(
+                color.r as f64,
+                color.g as f64,
+                color.b as f64,
+                (color.a as f64).min(0.92),
+            );
             bd.root_layer.setBackgroundColor(Some(&bg));
             bd.window.orderFrontRegardless();
         }

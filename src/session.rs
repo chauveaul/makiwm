@@ -5,6 +5,10 @@
 //! default widths. The daemon now saves a [`LayoutSnapshot`] whenever the layout changes, and on
 //! startup [`Wm::restore`] moves the freshly adopted windows back to their saved workspaces,
 //! columns and widths using the same layout actions a user would.
+//!
+//! The file keeps one snapshot per display topology (the set of connected displays), so
+//! undocking a laptop doesn't overwrite the docked layout: when the displays change, the daemon
+//! saves the outgoing topology's layout and restores the incoming one's.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,11 +22,38 @@ use serde::{Deserialize, Serialize};
 
 use crate::wm::{WindowInfo, Wm};
 
-/// Bump when the format changes incompatibly; older snapshots are then ignored.
+/// Bump when the snapshot format changes incompatibly; older snapshots are then ignored.
 const FORMAT_VERSION: u32 = 1;
 
-/// Snapshots older than this are ignored: by then the windows have usually moved on.
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Version of the file holding one snapshot per topology. Version 1 files held a bare
+/// snapshot, which still loads.
+const STORE_VERSION: u32 = 2;
+
+/// At most this many topologies are remembered; the least recently saved go first.
+const MAX_TOPOLOGIES: usize = 8;
+
+/// At startup, snapshots older than this are ignored: by then the windows have usually moved
+/// on.
+pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When displays are plugged back in: a docked layout from a few days ago is still the one
+/// to come back to.
+pub const TOPOLOGY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The `layout.json` file: the last snapshot of each display topology.
+#[derive(Debug, Serialize, Deserialize)]
+struct LayoutStore {
+    version: u32,
+    layouts: Vec<LayoutSnapshot>,
+}
+
+/// Identifies a set of connected displays, whatever their order: their sorted names.
+pub fn topology_of<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let mut names: Vec<&str> = names.into_iter().collect();
+    names.sort_unstable();
+    names.dedup();
+    names.join(" + ")
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
@@ -92,6 +123,11 @@ impl LayoutSnapshot {
     pub fn same_layout(&self, other: &Self) -> bool {
         self.outputs == other.outputs && self.focused == other.focused
     }
+
+    /// The display topology this layout was saved on.
+    pub fn topology(&self) -> String {
+        topology_of(self.outputs.iter().map(|o| o.name.as_str()))
+    }
 }
 
 /// Where the snapshot lives: `~/Library/Application Support/makiwm/layout.json`.
@@ -100,35 +136,64 @@ pub fn default_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Application Support/makiwm/layout.json"))
 }
 
-/// Writes the snapshot atomically, so a crash mid-write can't leave a broken file behind.
+/// Saves `snapshot` as its topology's layout, keeping the other topologies' layouts. Writes
+/// atomically, so a crash mid-write can't leave a broken file behind.
 pub fn save(path: &Path, snapshot: &LayoutSnapshot) -> std::io::Result<()> {
+    let topology = snapshot.topology();
+    let mut layouts = read_layouts(path);
+    layouts.retain(|l| l.topology() != topology);
+    layouts.push(snapshot.clone());
+    layouts.sort_by_key(|l| std::cmp::Reverse(l.saved_at));
+    layouts.truncate(MAX_TOPOLOGIES);
+    let store = LayoutStore {
+        version: STORE_VERSION,
+        layouts,
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(snapshot)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&store)?)?;
     std::fs::rename(&tmp, path)
 }
 
-/// Reads a snapshot worth restoring: right format version, not too old, not empty.
-pub fn load(path: &Path) -> Option<LayoutSnapshot> {
-    let data = std::fs::read(path).ok()?;
-    let snapshot: LayoutSnapshot = match serde_json::from_slice(&data) {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::warn!("ignoring saved layout {}: {err}", path.display());
-            return None;
-        }
-    };
+/// Reads the layout saved for `topology` if it's worth restoring: right format version, not
+/// older than `max_age`, not empty.
+pub fn load(path: &Path, topology: &str, max_age: Duration) -> Option<LayoutSnapshot> {
+    let snapshot = read_layouts(path)
+        .into_iter()
+        .find(|l| l.topology() == topology)?;
     if snapshot.version != FORMAT_VERSION || snapshot.is_empty() {
         return None;
     }
     let age = unix_now().saturating_sub(snapshot.saved_at);
-    if age > MAX_AGE.as_secs() {
-        tracing::info!("ignoring saved layout: it is {} h old", age / 3600);
+    if age > max_age.as_secs() {
+        tracing::info!(
+            "ignoring saved layout for {topology}: it is {} h old",
+            age / 3600
+        );
         return None;
     }
     Some(snapshot)
+}
+
+/// Every saved layout in the file; a version 1 file is one layout.
+fn read_layouts(path: &Path) -> Vec<LayoutSnapshot> {
+    let Ok(data) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if let Ok(store) = serde_json::from_slice::<LayoutStore>(&data) {
+        if store.version == STORE_VERSION {
+            return store.layouts;
+        }
+    }
+    match serde_json::from_slice::<LayoutSnapshot>(&data) {
+        Ok(snapshot) => vec![snapshot],
+        Err(err) => {
+            tracing::warn!("ignoring saved layout {}: {err}", path.display());
+            Vec::new()
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -478,16 +543,91 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("makiwm-session-{}", std::process::id()));
         let path = dir.join("layout.json");
         let snapshot = arranged().wm.snapshot();
+        let topology = snapshot.topology();
         save(&path, &snapshot).unwrap();
-        assert_eq!(load(&path), Some(snapshot.clone()));
+        assert_eq!(load(&path, &topology, MAX_AGE), Some(snapshot.clone()));
 
-        let mut old = snapshot;
+        let mut old = snapshot.clone();
         old.saved_at -= MAX_AGE.as_secs() + 60;
         save(&path, &old).unwrap();
-        assert_eq!(load(&path), None);
+        assert_eq!(load(&path, &topology, MAX_AGE), None);
+        // Still good when coming back to the topology after a few days.
+        assert_eq!(load(&path, &topology, TOPOLOGY_MAX_AGE), Some(old));
+
+        // A version 1 file (a bare snapshot) still loads.
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(load(&path, &topology, MAX_AGE), Some(snapshot));
 
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(load(&path), None);
+        assert_eq!(load(&path, &topology, MAX_AGE), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The windows on each output, by output name.
+    fn windows_per_output(h: &Harness) -> Vec<(String, Vec<u64>)> {
+        h.wm.snapshot()
+            .outputs
+            .iter()
+            .map(|o| {
+                let mut ids: Vec<u64> = o
+                    .workspaces
+                    .iter()
+                    .flat_map(|ws| ws.columns.iter().flat_map(|c| &c.windows))
+                    .map(|k| k.id)
+                    .collect();
+                ids.sort_unstable();
+                (o.name.clone(), ids)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn docked_undocked_docked() {
+        let dir = std::env::temp_dir().join(format!("makiwm-topology-{}", std::process::id()));
+        let path = dir.join("layout.json");
+
+        // Docked: 1 and 2 on the laptop (A), 3 and 4 on the external display (B).
+        let mut h = Harness::new("", &["A", "B"]);
+        h.open(1, "term");
+        h.open(2, "web");
+        h.run(Action::FocusMonitorRight);
+        h.open(3, "chat");
+        h.open(4, "mail");
+        let docked = h.wm.snapshot();
+        assert_eq!(docked.topology(), "A + B");
+        assert_eq!(
+            windows_per_output(&h),
+            [("A".into(), vec![1, 2]), ("B".into(), vec![3, 4])]
+        );
+        save(&path, &docked).unwrap();
+
+        // Undocking collapses everything onto A; that is saved under A alone.
+        h.wm.remove_output("B");
+        h.settle();
+        let undocked = h.wm.snapshot();
+        assert_eq!(undocked.topology(), "A");
+        save(&path, &undocked).unwrap();
+
+        // Re-docking: B comes back, and the docked layout (untouched by the undocked save)
+        // puts 3 and 4 back on it.
+        let b = makiwm_layout::Output::new(
+            "B",
+            makiwm_layout::geometry::Rectangle::new((1000, 0).into(), (1000, 800).into()),
+            1.0,
+        );
+        h.wm.add_output(b, None);
+        h.settle();
+        let saved = load(&path, &topology_of(["B", "A"]), TOPOLOGY_MAX_AGE).unwrap();
+        assert_eq!(saved, docked);
+        h.wm.restore(&saved, &h.config, h.now);
+        h.settle();
+        assert_eq!(
+            windows_per_output(&h),
+            [("A".into(), vec![1, 2]), ("B".into(), vec![3, 4])]
+        );
+
+        // The undocked layout is still there for next time.
+        assert_eq!(load(&path, "A", MAX_AGE), Some(undocked));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

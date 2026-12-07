@@ -71,6 +71,10 @@ struct DaemonState {
     saved_layout: Option<LayoutSnapshot>,
     last_layout_save: Instant,
     layout_ready: bool,
+    /// After the connected displays changed: when to restore the new topology's saved layout.
+    /// Saving waits until then, so the layout macOS collapsed onto the remaining displays
+    /// doesn't overwrite it.
+    topology_restore_at: Option<Instant>,
     ax_ready: bool,
     ipc_server: Option<IpcServer>,
     ipc_events: IpcEventTracker,
@@ -126,6 +130,7 @@ impl DaemonState {
             saved_layout: None,
             last_layout_save: Instant::now(),
             layout_ready: false,
+            topology_restore_at: None,
             ax_ready: ax::is_trusted(false),
             ipc_server: None,
             ipc_events: IpcEventTracker::default(),
@@ -140,15 +145,58 @@ impl DaemonState {
 
         state.sync_displays(mtm);
         state.wm.ensure_named_workspaces(&state.config);
+        state.focus_output_at_startup();
         if state.ax_ready {
             state.discover_initial_windows();
         }
         state
     }
 
+    /// The connected displays, for keying saved layouts.
+    fn topology(&self) -> String {
+        session::topology_of(self.displays.keys().map(String::as_str))
+    }
+
+    /// Hands `output "…" { backdrop-color }` to the Overview, per connected display.
+    fn apply_output_backdrops(&mut self) {
+        let colors = self
+            .displays
+            .values()
+            .filter_map(|d| {
+                let color = self.config.outputs.find(&output_name(d))?.backdrop_color?;
+                Some((d.name.clone(), color))
+            })
+            .collect();
+        if let Some(ref mut overlays) = self.overlays {
+            overlays.set_output_backdrops(colors);
+        }
+    }
+
+    /// `output "…" { focus-at-startup; }`: start on that display instead of the main one.
+    fn focus_output_at_startup(&mut self) {
+        let target = self.displays.values().find(|d| {
+            self.config
+                .outputs
+                .find(&output_name(d))
+                .is_some_and(|o| o.focus_at_startup)
+        });
+        if let Some(out) = target.and_then(|d| self.wm.outputs.get(&d.name)) {
+            tracing::info!("focusing {:?} at startup (focus-at-startup)", out.name());
+            self.wm.layout.focus_output(&out.clone());
+        }
+    }
+
     fn sync_displays(&mut self, mtm: MainThreadMarker) {
         let current = displays::displays(mtm);
         let current_names: HashSet<String> = current.iter().map(|d| d.name.clone()).collect();
+        let topology_before = self.topology();
+        if self.layout_ready
+            && self.topology_restore_at.is_none()
+            && session::topology_of(current_names.iter().map(String::as_str)) != topology_before
+        {
+            // Keep the outgoing topology's layout before its outputs (and their windows) go.
+            self.save_layout_now();
+        }
 
         let stale: Vec<String> = self
             .displays
@@ -193,20 +241,25 @@ impl DaemonState {
                 );
                 let out = Output::new(disp.name.clone(), geo, disp.scale);
                 out.set_working_area(work);
-                let out_name = OutputName {
-                    connector: disp.name.clone(),
-                    make: Some("Apple".to_string()),
-                    model: Some(disp.name.clone()),
-                    serial: Some(disp.id.to_string()),
-                };
                 let layout_override = self
                     .config
                     .outputs
-                    .find(&out_name)
+                    .find(&output_name(&disp))
                     .and_then(|o| o.layout.clone());
                 self.wm.add_output(out, layout_override);
                 self.displays.insert(disp.name.clone(), disp);
             }
+        }
+
+        self.apply_output_backdrops();
+        if self.layout_ready && self.topology() != topology_before {
+            tracing::info!(
+                "displays changed from {topology_before:?} to {:?}",
+                self.topology()
+            );
+            // Let macOS finish moving windows between displays before restoring.
+            self.topology_restore_at = Some(Instant::now() + TOPOLOGY_SETTLE);
+            self.saved_layout = None;
         }
     }
 
@@ -222,7 +275,12 @@ impl DaemonState {
         }
 
         if self.config.macos.restore_layout {
-            if let Some(snapshot) = self.layout_path.as_deref().and_then(session::load) {
+            let topology = self.topology();
+            if let Some(snapshot) = self
+                .layout_path
+                .as_deref()
+                .and_then(|p| session::load(p, &topology, session::MAX_AGE))
+            {
                 let placed = self.wm.restore(&snapshot, &self.config, Instant::now());
                 tracing::info!("restored the saved layout ({placed} window(s) put back)");
                 self.saved_layout = Some(snapshot);
@@ -962,6 +1020,7 @@ impl DaemonState {
         }
         self.config = cfg;
         self.wm.ensure_named_workspaces(&self.config);
+        self.apply_output_backdrops();
         let cfg_ref = &self.config;
         self.wm.layout.with_windows_mut(|w, _| {
             w.recompute_rules(cfg_ref, false);
@@ -1137,6 +1196,13 @@ impl DaemonState {
             self.follow_system_focus();
         }
 
+        if self
+            .topology_restore_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.topology_restore_at = None;
+            self.restore_topology_layout();
+        }
         if self.layout_ready && self.last_layout_save.elapsed() >= Duration::from_secs(2) {
             self.last_layout_save = Instant::now();
             self.save_layout();
@@ -1237,8 +1303,35 @@ impl DaemonState {
         self.commit_and_sync(false);
     }
 
+    /// Puts windows back where they were the last time these displays were connected.
+    fn restore_topology_layout(&mut self) {
+        if !self.config.macos.restore_layout {
+            return;
+        }
+        let topology = self.topology();
+        let Some(snapshot) = self
+            .layout_path
+            .as_deref()
+            .and_then(|p| session::load(p, &topology, session::TOPOLOGY_MAX_AGE))
+        else {
+            return;
+        };
+        let placed = self.wm.restore(&snapshot, &self.config, Instant::now());
+        tracing::info!("restored the layout for {topology:?} ({placed} window(s) put back)");
+        self.saved_layout = Some(snapshot);
+        self.commit_and_sync(true);
+    }
+
     fn save_layout(&mut self) {
-        if !self.config.macos.restore_layout || self.wm.layout.are_animations_ongoing(None) {
+        if self.topology_restore_at.is_some() || self.wm.layout.are_animations_ongoing(None) {
+            return;
+        }
+        self.save_layout_now();
+    }
+
+    /// Saves the layout now, even mid-animation.
+    fn save_layout_now(&mut self) {
+        if !self.config.macos.restore_layout {
             return;
         }
         let Some(path) = self.layout_path.clone() else {
@@ -1535,5 +1628,18 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
 fn log_config_warnings(config: &Config) {
     for warning in crate::compat::config_warnings(config) {
         tracing::warn!("config: {warning}");
+    }
+}
+
+/// How long after the displays change to restore the new topology's layout.
+const TOPOLOGY_SETTLE: Duration = Duration::from_millis(1500);
+
+/// How a display is matched against `output "…" { }` sections.
+fn output_name(disp: &Display) -> OutputName {
+    OutputName {
+        connector: disp.name.clone(),
+        make: Some("Apple".to_string()),
+        model: Some(disp.name.clone()),
+        serial: Some(disp.id.to_string()),
     }
 }
