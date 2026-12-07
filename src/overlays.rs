@@ -1,0 +1,428 @@
+//! Coordinates all macOS visual overlays (focus ring / borders / insert hint, tab indicators,
+//! Overview, recent-windows switcher, hotkey overlay, menu bar strip, and status banners).
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use makiwm_layout::geometry::Size;
+use makiwm_layout::{LayoutElement, WindowPlacement};
+use niri_config::{Config, MruScope};
+use niri_ipc::Workspace as IpcWorkspace;
+use objc2::MainThreadMarker;
+
+use crate::mac_window::MacWindow;
+use crate::mru::Switcher;
+use crate::platform::banner::{self, Banner, BannerKind};
+use crate::platform::displays::Display;
+use crate::platform::ffi::{CGPoint, CGRect};
+use crate::platform::focus_ring::{DecoratedWindow, DecorationsOverlay, DecorationsStyle};
+use crate::platform::hotkey_overlay::HotkeyOverlay;
+use crate::platform::menubar::MenuBarIndicator;
+use crate::platform::overview::OverviewOverlay;
+use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
+use crate::platform::tab_indicator::{TabIndicatorOverlay, TabIndicatorStyle};
+use crate::wm::Wm;
+
+/// Shared booleans read by `CGEventTap` to route mouse/key input while modal overlays are open.
+#[derive(Clone)]
+pub struct OverlayFlags {
+    pub overview_open: Rc<Cell<bool>>,
+    pub switcher_open: Rc<Cell<bool>>,
+    pub hotkey_overlay_open: Rc<Cell<bool>>,
+}
+
+impl OverlayFlags {
+    pub fn new() -> Self {
+        Self {
+            overview_open: Rc::new(Cell::new(false)),
+            switcher_open: Rc::new(Cell::new(false)),
+            hotkey_overlay_open: Rc::new(Cell::new(false)),
+        }
+    }
+}
+
+/// Result of syncing the per-frame visual overlays (Overview / decorations / tab indicators).
+pub struct FrameSync {
+    pub overview_open: bool,
+    pub just_closed_overview: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SwitcherDrawn {
+    ids: Vec<u64>,
+    selected: Option<u64>,
+    label: String,
+}
+
+pub struct Overlays {
+    flags: OverlayFlags,
+    decorations: DecorationsOverlay,
+    tab_indicator: TabIndicatorOverlay,
+    overview: OverviewOverlay,
+    menubar: MenuBarIndicator,
+    switcher: SwitcherOverlay,
+    switcher_drawn: Option<SwitcherDrawn>,
+    hotkey: HotkeyOverlay,
+    banner: Banner,
+    config_error_shown: bool,
+}
+
+impl Overlays {
+    pub fn new(mtm: MainThreadMarker, config: &Config, flags: OverlayFlags) -> Self {
+        let corner_radius = resolve_corner_radius(config);
+        let ring_color = config
+            .layout
+            .focus_ring
+            .active_gradient
+            .map(|g| g.from)
+            .unwrap_or(config.layout.focus_ring.active_color);
+        Self {
+            flags,
+            decorations: DecorationsOverlay::new(
+                mtm,
+                DecorationsStyle {
+                    focus_ring: config.layout.focus_ring,
+                    border: config.layout.border,
+                    insert_hint: config.layout.insert_hint,
+                    corner_radius,
+                },
+            ),
+            tab_indicator: TabIndicatorOverlay::new(mtm),
+            overview: OverviewOverlay::new(
+                mtm,
+                config.overview.backdrop_color,
+                ring_color,
+                config.layout.focus_ring.width,
+                corner_radius,
+            ),
+            menubar: MenuBarIndicator::new(mtm),
+            switcher: SwitcherOverlay::new(mtm),
+            switcher_drawn: None,
+            hotkey: HotkeyOverlay::new(mtm),
+            banner: Banner::new(mtm),
+            config_error_shown: false,
+        }
+    }
+
+    pub fn apply_config(&mut self, cfg: &Config) {
+        self.hotkey.hide();
+        self.switcher_drawn = None;
+        let corner_radius = resolve_corner_radius(cfg);
+        self.decorations.update_config(DecorationsStyle {
+            focus_ring: cfg.layout.focus_ring,
+            border: cfg.layout.border,
+            insert_hint: cfg.layout.insert_hint,
+            corner_radius,
+        });
+        let ring_color = cfg
+            .layout
+            .focus_ring
+            .active_gradient
+            .map(|g| g.from)
+            .unwrap_or(cfg.layout.focus_ring.active_color);
+        self.overview.update_style(
+            cfg.overview.backdrop_color,
+            ring_color,
+            cfg.layout.focus_ring.width,
+            corner_radius,
+        );
+    }
+
+    /// Shows, redraws, or hides the switcher and hotkey overlays and keeps `flags` current.
+    pub fn sync_interactive(
+        &mut self,
+        wm: &Wm<MacWindow>,
+        displays: &HashMap<String, Display>,
+        config: &Config,
+        event_tap_active: bool,
+    ) {
+        self.flags.hotkey_overlay_open.set(wm.hotkey_overlay_open);
+
+        let active_display = wm
+            .layout
+            .active_output()
+            .and_then(|o| displays.get(&o.name()))
+            .cloned();
+
+        // Without the event tap no key press could close the hotkey overlay, so it waits until
+        // the tap is attached (Input Monitoring granted).
+        let open = wm.hotkey_overlay_open && event_tap_active;
+        match (&active_display, open, self.hotkey.is_visible()) {
+            (Some(display), true, false) => {
+                let output = &display.name;
+                tracing::debug!("showing hotkey overlay on {output}");
+                self.hotkey.show(display, &crate::hotkeys::rows(config));
+            }
+            (_, false, true) => {
+                tracing::debug!("hiding hotkey overlay");
+                self.hotkey.hide();
+            }
+            _ => {}
+        }
+
+        let wanted = wm
+            .switcher
+            .as_ref()
+            .filter(|sw| Instant::now() >= sw.show_at)
+            .map(|sw| SwitcherDrawn {
+                ids: sw.visible().map(|e| e.id).collect(),
+                selected: sw.current(),
+                label: switcher_label(sw),
+            });
+        if wanted == self.switcher_drawn {
+            self.flags.switcher_open.set(self.switcher_drawn.is_some());
+            return;
+        }
+        match (&wanted, wm.switcher.as_ref()) {
+            (Some(drawn), Some(sw)) => {
+                let display = displays.get(&sw.output).cloned().or(active_display);
+                let Some(display) = display else { return };
+                let cards: Vec<SwitcherCard> = sw
+                    .visible()
+                    .map(|e| {
+                        let (pid, size) = wm
+                            .layout
+                            .find_window_and_output(&e.id)
+                            .map(|(w, _)| (w.pid, w.size()))
+                            .unwrap_or_else(|| (0, Size::from((800, 600))));
+                        SwitcherCard {
+                            id: e.id,
+                            pid,
+                            title: e.title.clone(),
+                            app_id: e.app_id.clone(),
+                            width: size.w as f64,
+                            height: size.h as f64,
+                        }
+                    })
+                    .collect();
+                let rw = &config.recent_windows;
+                let style = SwitcherStyle {
+                    highlight_color: rw.highlight.active_color,
+                    highlight_padding: rw.highlight.padding,
+                    highlight_radius: rw.highlight.corner_radius,
+                    max_height: rw.previews.max_height,
+                    max_scale: rw.previews.max_scale,
+                };
+                self.switcher
+                    .show(&display, &cards, drawn.selected, &drawn.label, style);
+            }
+            _ => self.switcher.hide(),
+        }
+        self.flags.switcher_open.set(wanted.is_some());
+        self.switcher_drawn = wanted;
+    }
+
+    /// Syncs Overview (or normal decorations + tab indicators when Overview is closed).
+    pub fn sync_frame(
+        &mut self,
+        wm: &Wm<MacWindow>,
+        displays: &HashMap<String, Display>,
+        placements: &[WindowPlacement<u64>],
+        other_space_windows: &HashSet<u64>,
+        native_fullscreen: bool,
+        config: &Config,
+    ) -> FrameSync {
+        let overview_open = wm.layout.is_overview_open();
+        self.flags.overview_open.set(overview_open);
+
+        if overview_open {
+            self.decorations.hide();
+            self.tab_indicator.hide();
+            let display_list: Vec<Display> = displays.values().cloned().collect();
+            if !self.overview.is_open() {
+                let mut ids = Vec::new();
+                wm.layout.with_windows(|w, _, _, _| ids.push(w.id));
+                self.overview.open(&display_list, &ids);
+            }
+            self.overview.sync(&display_list, placements);
+            return FrameSync {
+                overview_open: true,
+                just_closed_overview: false,
+            };
+        }
+
+        let just_closed_overview = self.overview.is_open();
+        if just_closed_overview {
+            self.overview.close();
+        }
+
+        self.update_decorations_and_tabs(
+            wm,
+            displays,
+            placements,
+            other_space_windows,
+            native_fullscreen,
+            config,
+        );
+
+        FrameSync {
+            overview_open: false,
+            just_closed_overview,
+        }
+    }
+
+    pub fn update_decorations_and_tabs(
+        &mut self,
+        wm: &Wm<MacWindow>,
+        displays: &HashMap<String, Display>,
+        placements: &[WindowPlacement<u64>],
+        other_space_windows: &HashSet<u64>,
+        native_fullscreen: bool,
+        config: &Config,
+    ) {
+        if native_fullscreen {
+            self.decorations.hide();
+            self.tab_indicator.hide();
+            return;
+        }
+        let windows: Vec<DecoratedWindow> = placements
+            .iter()
+            .filter(|p| p.visible && !other_space_windows.contains(&p.id))
+            .map(|p| DecoratedWindow {
+                id: p.id,
+                output_name: p.output_name.clone(),
+                rect: CGRect::new(
+                    p.rect.loc.x,
+                    p.rect.loc.y,
+                    p.rect.size.w.max(1.0),
+                    p.rect.size.h.max(1.0),
+                ),
+                is_active: p.is_active,
+                is_floating: p.is_floating,
+                is_fullscreen: p.is_fullscreen,
+                is_urgent: wm.is_urgent(p.id),
+            })
+            .collect();
+        let insert_hint = wm.layout.insert_hint_placement();
+        self.decorations
+            .update(displays, &windows, insert_hint.as_ref());
+
+        let tabs = wm.layout.tab_indicator_placements();
+        let style = TabIndicatorStyle::from_layout(&config.layout);
+        self.tab_indicator.update(displays, &tabs, style);
+    }
+
+    pub fn update_menubar(
+        &mut self,
+        workspaces: &[IpcWorkspace],
+        perms_ok: bool,
+        overview_open: bool,
+    ) {
+        self.menubar.update(workspaces, perms_ok, overview_open);
+    }
+
+    pub fn show_banner(
+        &mut self,
+        wm: &Wm<MacWindow>,
+        displays: &HashMap<String, Display>,
+        kind: BannerKind,
+        title: &str,
+        detail: Option<&str>,
+        secs: u64,
+    ) {
+        let display = wm
+            .layout
+            .active_output()
+            .and_then(|o| displays.get(&o.name()))
+            .or_else(|| displays.values().next());
+        if let Some(display) = display {
+            self.banner
+                .show(display, kind, title, detail, Duration::from_secs(secs));
+        }
+    }
+
+    pub fn show_config_error(
+        &mut self,
+        wm: &Wm<MacWindow>,
+        displays: &HashMap<String, Display>,
+        config: &Config,
+        err: &anyhow::Error,
+    ) {
+        if config.config_notification.disable_failed {
+            return;
+        }
+        let detail = banner::config_error_summary(&format!("{err:?}"));
+        self.show_banner(
+            wm,
+            displays,
+            BannerKind::Error,
+            "Failed to load the config file; keeping the previous one",
+            Some(&detail),
+            10,
+        );
+        self.config_error_shown = true;
+    }
+
+    pub fn show_config_reloaded(
+        &mut self,
+        wm: &Wm<MacWindow>,
+        displays: &HashMap<String, Display>,
+        old_cfg: &Config,
+        new_cfg: &Config,
+    ) {
+        let ignored = crate::compat::config_warnings(new_cfg).len();
+        let ignored_before = crate::compat::config_warnings(old_cfg).len();
+        if ignored > ignored_before {
+            let title = format!(
+                "Config reloaded; {ignored} setting(s) don't work on macOS and are ignored"
+            );
+            let detail = crate::logging::log_file().map(|p| format!("Details in {}", p.display()));
+            self.show_banner(wm, displays, BannerKind::Info, &title, detail.as_deref(), 5);
+        } else if self.config_error_shown {
+            self.show_banner(wm, displays, BannerKind::Info, "Config reloaded", None, 2);
+        }
+        self.config_error_shown = false;
+    }
+
+    /// Advances banner timeout and drains background thumbnail captures.
+    /// Returns `true` if newly arrived switcher thumbnails require a switcher redraw.
+    pub fn tick(&mut self, overview_open: bool) -> bool {
+        self.banner.tick();
+        if overview_open && self.overview.is_open() {
+            self.overview.poll_thumbnails();
+        }
+        if self.switcher_drawn.is_some() && self.switcher.poll_thumbnails() {
+            self.switcher_drawn = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn hit_test_overview(&self, pt: CGPoint) -> Option<u64> {
+        self.overview.hit_test(pt)
+    }
+
+    pub fn hit_test_switcher(&self, pt: CGPoint) -> Option<u64> {
+        self.switcher.hit_test(pt)
+    }
+}
+
+/// The line above the switcher naming its scope and the keys that change it.
+fn switcher_label(switcher: &Switcher) -> String {
+    let scope = match switcher.scope() {
+        MruScope::All => "All windows",
+        MruScope::Workspace => "This workspace",
+        MruScope::Output => "This display",
+    };
+    let head = match switcher.app_id_filter() {
+        Some(app) => format!("{scope} · {app}"),
+        None => scope.to_string(),
+    };
+    format!("{head}   ·   A all · W workspace · O display · Esc cancel")
+}
+
+/// Extracts the default corner radius from global `window-rule { geometry-corner-radius ... }`
+/// rules (ones with no `match` clauses) so overlays match the user's configured style.
+fn resolve_corner_radius(config: &Config) -> f64 {
+    let mut radius = 10.0_f64;
+    for rule in &config.window_rules {
+        if rule.matches.is_empty() && rule.excludes.is_empty() {
+            if let Some(cr) = rule.geometry_corner_radius {
+                radius = cr.top_left as f64;
+            }
+        }
+    }
+    radius
+}

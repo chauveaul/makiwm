@@ -792,6 +792,78 @@ impl Drop for WindowWatcher {
     }
 }
 
+/// Tracks windows sitting on other macOS Spaces (desktops) so the daemon stops moving managed
+/// ones until their desktop is shown and logs/notifies about unmanaged ones once.
+#[derive(Default)]
+pub struct OtherSpacesTracker {
+    pub managed: HashSet<u64>,
+    unmanaged: Vec<CGWindowID>,
+}
+
+impl OtherSpacesTracker {
+    pub fn refresh(&mut self, is_managed: impl Fn(u64) -> bool, at_startup: bool) -> bool {
+        let others = windows_on_other_spaces();
+        let (managed, unmanaged): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|w| is_managed(w.wid as u64));
+
+        let managed_ids: HashSet<u64> = managed.iter().map(|w| w.wid as u64).collect();
+        let changed = managed_ids != self.managed;
+        if changed && !managed.is_empty() {
+            tracing::info!(
+                "not moving {} managed window(s) that macOS has on other desktops: {}",
+                managed.len(),
+                describe_other_space_windows(&managed)
+            );
+        }
+        self.managed = managed_ids;
+
+        let unmanaged_ids: Vec<CGWindowID> = unmanaged.iter().map(|w| w.wid).collect();
+        if unmanaged_ids != self.unmanaged {
+            if !unmanaged.is_empty() {
+                tracing::info!(
+                    "{} window(s) on other desktops aren't managed until you switch there: {}",
+                    unmanaged.len(),
+                    describe_other_space_windows(&unmanaged)
+                );
+            }
+            self.unmanaged = unmanaged_ids;
+        }
+        if at_startup && !unmanaged.is_empty() {
+            notify_other_spaces_once(unmanaged.len());
+        }
+        changed
+    }
+}
+
+fn describe_other_space_windows(windows: &[OtherSpaceWindow]) -> String {
+    let mut names: Vec<&str> = windows.iter().map(|w| w.app_name.as_str()).collect();
+    names.dedup();
+    names.join(", ")
+}
+
+fn notify_other_spaces_once(count: usize) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let marker = std::path::PathBuf::from(home)
+        .join("Library/Application Support/makiwm/other-spaces-notice");
+    if marker.exists() {
+        return;
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&marker, b"");
+    let script = format!(
+        "display notification \"{count} window(s) are on other desktops. makiwm tiles the desktop \
+         you're on: switch to a desktop to tile its windows, or move them here in Mission \
+         Control.\" with title \"makiwm\""
+    );
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .spawn();
+}
+
 fn pid_from_workspace_notification(notif: &NSNotification) -> Option<pid_t> {
     let info = notif.userInfo()?;
     let key = unsafe { NSWorkspaceApplicationKey };

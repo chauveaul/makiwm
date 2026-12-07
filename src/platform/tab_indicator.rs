@@ -225,7 +225,10 @@ mod tests {
             "##,
         );
         let style = TabIndicatorStyle::from_layout(&cfg);
-        assert_eq!(style.active, cfg.tab_indicator.active_gradient.unwrap().from);
+        assert_eq!(
+            style.active,
+            cfg.tab_indicator.active_gradient.unwrap().from
+        );
         assert_eq!(style.inactive, cfg.focus_ring.inactive_color);
         assert_eq!(style.corner_radius, 3.0);
     }

@@ -9,19 +9,130 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use makiwm_layout::geometry::{Logical, Point, Rectangle, Size};
 use makiwm_layout::{
-    ActivateWindow, Clock, Layout, LayoutElement, Output, ScrollDirection, WorkspaceId,
+    ActivateWindow, AddWindowTarget, Clock, Layout, LayoutElement, Output, ResizeEdge,
+    ResolvedWindowRules, ScrollDirection, WindowPlacement, WorkspaceId,
 };
 use niri_config::binds::Action;
-use niri_config::{Config, MruDirection, MruFilter, MruScope, WorkspaceReference};
+use niri_config::window_rule::Match;
+use niri_config::{Config, MruDirection, MruFilter, MruScope, PresetSize, WorkspaceReference};
 
 use crate::mru::{sort_by_recency, FocusHistory, Switcher, SwitcherEntry};
+use crate::platform::gestures::GestureEvent;
+
+/// Inputs to `compute_window_rules`, free of macOS types so rules can be unit-tested.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowRuleInput<'a> {
+    pub app_id: &'a str,
+    pub title: &'a str,
+    pub is_active: bool,
+    pub is_active_in_column: bool,
+    pub is_floating: bool,
+    pub is_urgent: bool,
+    pub is_at_startup: bool,
+}
+
+/// Evaluates `config.window_rules` against `input`.
+pub fn compute_window_rules(config: &Config, input: WindowRuleInput<'_>) -> ResolvedWindowRules {
+    ResolvedWindowRules::compute(&config.window_rules, input.is_at_startup, |m: &Match| {
+        if let Some(ref re) = m.app_id {
+            if !re.0.is_match(input.app_id) {
+                return false;
+            }
+        }
+        if let Some(ref re) = m.title {
+            if !re.0.is_match(input.title) {
+                return false;
+            }
+        }
+        if let Some(v) = m.is_active {
+            if v != input.is_active {
+                return false;
+            }
+        }
+        if let Some(v) = m.is_focused {
+            if v != input.is_active {
+                return false;
+            }
+        }
+        if let Some(v) = m.is_active_in_column {
+            if v != input.is_active_in_column {
+                return false;
+            }
+        }
+        if let Some(v) = m.is_floating {
+            if v != input.is_floating {
+                return false;
+            }
+        }
+        if let Some(v) = m.is_urgent {
+            if v != input.is_urgent {
+                return false;
+            }
+        }
+        true
+    })
+}
 
 /// What the core needs to know about a window beyond its layout.
 pub trait WindowInfo {
     fn app_id(&self) -> Option<&str>;
     fn title(&self) -> &str;
+    fn pid(&self) -> Option<i32> {
+        None
+    }
+    fn is_floating(&self) -> bool {
+        false
+    }
     fn set_urgent(&mut self, _urgent: bool) {}
+    fn set_initial_size(&mut self, _size: Size<i32, Logical>) {}
+}
+
+/// Active Mod+Drag interactive move or resize state.
+#[derive(Debug, Clone, Copy)]
+pub enum ActiveDrag {
+    Move {
+        window_id: u64,
+        start_x: f64,
+        start_y: f64,
+    },
+    Resize {
+        window_id: u64,
+        start_x: f64,
+        start_y: f64,
+    },
+}
+
+/// Finds the topmost visible window placement containing `(x, y)`.
+pub fn hit_placement(
+    placements: &[WindowPlacement<u64>],
+    x: f64,
+    y: f64,
+) -> Option<&WindowPlacement<u64>> {
+    placements.iter().rev().find(|p| {
+        p.visible
+            && x >= p.rect.loc.x
+            && x <= p.rect.loc.x + p.rect.size.w
+            && y >= p.rect.loc.y
+            && y <= p.rect.loc.y + p.rect.size.h
+    })
+}
+
+/// Picks which horizontal and vertical edges of `rect` a pointer at `(x, y)` should resize.
+pub fn resize_edges_for_point(rect: Rectangle<f64, Logical>, x: f64, y: f64) -> ResizeEdge {
+    let mut edges = ResizeEdge::empty();
+    edges |= if x < rect.loc.x + rect.size.w * 0.5 {
+        ResizeEdge::LEFT
+    } else {
+        ResizeEdge::RIGHT
+    };
+    edges |= if y < rect.loc.y + rect.size.h * 0.5 {
+        ResizeEdge::TOP
+    } else {
+        ResizeEdge::BOTTOM
+    };
+    edges
 }
 
 pub struct Wm<W: LayoutElement<Id = u64>> {
@@ -37,6 +148,7 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
     /// Scope the switcher had when it last closed; it reopens with it.
     last_switcher_scope: MruScope,
     pub hotkey_overlay_open: bool,
+    pub active_drag: Option<ActiveDrag>,
 }
 
 impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
@@ -67,6 +179,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             switcher: None,
             last_switcher_scope: MruScope::All,
             hotkey_overlay_open: !config.hotkey_overlay.skip_at_startup,
+            active_drag: None,
         }
     }
 
@@ -84,6 +197,258 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         if let Some(out) = self.outputs.remove(name) {
             self.layout.remove_output(&out);
         }
+    }
+
+    pub fn ensure_named_workspaces(&mut self, config: &Config) {
+        for ws_cfg in &config.workspaces {
+            self.layout.ensure_named_workspace(ws_cfg);
+        }
+    }
+
+    /// Adopts a newly discovered window into the layout according to its resolved `window-rule`s:
+    /// `open-on-workspace`, `open-on-output`, `open-floating` (defaulting to `is_dialog`),
+    /// `open-maximized`, `open-maximized-to-edges`, `open-fullscreen`, `default-column-width`,
+    /// `default-window-height`, and `open-focused`.
+    ///
+    /// Returns `false` if a window with the same id is already in the layout.
+    pub fn adopt_window(&mut self, mut win: W, is_dialog: bool, is_at_startup: bool) -> bool {
+        let id = *win.id();
+        if self.layout.has_window(&id) {
+            return false;
+        }
+        let rules = win.rules().clone();
+
+        let is_floating = rules.open_floating.unwrap_or(is_dialog);
+        let full_width = rules.open_maximized.unwrap_or(false);
+        let open_fullscreen = rules.open_fullscreen.unwrap_or(false);
+        let open_maximized_to_edges = rules.open_maximized_to_edges.unwrap_or(false);
+
+        let target_ws_id = rules
+            .open_on_workspace
+            .as_deref()
+            .and_then(|name| self.layout.find_workspace_by_name(name))
+            .map(|(_, ws)| ws.id());
+        let target_out = rules
+            .open_on_output
+            .iter()
+            .find_map(|name| self.outputs.get(name).cloned());
+
+        let target_ws = target_ws_id
+            .and_then(|ws_id| self.layout.find_workspace_by_id(ws_id).map(|(_, ws)| ws))
+            .or_else(|| {
+                target_out
+                    .as_ref()
+                    .and_then(|o| self.layout.monitor_for_output(o))
+                    .map(|m| m.active_workspace_ref())
+            })
+            .or_else(|| self.layout.active_workspace());
+
+        let default_width =
+            target_ws.and_then(|ws| ws.resolve_default_width(rules.default_width, is_floating));
+        let default_height =
+            target_ws.and_then(|ws| ws.resolve_default_height(rules.default_height, is_floating));
+
+        // Pre-size the window to its initial configured size before adding it, matching upstream
+        // niri so a wide remembered macOS size doesn't scroll existing columns off-screen.
+        if let Some(ws) = target_ws {
+            let eff_width = if full_width {
+                Some(PresetSize::Proportion(1.0))
+            } else {
+                default_width
+            };
+            let configured = ws.new_window_size(
+                eff_width,
+                default_height,
+                is_floating,
+                &rules,
+                (win.min_size(), win.max_size()),
+            );
+            let mut sz = win.size();
+            if configured.w > 0 {
+                sz.w = configured.w;
+            }
+            if configured.h > 0 {
+                sz.h = configured.h;
+            }
+            win.set_initial_size(sz);
+        }
+
+        let target = if let Some(ws_id) = target_ws_id {
+            AddWindowTarget::Workspace(ws_id)
+        } else if let Some(ref out) = target_out {
+            AddWindowTarget::Output(out)
+        } else {
+            AddWindowTarget::Auto
+        };
+
+        let ws_has_windows = target_ws.is_some_and(|ws| ws.has_windows());
+        let activate = match rules.open_focused {
+            Some(true) => ActivateWindow::Yes,
+            Some(false) => ActivateWindow::No,
+            None => {
+                if is_at_startup && ws_has_windows {
+                    ActivateWindow::No
+                } else {
+                    ActivateWindow::Smart
+                }
+            }
+        };
+
+        self.layout.add_window(
+            win,
+            target,
+            default_width,
+            default_height,
+            full_width,
+            is_floating,
+            activate,
+        );
+
+        if open_fullscreen {
+            self.layout.set_fullscreen(&id, true);
+        } else if open_maximized_to_edges {
+            self.layout.set_maximized(&id, true);
+        }
+        true
+    }
+
+    /// Applies one trackpad gesture event to the layout. Returns whether OS focus should sync.
+    pub fn apply_gesture(&mut self, ev: GestureEvent) -> bool {
+        match ev {
+            GestureEvent::ViewOffsetBegin => {
+                if let Some(out) = self.layout.active_output().cloned() {
+                    self.layout.view_offset_gesture_begin(&out, None, true);
+                }
+                false
+            }
+            GestureEvent::ViewOffsetUpdate { delta_x, timestamp } => {
+                self.layout
+                    .view_offset_gesture_update(delta_x, timestamp, true);
+                false
+            }
+            GestureEvent::ViewOffsetEnd => {
+                self.layout.view_offset_gesture_end(Some(true));
+                true
+            }
+            GestureEvent::WorkspaceBegin => {
+                if let Some(out) = self.layout.active_output().cloned() {
+                    self.layout.workspace_switch_gesture_begin(&out, true);
+                }
+                false
+            }
+            GestureEvent::WorkspaceUpdate { delta_y, timestamp } => {
+                self.layout
+                    .workspace_switch_gesture_update(delta_y, timestamp, true);
+                false
+            }
+            GestureEvent::WorkspaceEnd => {
+                self.layout.workspace_switch_gesture_end(Some(true));
+                true
+            }
+            GestureEvent::ToggleOverview => {
+                self.layout.toggle_overview();
+                true
+            }
+            GestureEvent::CloseOverview => {
+                if self.layout.is_overview_open() {
+                    self.layout.close_overview();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn begin_move(
+        &mut self,
+        win_id: u64,
+        out: &Output,
+        local_pt: Point<f64, Logical>,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if self.layout.interactive_move_begin(win_id, out, local_pt) {
+            self.active_drag = Some(ActiveDrag::Move {
+                window_id: win_id,
+                start_x: x,
+                start_y: y,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_move(
+        &mut self,
+        out: Output,
+        local_pt: Point<f64, Logical>,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        let Some(ActiveDrag::Move {
+            window_id,
+            start_x,
+            start_y,
+        }) = self.active_drag
+        else {
+            return false;
+        };
+        let delta = Point::from((x - start_x, y - start_y));
+        self.layout
+            .interactive_move_update(&window_id, delta, out, local_pt);
+        true
+    }
+
+    pub fn end_move(&mut self) -> bool {
+        let Some(ActiveDrag::Move { window_id, .. }) = self.active_drag.take() else {
+            return false;
+        };
+        self.layout.interactive_move_end(&window_id);
+        true
+    }
+
+    pub fn begin_resize(
+        &mut self,
+        win_id: u64,
+        rect: Rectangle<f64, Logical>,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        let edges = resize_edges_for_point(rect, x, y);
+        if self.layout.interactive_resize_begin(win_id, edges) {
+            self.active_drag = Some(ActiveDrag::Resize {
+                window_id: win_id,
+                start_x: x,
+                start_y: y,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_resize(&mut self, x: f64, y: f64) -> bool {
+        let Some(ActiveDrag::Resize {
+            window_id,
+            start_x,
+            start_y,
+        }) = self.active_drag
+        else {
+            return false;
+        };
+        let delta = Point::from((x - start_x, y - start_y));
+        self.layout.interactive_resize_update(&window_id, delta);
+        true
+    }
+
+    pub fn end_resize(&mut self) -> bool {
+        let Some(ActiveDrag::Resize { window_id, .. }) = self.active_drag.take() else {
+            return false;
+        };
+        self.layout.interactive_resize_end(&window_id);
+        true
     }
 
     /// Removes a window from the layout and from the recently-used history.
@@ -887,6 +1252,7 @@ pub(crate) mod tests {
         size: Cell<Size<i32, Logical>>,
         requested: Cell<Option<Size<i32, Logical>>>,
         sizing_mode: Cell<SizingMode>,
+        is_floating: Cell<bool>,
         is_urgent: Cell<bool>,
         rules: ResolvedWindowRules,
     }
@@ -939,6 +1305,9 @@ pub(crate) mod tests {
         fn is_urgent(&self) -> bool {
             self.is_urgent.get()
         }
+        fn set_floating(&mut self, floating: bool) {
+            self.is_floating.set(floating);
+        }
         fn take_animation_snapshot(&mut self) -> Option<makiwm_layout::AnimationSnapshot> {
             None
         }
@@ -951,8 +1320,14 @@ pub(crate) mod tests {
         fn title(&self) -> &str {
             &self.title
         }
+        fn is_floating(&self) -> bool {
+            self.is_floating.get()
+        }
         fn set_urgent(&mut self, urgent: bool) {
             self.is_urgent.set(urgent);
+        }
+        fn set_initial_size(&mut self, size: Size<i32, Logical>) {
+            self.size.set(size);
         }
     }
 
@@ -975,6 +1350,7 @@ pub(crate) mod tests {
                 let geo = Rectangle::new((i as i32 * 1000, 0).into(), (1000, 800).into());
                 wm.add_output(Output::new(*name, geo, 1.0), None);
             }
+            wm.ensure_named_workspaces(&config);
             Self {
                 wm,
                 config,
@@ -991,6 +1367,7 @@ pub(crate) mod tests {
                 size: Cell::new(Size::from((400, 600))),
                 requested: Cell::new(None),
                 sizing_mode: Cell::new(SizingMode::Normal),
+                is_floating: Cell::new(false),
                 is_urgent: Cell::new(false),
                 rules: ResolvedWindowRules::default(),
             };
@@ -1003,6 +1380,43 @@ pub(crate) mod tests {
                 false,
                 ActivateWindow::Yes,
             );
+            self.settle();
+        }
+
+        /// Adopts a window through `compute_window_rules` + `Wm::adopt_window`, matching the
+        /// real daemon's window-rule path.
+        pub(crate) fn adopt(
+            &mut self,
+            id: u64,
+            app: &str,
+            title: &str,
+            is_dialog: bool,
+            is_at_startup: bool,
+        ) {
+            let rules = compute_window_rules(
+                &self.config,
+                WindowRuleInput {
+                    app_id: app,
+                    title,
+                    is_active: false,
+                    is_active_in_column: false,
+                    is_floating: is_dialog,
+                    is_urgent: false,
+                    is_at_startup,
+                },
+            );
+            let win = TestWindow {
+                id,
+                app_id: app.to_string(),
+                title: title.to_string(),
+                size: Cell::new(Size::from((1200, 700))),
+                requested: Cell::new(None),
+                sizing_mode: Cell::new(SizingMode::Normal),
+                is_floating: Cell::new(is_dialog),
+                is_urgent: Cell::new(false),
+                rules,
+            };
+            self.wm.adopt_window(win, is_dialog, is_at_startup);
             self.settle();
         }
 
@@ -1450,16 +1864,15 @@ pub(crate) mod tests {
             vec![false, true]
         );
         // Default position: a vertical strip just left of the column.
-        let column_x = h
-            .wm
-            .layout
-            .window_placements()
-            .into_iter()
-            .find(|p| p.id == 2)
-            .unwrap()
-            .rect
-            .loc
-            .x;
+        let column_x =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 2)
+                .unwrap()
+                .rect
+                .loc
+                .x;
         for tab in &tabs {
             assert!(tab.rect.loc.x + tab.rect.size.w <= column_x);
             assert!(tab.rect.size.h > tab.rect.size.w);
@@ -1498,16 +1911,15 @@ pub(crate) mod tests {
             vec![false, true]
         );
         // Top position: horizontal bars above the column.
-        let column_y = h
-            .wm
-            .layout
-            .window_placements()
-            .into_iter()
-            .find(|p| p.id == 2)
-            .unwrap()
-            .rect
-            .loc
-            .y;
+        let column_y =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 2)
+                .unwrap()
+                .rect
+                .loc
+                .y;
         for tab in &tabs {
             assert!(tab.rect.loc.y + tab.rect.size.h <= column_y);
             assert!(tab.rect.size.w > tab.rect.size.h);
@@ -1556,15 +1968,13 @@ pub(crate) mod tests {
             .wm
             .layout
             .interactive_move_begin(2, &out, (600.0, 400.0).into()));
-        h.wm
-            .layout
+        h.wm.layout
             .interactive_move_update(&2, (200.0, 400.0).into(), out, (200.0, 400.0).into());
         h.settle();
-        let hint = h
-            .wm
-            .layout
-            .insert_hint_placement()
-            .expect("dragging a tiled window produces an insert hint");
+        let hint =
+            h.wm.layout
+                .insert_hint_placement()
+                .expect("dragging a tiled window produces an insert hint");
         assert_eq!(hint.output_name, "A");
         assert!(hint.rect.size.w > 0.0 && hint.rect.size.h > 0.0);
 
@@ -1612,5 +2022,139 @@ pub(crate) mod tests {
         assert!(!h.wm.is_urgent(999));
         h.run(Action::UnsetWindowUrgent(1));
         assert!(!h.wm.is_urgent(1));
+    }
+
+    #[test]
+    fn adopt_window_rules_apply_output_workspace_floating_sizes_and_focus() {
+        let mut h = Harness::new(
+            r#"
+            workspace "chat" { open-on-output "A"; }
+            window-rule {
+                match app-id="^chat$"
+                open-on-workspace "chat"
+            }
+            window-rule {
+                match app-id="^notes$"
+                open-on-output "B"
+            }
+            window-rule {
+                match app-id="^calc$"
+                open-floating true
+                open-focused false
+            }
+            window-rule {
+                match app-id="^wide$"
+                default-column-width { proportion 0.75; }
+            }
+            "#,
+            &["A", "B"],
+        );
+
+        // First normal window on A's active workspace.
+        h.adopt(1, "term", "Terminal", false, false);
+        assert_eq!(h.focused(), Some(1));
+
+        // Rule open-on-workspace "chat".
+        h.adopt(2, "chat", "Slack", false, false);
+        let (_, ws_chat) = h.wm.layout.find_workspace_by_name("chat").unwrap();
+        assert!(ws_chat.has_window(&2));
+
+        // Rule open-on-output "B".
+        h.adopt(3, "notes", "Obsidian", false, false);
+        assert_eq!(h.location(3).0, "B");
+
+        // Rule open-floating true + open-focused false keeps focus on previous window.
+        h.run(Action::FocusMonitorLeft);
+        let before = h.focused();
+        h.adopt(4, "calc", "Calculator", false, false);
+        let p4 =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 4)
+                .unwrap();
+        assert!(p4.is_floating);
+        assert_eq!(
+            h.focused(),
+            before,
+            "open-focused false keeps previous focus"
+        );
+
+        // Dialogs default to floating even without an explicit window-rule.
+        h.adopt(5, "dialog-app", "Save As", true, false);
+        let p5 =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 5)
+                .unwrap();
+        assert!(p5.is_floating);
+
+        // Rule default-column-width { proportion 0.75; } pre-sizes the window (~75% of 1000).
+        h.adopt(6, "wide", "Editor", false, false);
+        let p6 =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 6)
+                .unwrap();
+        assert!(p6.rect.size.w > 700.0 && p6.rect.size.w < 780.0);
+    }
+
+    #[test]
+    fn adopt_window_rules_open_maximized_and_fullscreen() {
+        let mut h = Harness::new(
+            r#"
+            window-rule {
+                match app-id="^max$"
+                open-maximized true
+            }
+            window-rule {
+                match app-id="^fs$"
+                open-fullscreen true
+            }
+            "#,
+            &["A"],
+        );
+
+        h.adopt(1, "max", "Browser", false, false);
+        let p1 =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 1)
+                .unwrap();
+        assert!(p1.rect.size.w > 950.0, "open-maximized fills output width");
+
+        h.adopt(2, "fs", "Player", false, false);
+        h.wm.layout.update_window(&2, None);
+        h.settle();
+        let p2 =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 2)
+                .unwrap();
+        assert!(p2.is_fullscreen, "open-fullscreen enters fullscreen mode");
+    }
+
+    #[test]
+    fn hit_placement_and_resize_edges_pick_topmost_window_and_quadrant() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        let placements = h.wm.layout.window_placements();
+        let p = &placements[0];
+        let hit = hit_placement(&placements, p.rect.loc.x + 10.0, p.rect.loc.y + 10.0).unwrap();
+        assert_eq!(hit.id, 1);
+        assert!(hit_placement(&placements, -50.0, -50.0).is_none());
+
+        let tl = resize_edges_for_point(p.rect, p.rect.loc.x + 5.0, p.rect.loc.y + 5.0);
+        assert_eq!(tl, ResizeEdge::LEFT | ResizeEdge::TOP);
+        let br = resize_edges_for_point(
+            p.rect,
+            p.rect.loc.x + p.rect.size.w - 5.0,
+            p.rect.loc.y + p.rect.size.h - 5.0,
+        );
+        assert_eq!(br, ResizeEdge::RIGHT | ResizeEdge::BOTTOM);
     }
 }

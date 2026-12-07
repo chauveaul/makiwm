@@ -361,7 +361,11 @@ impl SwitcherOverlay {
                     ));
                 }
 
-                let preview = rect_layer(local_rect(rect.x, rect.y, rect.w, rect.h), &fallback_bg, 6.0);
+                let preview = rect_layer(
+                    local_rect(rect.x, rect.y, rect.w, rect.h),
+                    &fallback_bg,
+                    6.0,
+                );
                 preview.setMasksToBounds(true);
                 match thumbnails.get(&card.id).filter(|img| !img.0.is_null()) {
                     Some(img) => unsafe {
@@ -392,7 +396,11 @@ impl SwitcherOverlay {
                 } else {
                     card.app_id.as_deref().unwrap_or("")
                 };
-                let caption_color = if Some(card.id) == selected { &white } else { &dim };
+                let caption_color = if Some(card.id) == selected {
+                    &white
+                } else {
+                    &dim
+                };
                 let icon_w = if icon.is_some() {
                     ICON_SIZE + ICON_TEXT_GAP
                 } else {
@@ -432,9 +440,8 @@ impl SwitcherOverlay {
                         ICON_SIZE,
                     ));
                     unsafe {
-                        icon_layer.setContents(Some(
-                            &*(Retained::as_ptr(cg_img) as *const AnyObject),
-                        ));
+                        icon_layer
+                            .setContents(Some(&*(Retained::as_ptr(cg_img) as *const AnyObject)));
                     }
                     layers.content.addSublayer(&icon_layer);
                     cur_x += ICON_SIZE + ICON_TEXT_GAP;
@@ -569,7 +576,11 @@ mod tests {
 
         let first = layout.cards.first().unwrap();
         let last = layout.cards.last().unwrap();
-        assert!(first.x >= MARGIN - 1.0, "left edge within margin: {}", first.x);
+        assert!(
+            first.x >= MARGIN - 1.0,
+            "left edge within margin: {}",
+            first.x
+        );
         assert!(
             last.x + last.w <= 1800.0 - MARGIN + 1.0,
             "right edge within margin: {}",
@@ -585,14 +596,13 @@ mod tests {
     #[test]
     fn preserves_relative_proportions_across_mixed_card_sizes() {
         // Wide + tall windows shrink by the same shared factor.
-        let cards = vec![
-            (1, 2000.0, 900.0),
-            (2, 1000.0, 900.0),
-            (3, 2000.0, 900.0),
-        ];
+        let cards = vec![(1, 2000.0, 900.0), (2, 1000.0, 900.0), (3, 2000.0, 900.0)];
         let layout = compute_layout(&cards, Some(1), 0.0, 0.0, 1800.0, 1169.0, default_style());
         let ratio = layout.cards[0].w / layout.cards[1].w;
-        assert!((ratio - 2.0).abs() < 0.02, "expected 2:1 width ratio, got {ratio}");
+        assert!(
+            (ratio - 2.0).abs() < 0.02,
+            "expected 2:1 width ratio, got {ratio}"
+        );
         assert!(layout.cards[2].x + layout.cards[2].w <= 1800.0 - MARGIN + 1.0);
     }
 

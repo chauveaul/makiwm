@@ -18,9 +18,75 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use niri_config::macos::HideCorner;
+
 use super::ax::AxElement;
 use super::ffi::{pid_t, CGPoint, CGRect, CGSize, CGWindowID};
 use super::sa::ScriptingAddition;
+
+/// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
+///
+/// - When the scripting addition (`sa_active`) is active, hidden windows park truly off-screen
+///   at `output_right + 2000` (with opacity 0).
+/// - Without it, macOS clamps Accessibility positions to keep ≥ 1 px on-screen, so scrolled
+///   columns on the active workspace tuck neatly on the left/right edge by `peek` px, and hidden
+///   windows park in `hide_corner`.
+pub fn placement_target_rect(
+    rect: CGRect,
+    visible: bool,
+    on_active_ws: bool,
+    output_rect: CGRect,
+    sa_active: bool,
+    peek: f64,
+    hide_corner: HideCorner,
+) -> (CGRect, bool) {
+    let w = rect.size.width.max(1.0);
+    let h = rect.size.height.max(1.0);
+
+    if visible {
+        let mut r = CGRect::new(rect.origin.x, rect.origin.y, w, h);
+        let mut is_off = false;
+        if !sa_active {
+            let min_x = output_rect.origin.x - w + peek;
+            let max_x = output_rect.origin.x + output_rect.size.width - peek;
+            if r.origin.x < min_x {
+                r.origin.x = min_x;
+                is_off = true;
+            } else if r.origin.x > max_x {
+                r.origin.x = max_x;
+                is_off = true;
+            }
+        }
+        return (r, is_off);
+    }
+
+    if sa_active {
+        return (
+            CGRect::new(
+                output_rect.origin.x + output_rect.size.width + 2000.0,
+                output_rect.origin.y,
+                w,
+                h,
+            ),
+            true,
+        );
+    }
+
+    let out_left = output_rect.origin.x;
+    let out_right = output_rect.origin.x + output_rect.size.width;
+    if on_active_ws && rect.origin.x + w <= out_left + 0.5 {
+        (CGRect::new(out_left - w + peek, rect.origin.y, w, h), true)
+    } else if on_active_ws && rect.origin.x >= out_right - 0.5 {
+        (CGRect::new(out_right - peek, rect.origin.y, w, h), true)
+    } else {
+        let x = match hide_corner {
+            HideCorner::BottomRight => out_right - peek,
+            HideCorner::BottomLeft => out_left - w + peek,
+        };
+        let y = output_rect.origin.y + output_rect.size.height - peek;
+        (CGRect::new(x, y, w, h), true)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MoveRequest {
@@ -274,5 +340,82 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
 
     if had_enhanced_ui {
         app_el.set_bool("AXEnhancedUserInterface", true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_target_parks_offscreen_with_sa_and_tucks_or_corners_without_sa() {
+        let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
+        let left_off = CGRect::new(-500.0, 25.0, 400.0, 800.0);
+        let right_off = CGRect::new(1600.0, 25.0, 400.0, 800.0);
+        let hidden_ws = CGRect::new(100.0, 25.0, 400.0, 800.0);
+
+        // With SA: any non-visible window parks far off-screen.
+        let (r, off) = placement_target_rect(
+            hidden_ws,
+            false,
+            false,
+            out,
+            true,
+            1.0,
+            HideCorner::BottomRight,
+        );
+        assert!(off);
+        assert!(r.origin.x > out.size.width + 1000.0);
+
+        // Without SA: active-workspace scrolled windows tuck on their side by `peek` px.
+        let (r, off) = placement_target_rect(
+            left_off,
+            false,
+            true,
+            out,
+            false,
+            2.0,
+            HideCorner::BottomRight,
+        );
+        assert!(off);
+        assert_eq!(r.origin.x, -400.0 + 2.0);
+        let (r, off) = placement_target_rect(
+            right_off,
+            false,
+            true,
+            out,
+            false,
+            2.0,
+            HideCorner::BottomRight,
+        );
+        assert!(off);
+        assert_eq!(r.origin.x, 1440.0 - 2.0);
+
+        // Without SA: inactive-workspace windows park in hide_corner.
+        let (r, off) = placement_target_rect(
+            hidden_ws,
+            false,
+            false,
+            out,
+            false,
+            1.0,
+            HideCorner::BottomLeft,
+        );
+        assert!(off);
+        assert_eq!(r.origin.x, -400.0 + 1.0);
+        assert_eq!(r.origin.y, 900.0 - 1.0);
+
+        // Visible window inside bounds stays untouched.
+        let (r, off) = placement_target_rect(
+            hidden_ws,
+            true,
+            true,
+            out,
+            false,
+            1.0,
+            HideCorner::BottomRight,
+        );
+        assert!(!off);
+        assert_eq!(r.origin.x, 100.0);
     }
 }

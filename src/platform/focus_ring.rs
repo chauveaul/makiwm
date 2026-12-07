@@ -124,10 +124,8 @@ impl DecorationsOverlay {
         windows: &[DecoratedWindow],
         insert_hint: Option<&InsertHintPlacement>,
     ) {
-        let display_frames: HashMap<String, CGRect> = displays
-            .iter()
-            .map(|(k, d)| (k.clone(), d.frame))
-            .collect();
+        let display_frames: HashMap<String, CGRect> =
+            displays.iter().map(|(k, d)| (k.clone(), d.frame)).collect();
         let desired_rings = compute_window_decorations(windows, &display_frames, &self.style);
         let desired_hint = compute_insert_hint(insert_hint, &display_frames, &self.style);
 
@@ -176,14 +174,15 @@ impl DecorationsOverlay {
             let Some(display) = displays.get(name) else {
                 continue;
             };
-            let dd = self.displays.entry(name.to_owned()).or_insert_with(|| {
-                DisplayDecorations {
+            let dd = self
+                .displays
+                .entry(name.to_owned())
+                .or_insert_with(|| DisplayDecorations {
                     window: OverlayWindow::new(self.mtm, display.frame, LEVEL),
                     visible: false,
                     rings: HashMap::new(),
                     hint: None,
-                }
-            });
+                });
             if dd.window.frame() != display.frame {
                 dd.window.set_frame(display.frame);
             }

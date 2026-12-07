@@ -616,7 +616,8 @@ fn selectable_keyboard_sources() -> Vec<OwnedInputSource> {
             let Some(id) = tis_string_prop(src, kTISPropertyInputSourceID) else {
                 continue;
             };
-            let name = tis_string_prop(src, kTISPropertyLocalizedName).unwrap_or_else(|| id.clone());
+            let name =
+                tis_string_prop(src, kTISPropertyLocalizedName).unwrap_or_else(|| id.clone());
             CFRetain(src);
             out.push(OwnedInputSource { raw: src, id, name });
         }
@@ -857,10 +858,22 @@ mod tests {
     #[test]
     fn resolve_layout_target_cycles_and_bounds_checks() {
         assert_eq!(resolve_layout_target(0, 0, LayoutSwitchTarget::Next), None);
-        assert_eq!(resolve_layout_target(3, 0, LayoutSwitchTarget::Next), Some(1));
-        assert_eq!(resolve_layout_target(3, 2, LayoutSwitchTarget::Next), Some(0));
-        assert_eq!(resolve_layout_target(3, 0, LayoutSwitchTarget::Prev), Some(2));
-        assert_eq!(resolve_layout_target(3, 1, LayoutSwitchTarget::Prev), Some(0));
+        assert_eq!(
+            resolve_layout_target(3, 0, LayoutSwitchTarget::Next),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_layout_target(3, 2, LayoutSwitchTarget::Next),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_layout_target(3, 0, LayoutSwitchTarget::Prev),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_layout_target(3, 1, LayoutSwitchTarget::Prev),
+            Some(0)
+        );
         assert_eq!(
             resolve_layout_target(3, 0, LayoutSwitchTarget::Index(2)),
             Some(2)
