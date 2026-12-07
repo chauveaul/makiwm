@@ -1370,4 +1370,115 @@ pub(crate) mod tests {
             );
         }
     }
+
+    #[test]
+    fn tabbed_columns_have_a_tab_indicator() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        h.run(Action::ConsumeOrExpelWindowLeft);
+        assert!(h.wm.layout.tab_indicator_placements().is_empty());
+
+        h.run(Action::SetColumnDisplay(niri_ipc::ColumnDisplay::Tabbed));
+        let tabs = h.wm.layout.tab_indicator_placements();
+        assert_eq!(tabs.len(), 2);
+        // Window 2 was consumed last and stays focused.
+        assert_eq!(
+            tabs.iter().map(|t| t.is_active_tab).collect::<Vec<_>>(),
+            vec![false, true]
+        );
+        // Default position: a vertical strip just left of the column.
+        let column_x = h
+            .wm
+            .layout
+            .window_placements()
+            .into_iter()
+            .find(|p| p.id == 2)
+            .unwrap()
+            .rect
+            .loc
+            .x;
+        for tab in &tabs {
+            assert!(tab.rect.loc.x + tab.rect.size.w <= column_x);
+            assert!(tab.rect.size.h > tab.rect.size.w);
+        }
+
+        h.run(Action::FocusWorkspaceDown);
+        assert!(h.wm.layout.tab_indicator_placements().is_empty());
+    }
+
+    #[test]
+    fn tab_indicator_honors_config_and_active_tab_changes() {
+        let mut h = Harness::new(
+            r#"
+            layout {
+                tab-indicator {
+                    hide-when-single-tab
+                    position "top"
+                }
+            }
+            "#,
+            &["A"],
+        );
+        h.open(1, "term");
+        h.run(Action::SetColumnDisplay(niri_ipc::ColumnDisplay::Tabbed));
+        assert!(
+            h.wm.layout.tab_indicator_placements().is_empty(),
+            "single tab hidden when hide-when-single-tab is set"
+        );
+
+        h.open(2, "term");
+        h.run(Action::ConsumeOrExpelWindowLeft);
+        let tabs = h.wm.layout.tab_indicator_placements();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(
+            tabs.iter().map(|t| t.is_active_tab).collect::<Vec<_>>(),
+            vec![false, true]
+        );
+        // Top position: horizontal bars above the column.
+        let column_y = h
+            .wm
+            .layout
+            .window_placements()
+            .into_iter()
+            .find(|p| p.id == 2)
+            .unwrap()
+            .rect
+            .loc
+            .y;
+        for tab in &tabs {
+            assert!(tab.rect.loc.y + tab.rect.size.h <= column_y);
+            assert!(tab.rect.size.w > tab.rect.size.h);
+        }
+
+        h.run(Action::FocusWindowUp);
+        let tabs = h.wm.layout.tab_indicator_placements();
+        assert_eq!(
+            tabs.iter().map(|t| t.is_active_tab).collect::<Vec<_>>(),
+            vec![true, false]
+        );
+
+        h.run(Action::FullscreenWindow);
+        h.wm.layout.update_window(&1, None);
+        h.settle();
+        assert!(
+            h.wm.layout.tab_indicator_placements().is_empty(),
+            "tab indicator hides while the column is fullscreen"
+        );
+
+        h.run(Action::FullscreenWindow);
+        h.wm.layout.update_window(&1, None);
+        h.settle();
+        assert_eq!(h.wm.layout.tab_indicator_placements().len(), 2);
+    }
+
+    #[test]
+    fn tab_indicator_off_produces_no_placements() {
+        let mut h = Harness::new("layout {\n tab-indicator {\n off\n }\n}", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        h.run(Action::ConsumeOrExpelWindowLeft);
+        h.run(Action::SetColumnDisplay(niri_ipc::ColumnDisplay::Tabbed));
+        assert!(h.wm.layout.tab_indicator_placements().is_empty());
+    }
 }

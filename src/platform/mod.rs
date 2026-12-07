@@ -17,6 +17,7 @@ pub mod overview;
 pub mod panel;
 pub mod sa;
 pub mod switcher;
+pub mod tab_indicator;
 pub mod thumbnails;
 pub mod windows;
 

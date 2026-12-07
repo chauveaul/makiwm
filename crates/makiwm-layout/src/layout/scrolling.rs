@@ -2429,6 +2429,18 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             })
     }
 
+    // makiwm: tab indicator tabs in workspace coordinates; see `Column::tab_indicator_tabs`.
+    pub fn tab_indicators_with_render_positions(
+        &self,
+    ) -> impl Iterator<Item = (Rectangle<f64, Logical>, bool)> + '_ {
+        self.columns_with_render_positions()
+            .flat_map(|(col, col_pos)| {
+                col.tab_indicator_tabs()
+                    .into_iter()
+                    .map(move |(rect, active)| (Rectangle::new(col_pos + rect.loc, rect.size), active))
+            })
+    }
+
     pub fn tiles_with_render_positions_mut(
         &mut self,
         round: bool,
@@ -4477,6 +4489,22 @@ impl<W: LayoutElement> Column<W> {
     // makiwm
     pub fn display_mode(&self) -> ColumnDisplay {
         self.display_mode
+    }
+
+    // makiwm: the tab indicator's tabs relative to the column's render position, each with
+    // whether it's the active tab. Empty when the column shows no indicator (not tabbed, not in
+    // normal sizing, turned off, or a single tab with `hide-when-single-tab`).
+    pub fn tab_indicator_tabs(&self) -> Vec<(Rectangle<f64, Logical>, bool)> {
+        let config = self.tab_indicator.config();
+        let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
+        if !enabled || config.off || (config.hide_when_single_tab && self.tiles.len() == 1) {
+            return Vec::new();
+        }
+        self.tab_indicator
+            .tab_rects(self.tab_indicator_area(), self.tiles.len(), self.scale)
+            .enumerate()
+            .map(|(idx, rect)| (rect, idx == self.active_tile_idx))
+            .collect()
     }
 
     pub fn contains(&self, window: &W::Id) -> bool {

@@ -44,6 +44,7 @@ use crate::platform::mover::WindowMover;
 use crate::platform::overview::OverviewOverlay;
 use crate::platform::sa::ScriptingAddition;
 use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
+use crate::platform::tab_indicator::{TabIndicatorOverlay, TabIndicatorStyle};
 use crate::platform::windows::{self, DiscoveredWindow, WindowEvent, WindowWatcher};
 use crate::platform::{RunLoopSource, RunLoopTimer};
 use crate::session::{self, LayoutSnapshot};
@@ -408,6 +409,8 @@ struct DaemonState {
     event_tap: Option<EventTap>,
     /// Visual focus ring overlay (None in dry-run).
     focus_ring: Option<FocusRingOverlay>,
+    /// Tab indicators for tabbed columns (None in dry-run).
+    tab_indicator: Option<TabIndicatorOverlay>,
     /// Interactive live Overview overlay (None in dry-run).
     overview: Option<OverviewOverlay>,
     /// Native macOS menu bar workspace indicator (None in dry-run).
@@ -490,8 +493,8 @@ impl DaemonState {
                 Some(Banner::new(mtm)),
             )
         };
-        let (focus_ring, overview, menubar) = if dry_run {
-            (None, None, None)
+        let (focus_ring, tab_indicator, overview, menubar) = if dry_run {
+            (None, None, None, None)
         } else {
             let ring_color = config
                 .layout
@@ -505,6 +508,7 @@ impl DaemonState {
                     &config.layout.focus_ring,
                     corner_radius,
                 )),
+                Some(TabIndicatorOverlay::new(mtm)),
                 Some(OverviewOverlay::new(
                     mtm,
                     config.overview.backdrop_color,
@@ -549,6 +553,7 @@ impl DaemonState {
             watcher: None,
             event_tap: None,
             focus_ring,
+            tab_indicator,
             overview,
             menubar,
             overview_open_flag: Rc::new(Cell::new(false)),
@@ -838,6 +843,9 @@ impl DaemonState {
             if let Some(ref mut fr) = self.focus_ring {
                 fr.hide();
             }
+            if let Some(ref mut ti) = self.tab_indicator {
+                ti.hide();
+            }
             let displays: Vec<Display> = self.displays.values().cloned().collect();
             let was_open = self.overview.as_ref().is_some_and(|o| o.is_open());
             if !was_open {
@@ -863,6 +871,7 @@ impl DaemonState {
 
         self.apply_placements(&placements);
         self.update_focus_ring(&placements);
+        self.update_tab_indicators();
 
         if sync_os_focus || just_closed_overview {
             self.sync_focus_to_macos();
@@ -929,6 +938,19 @@ impl DaemonState {
             .and_then(|p| self.displays.get(&p.output_name))
             .map(|d| d.frame);
         fr.update(active_rect, bounds);
+    }
+
+    fn update_tab_indicators(&mut self) {
+        let Some(ref mut ti) = self.tab_indicator else {
+            return;
+        };
+        if self.native_fullscreen_focused {
+            ti.hide();
+            return;
+        }
+        let tabs = self.wm.layout.tab_indicator_placements();
+        let style = TabIndicatorStyle::from_layout(&self.config.layout);
+        ti.update(&self.displays, &tabs, style);
     }
 
     fn apply_placements(&mut self, placements: &[WindowPlacement<u64>]) {
@@ -1305,15 +1327,18 @@ impl DaemonState {
     }
 
     /// Re-reads whether the focused window is in native fullscreen, hiding or restoring the
-    /// focus ring. Returns whether that changed.
+    /// focus ring and tab indicators. Returns whether that changed.
     fn refresh_native_fullscreen_focus(&mut self) -> bool {
         let now = windows::system_focused_window_is_native_fullscreen();
         if now == self.native_fullscreen_focused {
             return false;
         }
         self.native_fullscreen_focused = now;
-        let placements = self.last_placements.clone();
-        self.update_focus_ring(&placements);
+        if !self.wm.layout.is_overview_open() {
+            let placements = self.last_placements.clone();
+            self.update_focus_ring(&placements);
+            self.update_tab_indicators();
+        }
         true
     }
 

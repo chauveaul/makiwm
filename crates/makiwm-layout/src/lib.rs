@@ -20,7 +20,7 @@ pub use layout::workspace::WorkspaceId;
 pub use layout::{
     ActivateWindow, AddWindowTarget, AnimationSnapshot, ConfigureIntent, HitType,
     InteractiveResizeData, Layout, LayoutElement, Options, RemovedTile, SizeFrac, SizingMode,
-    WindowPlacement,
+    TabIndicatorPlacement, WindowPlacement,
 };
 pub use output::{Output, Scale};
 pub use utils::transaction::{Transaction, TransactionBlocker};

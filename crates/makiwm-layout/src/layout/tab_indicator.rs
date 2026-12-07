@@ -58,7 +58,8 @@ impl TabIndicator {
         self.open_anim = Some(Animation::new(clock, 0., 1., 0., config));
     }
 
-    fn tab_rects(
+    // makiwm: also used to draw the indicator as an overlay.
+    pub(super) fn tab_rects(
         &self,
         area: Rectangle<f64, Logical>,
         count: usize,

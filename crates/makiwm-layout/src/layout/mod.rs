@@ -127,6 +127,16 @@ pub struct WindowPlacement<Id> {
     pub scale: f64,
 }
 
+/// makiwm: one tab of a tabbed column's tab indicator, for drawing it as an overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabIndicatorPlacement {
+    pub output_name: String,
+    /// In global logical coordinates.
+    pub rect: Rectangle<f64, Logical>,
+    /// Whether this tab is the column's active tab.
+    pub is_active_tab: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizingMode {
     Normal,
@@ -2531,6 +2541,40 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         placements
+    }
+
+    // makiwm: the tab indicators of tabbed columns on shown workspaces, positioned like
+    // `window_placements`.
+    pub fn tab_indicator_placements(&self) -> Vec<TabIndicatorPlacement> {
+        let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for mon in monitors {
+            let output_name = mon.output.name();
+            let output_loc = mon.output.current_location().to_f64();
+            let output_geo = Rectangle::from_size(mon.view_size());
+            let zoom = mon.overview_zoom();
+            for (ws, ws_geo) in mon.workspaces_with_render_geo_cull(false) {
+                if ws_geo.intersection(output_geo).is_none() {
+                    continue;
+                }
+                for (rect, is_active_tab) in ws.scrolling_space().tab_indicators_with_render_positions()
+                {
+                    let in_output =
+                        Rectangle::new(ws_geo.loc + rect.loc.upscale(zoom), rect.size.upscale(zoom));
+                    if in_output.intersection(output_geo).is_none() {
+                        continue;
+                    }
+                    out.push(TabIndicatorPlacement {
+                        output_name: output_name.clone(),
+                        rect: Rectangle::new(output_loc + in_output.loc, in_output.size),
+                        is_active_tab,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn focus_with_output(&self) -> Option<(&W, &Output)> {
