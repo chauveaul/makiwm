@@ -51,10 +51,7 @@ pub struct ConfigWatcher {
 impl ConfigWatcher {
     /// Loads the config (creating default `~/.config/makiwm/config.kdl` when `create_if_missing`
     /// is true) and initializes file mtime tracking.
-    pub fn load(
-        config_path: ConfigPath,
-        create_if_missing: bool,
-    ) -> Result<(Config, Self)> {
+    pub fn load(config_path: ConfigPath, create_if_missing: bool) -> Result<(Config, Self)> {
         let res = if create_if_missing {
             let (created, res) = config_path.load_or_create();
             if let Some(path) = created {

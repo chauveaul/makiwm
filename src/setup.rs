@@ -35,7 +35,10 @@ pub fn run_setup(config_path: Option<PathBuf>, no_wait: bool) -> Result<()> {
 
     print_perm_line("Accessibility (required)", ax_ok);
     print_perm_line("Input Monitoring (required)", input_ok);
-    print_perm_line("Screen Recording (optional, live Overview thumbnails)", screen_ok);
+    print_perm_line(
+        "Screen Recording (optional, live Overview thumbnails)",
+        screen_ok,
+    );
 
     if !ax_ok {
         println!("\n-> Requesting Accessibility permission and opening System Settings...");

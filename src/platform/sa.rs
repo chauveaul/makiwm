@@ -307,28 +307,30 @@ pub fn print_status_report() {
         if sa.handshake().is_none() {
             println!("\nTo load the scripting addition now:");
             println!("  sudo {yabai} --load-sa");
-            println!("\nTo update passwordless sudoers (so makiwm auto-loads it without a prompt):");
+            println!(
+                "\nTo update passwordless sudoers (so makiwm auto-loads it without a prompt):"
+            );
             println!(
                 "  echo \"$(whoami) ALL=(root) NOPASSWD: sha256:$(shasum -a 256 {yabai} | cut -d ' ' -f 1) {yabai} --load-sa\" | sudo tee /private/etc/sudoers.d/yabai"
             );
             println!("\nThen enable `scripting-addition` inside `macos {{ }}` in ~/.config/makiwm/config.kdl.");
         }
     } else {
-        println!("  yabai bin:   not found (install via `brew install koekeishiya/formulae/yabai`)");
+        println!(
+            "  yabai bin:   not found (install via `brew install koekeishiya/formulae/yabai`)"
+        );
     }
 }
 
 fn default_socket_path() -> PathBuf {
-    let user = std::env::var("USER").unwrap_or_else(|_| {
-        unsafe {
-            let pw = libc::getpwuid(libc::getuid());
-            if !pw.is_null() && !(*pw).pw_name.is_null() {
-                std::ffi::CStr::from_ptr((*pw).pw_name)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "unknown".to_string()
-            }
+    let user = std::env::var("USER").unwrap_or_else(|_| unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            std::ffi::CStr::from_ptr((*pw).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "unknown".to_string()
         }
     });
     PathBuf::from(format!("/tmp/yabai-sa_{user}.socket"))

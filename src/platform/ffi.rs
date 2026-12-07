@@ -4,7 +4,12 @@
 //! SkyLight / HIServices symbols are resolved lazily with `dlsym` so that a missing symbol on a
 //! future macOS release degrades a feature instead of preventing makiwm from starting.
 
-#![allow(non_upper_case_globals, non_snake_case, non_camel_case_types, dead_code)]
+#![allow(
+    non_upper_case_globals,
+    non_snake_case,
+    non_camel_case_types,
+    dead_code
+)]
 
 use std::ffi::{c_void, CStr};
 use std::sync::OnceLock;
@@ -273,7 +278,8 @@ pub struct SkyLight {
     pub main_connection_id: Option<unsafe extern "C" fn() -> i32>,
     pub set_front_process_with_options:
         Option<unsafe extern "C" fn(*const ProcessSerialNumber, u32, u32) -> i32>,
-    pub post_event_record_to: Option<unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32>,
+    pub post_event_record_to:
+        Option<unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32>,
     pub get_window_bounds: Option<unsafe extern "C" fn(i32, u32, *mut CGRect) -> i32>,
     pub get_window_level: Option<unsafe extern "C" fn(i32, u32, *mut i32) -> i32>,
     pub get_active_space: Option<unsafe extern "C" fn(i32) -> u64>,

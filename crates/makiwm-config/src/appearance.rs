@@ -1,9 +1,9 @@
 use std::ops::{Mul, MulAssign};
 use std::str::FromStr;
 
+use crate::compat::Color32F;
 use knuffel::errors::DecodeError;
-use miette::{miette, IntoDiagnostic as _};
-use crate::compat::Color32F; // makiwm: was smithay::backend::renderer::Color32F
+use miette::{miette, IntoDiagnostic as _}; // makiwm: was smithay::backend::renderer::Color32F
 
 use crate::utils::{Flag, MergeWith};
 use crate::FloatOrInt;

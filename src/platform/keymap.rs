@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use core_foundation_sys::base::CFRelease;
 use core_foundation_sys::data::CFDataRef;
-use niri_config::binds::{Action, Bind, BoundAction, Binds, Key, Modifiers, Trigger};
+use niri_config::binds::{Action, Bind, Binds, BoundAction, Key, Modifiers, Trigger};
 use niri_config::compat::Keysym;
 use niri_config::input::ModKey;
 use niri_config::{Config, MruDirection, MruScope};
@@ -552,7 +552,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut matcher = BindMatcher::from_config(&cfg.binds, cfg.input.mod_key.unwrap_or(ModKey::Alt));
+        let mut matcher =
+            BindMatcher::from_config(&cfg.binds, cfg.input.mod_key.unwrap_or(ModKey::Alt));
 
         // Option+H -> focus-column-left
         let m = matcher.match_key(
@@ -562,7 +563,10 @@ mod tests {
             true,
             false,
         );
-        assert!(matches!(m.map(|b| b.action), Some(niri_config::Action::FocusColumnLeft)));
+        assert!(matches!(
+            m.map(|b| b.action),
+            Some(niri_config::Action::FocusColumnLeft)
+        ));
 
         // Option+Shift+H -> move-column-left
         let m = matcher.match_key(
@@ -572,16 +576,25 @@ mod tests {
             true,
             false,
         );
-        assert!(matches!(m.map(|b| b.action), Some(niri_config::Action::MoveColumnLeft(_))));
+        assert!(matches!(
+            m.map(|b| b.action),
+            Some(niri_config::Action::MoveColumnLeft(_))
+        ));
 
         // Option+Return -> spawn
         let ret = special_keycode_to_keysym(0x24);
         let m = matcher.match_key(ret, ret, Modifiers::ALT, true, false);
-        assert!(matches!(m.map(|b| b.action), Some(niri_config::Action::Spawn(_))));
+        assert!(matches!(
+            m.map(|b| b.action),
+            Some(niri_config::Action::Spawn(_))
+        ));
 
         // Option+WheelScrollDown -> focus-workspace-down
         let m = matcher.match_trigger(Trigger::WheelScrollDown, Modifiers::ALT, true);
-        assert!(matches!(m.map(|b| b.action), Some(niri_config::Action::FocusWorkspaceDown)));
+        assert!(matches!(
+            m.map(|b| b.action),
+            Some(niri_config::Action::FocusWorkspaceDown)
+        ));
     }
 
     fn switcher_matcher(kdl: &str) -> BindMatcher {

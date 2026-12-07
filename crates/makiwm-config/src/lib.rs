@@ -637,9 +637,9 @@ impl ConfigPath {
 
 #[cfg(test)]
 mod tests {
+    use crate::compat::Keysym;
     use insta::{assert_debug_snapshot, assert_snapshot};
-    use pretty_assertions::assert_eq;
-    use crate::compat::Keysym; // makiwm: was smithay::input::keyboard::Keysym
+    use pretty_assertions::assert_eq; // makiwm: was smithay::input::keyboard::Keysym
 
     use super::*;
 

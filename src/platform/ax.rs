@@ -102,7 +102,11 @@ impl AxElement {
         let err =
             unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut value) };
         if err != kAXErrorSuccess || value.is_null() {
-            return Err(if err == kAXErrorSuccess { kAXErrorCannotComplete } else { err });
+            return Err(if err == kAXErrorSuccess {
+                kAXErrorCannotComplete
+            } else {
+                err
+            });
         }
         Ok(unsafe { CFType::wrap_under_create_rule(value) })
     }
@@ -142,9 +146,8 @@ impl AxElement {
     fn ax_value<T: Default>(&self, name: &'static str, ty: u32) -> Option<T> {
         let v = self.copy_attr(name).ok()?;
         let mut out = T::default();
-        let ok = unsafe {
-            AXValueGetValue(v.as_CFTypeRef(), ty, &mut out as *mut T as *mut c_void)
-        };
+        let ok =
+            unsafe { AXValueGetValue(v.as_CFTypeRef(), ty, &mut out as *mut T as *mut c_void) };
         ok.then_some(out)
     }
 
@@ -186,15 +189,14 @@ impl AxElement {
     pub fn set_bool(&self, name: &'static str, value: bool) -> AXError {
         let key = attr(name);
         let v = CFBoolean::from(value);
-        unsafe {
-            AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v.as_CFTypeRef())
-        }
+        unsafe { AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v.as_CFTypeRef()) }
     }
 
     pub fn is_settable(&self, name: &'static str) -> bool {
         let key = attr(name);
         let mut out = 0u8;
-        let err = unsafe { AXUIElementIsAttributeSettable(self.0, key.as_concrete_TypeRef(), &mut out) };
+        let err =
+            unsafe { AXUIElementIsAttributeSettable(self.0, key.as_concrete_TypeRef(), &mut out) };
         err == kAXErrorSuccess && out != 0
     }
 

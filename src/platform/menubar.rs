@@ -37,7 +37,10 @@ impl MenuBarIndicator {
     fn set_title(&mut self, text: &str) {
         self.last_title.clear();
         self.last_title.push_str(text);
-        if let Some(btn) = self.item.button(MainThreadMarker::new().expect("main thread")) {
+        if let Some(btn) = self
+            .item
+            .button(MainThreadMarker::new().expect("main thread"))
+        {
             let ns = NSString::from_str(text);
             btn.setTitle(&ns);
         }

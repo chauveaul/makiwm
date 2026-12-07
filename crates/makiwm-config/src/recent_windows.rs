@@ -1,5 +1,5 @@
-use knuffel::errors::DecodeError;
-use crate::compat::Keysym; // makiwm: was smithay::input::keyboard::Keysym
+use crate::compat::Keysym;
+use knuffel::errors::DecodeError; // makiwm: was smithay::input::keyboard::Keysym
 
 use crate::utils::{expect_only_children, MergeWith};
 use crate::{Action, Bind, BoundAction, Color, FloatOrInt, Key, Modifiers, Trigger};

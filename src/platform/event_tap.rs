@@ -11,7 +11,9 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use core_foundation_sys::base::CFRelease;
-use core_foundation_sys::mach_port::{CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef};
+use core_foundation_sys::mach_port::{
+    CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef,
+};
 use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
     CFRunLoopSourceRef,
@@ -176,7 +178,9 @@ unsafe extern "C" fn tap_callback(
     }
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
     // On a panic, let the event through untouched rather than lose the user's input.
-    super::guard::guard("the event tap", event, || unsafe { tap_event(ctx, etype, event) })
+    super::guard::guard("the event tap", event, || unsafe {
+        tap_event(ctx, etype, event)
+    })
 }
 
 unsafe fn tap_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> CGEventRef {
@@ -320,7 +324,8 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
             if etype == kCGEventKeyDown {
                 ctx.other_input_while_mod_held = true;
             }
-            let keycode = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+            let keycode =
+                unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
             let is_repeat =
                 unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) } != 0;
             let (base, shifted) = translate_keycode(keycode);

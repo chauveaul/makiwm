@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use makiwm_layout::geometry::{Logical, Point, Rectangle, Size, Transform};
 use makiwm_layout::{
-    ActivateWindow, AddWindowTarget, AnimationSnapshot, Clock, LayoutElement, Output,
-    ResizeEdge, ResolvedWindowRules, SizingMode, Transaction, WindowPlacement,
-    WorkspaceId,
+    ActivateWindow, AddWindowTarget, AnimationSnapshot, Clock, LayoutElement, Output, ResizeEdge,
+    ResolvedWindowRules, SizingMode, Transaction, WindowPlacement, WorkspaceId,
 };
 use niri_config::binds::Action;
 use niri_config::input::ModKey;
@@ -125,44 +124,45 @@ impl MacWindow {
         let is_floating = self.is_floating.get();
         let is_urgent = self.is_urgent.get();
 
-        self.rules = ResolvedWindowRules::compute(&config.window_rules, is_at_startup, |m: &Match| {
-            if let Some(ref re) = m.app_id {
-                if !re.0.is_match(app_id) {
-                    return false;
+        self.rules =
+            ResolvedWindowRules::compute(&config.window_rules, is_at_startup, |m: &Match| {
+                if let Some(ref re) = m.app_id {
+                    if !re.0.is_match(app_id) {
+                        return false;
+                    }
                 }
-            }
-            if let Some(ref re) = m.title {
-                if !re.0.is_match(title) {
-                    return false;
+                if let Some(ref re) = m.title {
+                    if !re.0.is_match(title) {
+                        return false;
+                    }
                 }
-            }
-            if let Some(v) = m.is_active {
-                if v != is_active {
-                    return false;
+                if let Some(v) = m.is_active {
+                    if v != is_active {
+                        return false;
+                    }
                 }
-            }
-            if let Some(v) = m.is_focused {
-                if v != is_active {
-                    return false;
+                if let Some(v) = m.is_focused {
+                    if v != is_active {
+                        return false;
+                    }
                 }
-            }
-            if let Some(v) = m.is_active_in_column {
-                if v != is_active_in_col {
-                    return false;
+                if let Some(v) = m.is_active_in_column {
+                    if v != is_active_in_col {
+                        return false;
+                    }
                 }
-            }
-            if let Some(v) = m.is_floating {
-                if v != is_floating {
-                    return false;
+                if let Some(v) = m.is_floating {
+                    if v != is_floating {
+                        return false;
+                    }
                 }
-            }
-            if let Some(v) = m.is_urgent {
-                if v != is_urgent {
-                    return false;
+                if let Some(v) = m.is_urgent {
+                    if v != is_urgent {
+                        return false;
+                    }
                 }
-            }
-            true
-        });
+                true
+            });
     }
 
     /// Commits pending layout-requested size/mode into the element state (headless equivalent of
@@ -524,9 +524,10 @@ impl DaemonState {
         for disp in current {
             let geo = cg_rect_to_logical(disp.frame);
             let work = cg_rect_to_logical(disp.visible_frame);
-            if let (Some(old_disp), Some(out)) =
-                (self.displays.get_mut(&disp.name), self.wm.outputs.get(&disp.name))
-            {
+            if let (Some(old_disp), Some(out)) = (
+                self.displays.get_mut(&disp.name),
+                self.wm.outputs.get(&disp.name),
+            ) {
                 if *old_disp != disp {
                     out.set_geometry(geo);
                     out.set_working_area(work);
@@ -925,7 +926,13 @@ impl DaemonState {
                 }
             };
 
-            targets.push((win.pid, win.wid, win.element.clone(), target_rect, off_screen));
+            targets.push((
+                win.pid,
+                win.wid,
+                win.element.clone(),
+                target_rect,
+                off_screen,
+            ));
         }
 
         for (pid, wid, element, rect, off_screen) in targets {
@@ -952,7 +959,11 @@ impl DaemonState {
         focus::focus_window(pid, wid, &el, true, Some(&self.sa));
 
         if self.config.input.warp_mouse_to_focus.is_some() {
-            if let Some(p) = self.last_placements.iter().find(|p| p.id == id && p.visible) {
+            if let Some(p) = self
+                .last_placements
+                .iter()
+                .find(|p| p.id == id && p.visible)
+            {
                 focus::warp_mouse(
                     p.rect.loc.x + p.rect.size.w * 0.5,
                     p.rect.loc.y + p.rect.size.h * 0.5,
@@ -1004,7 +1015,8 @@ impl DaemonState {
                         let id = wid as u64;
                         if !self.wm.layout.has_window(&id) {
                             let (app_id, app_name) = windows::app_info_for_pid(pid);
-                            if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, win_el)
+                            if let Some(w) =
+                                windows::inspect_window(pid, &app_id, &app_name, win_el)
                             {
                                 if !w.is_minimized && !w.is_native_fullscreen {
                                     self.add_discovered_window(w, false);
@@ -1106,7 +1118,9 @@ impl DaemonState {
                 }
             }
             WindowEvent::MovedOrResized { element, .. } => {
-                let Some(wid) = element.window_id() else { return };
+                let Some(wid) = element.window_id() else {
+                    return;
+                };
                 let id = wid as u64;
                 if element.is_native_fullscreen() {
                     if self.wm.layout.has_window(&id) {
@@ -1240,7 +1254,11 @@ impl DaemonState {
             }
             TapEvent::InteractiveMoveBegin(pt) => {
                 if let Some((win_id, out, local_pt)) = self.hit_window_and_output(pt) {
-                    if self.wm.layout.interactive_move_begin(win_id, &out, local_pt) {
+                    if self
+                        .wm
+                        .layout
+                        .interactive_move_begin(win_id, &out, local_pt)
+                    {
                         self.active_drag = Some(ActiveDrag::Move {
                             window_id: win_id,
                             start_pt: pt,
@@ -1257,7 +1275,8 @@ impl DaemonState {
                 {
                     if let Some((out, local_pt)) = self.output_at_point(pt) {
                         let delta = Point::from((pt.x - start_pt.x, pt.y - start_pt.y));
-                        self.wm.layout
+                        self.wm
+                            .layout
                             .interactive_move_update(&window_id, delta, out, local_pt);
                         self.commit_and_sync(false);
                     }
@@ -1475,9 +1494,8 @@ impl DaemonState {
             Request::Windows => Ok(Response::Windows(self.ipc_windows())),
             Request::FocusedWindow => {
                 let focused_id = self.wm.layout.focus_window_id().copied();
-                let win = focused_id.and_then(|id| {
-                    self.ipc_windows().into_iter().find(|w| w.id == id)
-                });
+                let win =
+                    focused_id.and_then(|id| self.ipc_windows().into_iter().find(|w| w.id == id));
                 Ok(Response::FocusedWindow(win))
             }
             Request::OverviewState => Ok(Response::OverviewState(IpcOverview {
@@ -1598,7 +1616,8 @@ impl DaemonState {
                     }
                 }
                 GestureEvent::ViewOffsetUpdate { delta_x, timestamp } => {
-                    self.wm.layout
+                    self.wm
+                        .layout
                         .view_offset_gesture_update(delta_x, timestamp, true);
                 }
                 GestureEvent::ViewOffsetEnd => {
@@ -1611,7 +1630,8 @@ impl DaemonState {
                     }
                 }
                 GestureEvent::WorkspaceUpdate { delta_y, timestamp } => {
-                    self.wm.layout
+                    self.wm
+                        .layout
                         .workspace_switch_gesture_update(delta_y, timestamp, true);
                 }
                 GestureEvent::WorkspaceEnd => {
@@ -1789,11 +1809,7 @@ impl DaemonState {
         }
         match (&wanted, self.wm.switcher.as_ref()) {
             (Some(drawn), Some(sw)) => {
-                let display = self
-                    .displays
-                    .get(&sw.output)
-                    .cloned()
-                    .or(active_display);
+                let display = self.displays.get(&sw.output).cloned().or(active_display);
                 let Some(display) = display else { return };
                 let cards: Vec<SwitcherCard> = sw
                     .visible()
@@ -1945,7 +1961,10 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    println!("\nComputed window placements ({}):", state.last_placements.len());
+    println!(
+        "\nComputed window placements ({}):",
+        state.last_placements.len()
+    );
     for p in &state.last_placements {
         let info = state
             .wm

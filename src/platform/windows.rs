@@ -34,7 +34,10 @@ use super::ax::{self, AxElement, WindowKind};
 use super::ffi::*;
 
 /// An NSWorkspace notification and the event it becomes for the app's pid.
-type NotificationSpec<'a> = (&'a objc2_foundation::NSNotificationName, fn(pid_t) -> WindowEvent);
+type NotificationSpec<'a> = (
+    &'a objc2_foundation::NSNotificationName,
+    fn(pid_t) -> WindowEvent,
+);
 
 /// Snapshot of a discovered macOS window.
 #[derive(Debug, Clone)]
@@ -59,12 +62,34 @@ pub enum WindowEvent {
     AppActivated(pid_t),
     AppHidden(pid_t),
     AppUnhidden(pid_t),
-    WindowCreated { pid: pid_t, element: AxElement },
-    WindowDestroyed { pid: pid_t, wid: Option<CGWindowID>, element: AxElement },
-    FocusedWindowChanged { pid: pid_t, element: AxElement },
-    TitleChanged { #[allow(dead_code)] pid: pid_t, element: AxElement },
-    MovedOrResized { #[allow(dead_code)] pid: pid_t, element: AxElement },
-    Minimized { pid: pid_t, element: AxElement, minimized: bool },
+    WindowCreated {
+        pid: pid_t,
+        element: AxElement,
+    },
+    WindowDestroyed {
+        pid: pid_t,
+        wid: Option<CGWindowID>,
+        element: AxElement,
+    },
+    FocusedWindowChanged {
+        pid: pid_t,
+        element: AxElement,
+    },
+    TitleChanged {
+        #[allow(dead_code)]
+        pid: pid_t,
+        element: AxElement,
+    },
+    MovedOrResized {
+        #[allow(dead_code)]
+        pid: pid_t,
+        element: AxElement,
+    },
+    Minimized {
+        pid: pid_t,
+        element: AxElement,
+        minimized: bool,
+    },
     DisplaysChanged,
     SpaceChanged,
 }
@@ -259,8 +284,7 @@ impl WindowWatcher {
         let ws = NSWorkspace::sharedWorkspace();
         let ws_center = ws.notificationCenter();
 
-        let make_app_handler = |sender: Rc<dyn Fn(WindowEvent)>,
-                                mk: fn(pid_t) -> WindowEvent| {
+        let make_app_handler = |sender: Rc<dyn Fn(WindowEvent)>, mk: fn(pid_t) -> WindowEvent| {
             RcBlock::new(move |notif: std::ptr::NonNull<NSNotification>| {
                 guard("an app notification", (), || {
                     let notif = unsafe { notif.as_ref() };

@@ -244,7 +244,8 @@ pub fn send_request(socket_path: Option<&Path>, request: Request) -> Result<Repl
         .unwrap_or_else(default_socket_path);
     let mut sock = niri_ipc::socket::Socket::connect_to(&path)
         .with_context(|| format!("failed to connect to makiwm socket at {}", path.display()))?;
-    sock.send(request).context("failed to communicate with makiwm")
+    sock.send(request)
+        .context("failed to communicate with makiwm")
 }
 
 /// Connects to the daemon's `EventStream` and prints incoming `niri_ipc::Event`s until EOF.

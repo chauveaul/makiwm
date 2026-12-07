@@ -23,11 +23,17 @@ use super::RunLoopWaker;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GestureEvent {
     ViewOffsetBegin,
-    ViewOffsetUpdate { delta_x: f64, timestamp: Duration },
+    ViewOffsetUpdate {
+        delta_x: f64,
+        timestamp: Duration,
+    },
     ViewOffsetEnd,
 
     WorkspaceBegin,
-    WorkspaceUpdate { delta_y: f64, timestamp: Duration },
+    WorkspaceUpdate {
+        delta_y: f64,
+        timestamp: Duration,
+    },
     WorkspaceEnd,
 
     /// Discrete 3-finger swipe up: triggers `toggle-overview` (same as `Mod+O`).
@@ -78,11 +84,15 @@ const MT_TOUCH_STATE_TOUCHING: u32 = 4;
 enum ActiveGesture {
     None,
     /// Fingers are down (3 or 4), waiting for movement past deadzone to lock axis.
-    Pending { fingers: usize },
+    Pending {
+        fingers: usize,
+    },
     ViewOffset,
     Workspace,
     /// Discrete gesture (e.g. 3-finger swipe up/down) already fired; wait for finger lift.
-    Consumed { min_fingers: usize },
+    Consumed {
+        min_fingers: usize,
+    },
 }
 
 /// Pure gesture state machine (unit-testable without real multitouch hardware).
@@ -243,8 +253,13 @@ impl GestureRecognizer {
 }
 
 type MTDeviceRef = *const c_void;
-type MTContactCallback =
-    unsafe extern "C" fn(device: MTDeviceRef, data: *const MTTouch, n_fingers: i32, timestamp: f64, frame: i32) -> i32;
+type MTContactCallback = unsafe extern "C" fn(
+    device: MTDeviceRef,
+    data: *const MTTouch,
+    n_fingers: i32,
+    timestamp: f64,
+    frame: i32,
+) -> i32;
 
 struct MtFns {
     create_list: unsafe extern "C" fn() -> CFArrayRef,
@@ -265,7 +280,9 @@ static MT_STATE: Mutex<Option<GlobalMtState>> = Mutex::new(None);
 /// Locks `MT_STATE`. A panic while it was held (caught by `guard`) poisons the lock, but the
 /// state is still usable, so recover it rather than panic or turn gestures off.
 fn mt_state() -> std::sync::MutexGuard<'static, Option<GlobalMtState>> {
-    MT_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    MT_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 unsafe extern "C" fn mt_frame_callback(
@@ -338,11 +355,23 @@ fn load_mt_fns() -> Option<MtFns> {
             (!p.is_null()).then_some(p)
         };
         Some(MtFns {
-            create_list: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> CFArrayRef>(get(c"MTDeviceCreateList")?),
-            register_cb: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, MTContactCallback)>(get(c"MTRegisterContactFrameCallback")?),
-            unregister_cb: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, MTContactCallback)>(get(c"MTUnregisterContactFrameCallback")?),
-            start: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, i32)>(get(c"MTDeviceStart")?),
-            stop: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef)>(get(c"MTDeviceStop")?),
+            create_list: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> CFArrayRef>(
+                get(c"MTDeviceCreateList")?,
+            ),
+            register_cb: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(MTDeviceRef, MTContactCallback),
+            >(get(c"MTRegisterContactFrameCallback")?),
+            unregister_cb: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(MTDeviceRef, MTContactCallback),
+            >(get(c"MTUnregisterContactFrameCallback")?),
+            start: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, i32)>(get(
+                c"MTDeviceStart",
+            )?),
+            stop: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef)>(get(
+                c"MTDeviceStop",
+            )?),
         })
     }
 }

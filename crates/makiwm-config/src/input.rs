@@ -8,8 +8,8 @@ use knuffel::errors::DecodeError;
 use knuffel::DecodeScalar;
 use miette::miette;
 // makiwm: smithay types replaced by crate::compat.
-use crate::compat::{keysyms, Keysym, XkbConfig};
 use crate::compat::input;
+use crate::compat::{keysyms, Keysym, XkbConfig};
 
 use crate::binds::Modifiers;
 use crate::utils::{expand_home_path, Flag, MergeWith, Percent};

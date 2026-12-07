@@ -5,7 +5,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSNumber, NSString};
 
-use super::ffi::{CGRect, CGDirectDisplayID};
+use super::ffi::{CGDirectDisplayID, CGRect};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Display {

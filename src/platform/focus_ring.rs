@@ -233,6 +233,10 @@ mod tests {
 
         let inside = CGRect::new(96.0, 96.0, 208.0, 108.0);
         let c = clamp_rect(inside, display);
-        assert_eq!((c.origin.x, c.size.width), (96.0, 208.0), "rings inside are untouched");
+        assert_eq!(
+            (c.origin.x, c.size.width),
+            (96.0, 208.0),
+            "rings inside are untouched"
+        );
     }
 }

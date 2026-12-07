@@ -421,7 +421,10 @@ unsafe fn capture_whole_window(
 }
 
 /// `SLSHWCaptureWindowList` for one window; returns an owned `CGImageRef`.
-unsafe fn capture_visible_part(sl: &super::ffi::SkyLight, wid: CGWindowID) -> Option<*const c_void> {
+unsafe fn capture_visible_part(
+    sl: &super::ffi::SkyLight,
+    wid: CGWindowID,
+) -> Option<*const c_void> {
     let (conn_fn, cap_fn) = (sl.main_connection_id?, sl.hw_capture_window_list?);
     // 0x200 = kCGSWindowCaptureNominalResolution.
     let arr = unsafe { cap_fn(conn_fn(), &wid, 1, 0x200) };

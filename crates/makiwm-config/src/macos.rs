@@ -112,10 +112,8 @@ mod tests {
         .is_err());
 
         // Across included files, `macos` sections merge field-by-field.
-        let dir = std::env::temp_dir().join(format!(
-            "makiwm-config-macos-merge-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("makiwm-config-macos-merge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let main_path = dir.join("config.kdl");
         let inc_path = dir.join("override.kdl");
