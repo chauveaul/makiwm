@@ -222,6 +222,7 @@ impl DaemonState {
         }
         self.layout_ready = true;
         self.check_other_spaces(true);
+        self.native_fullscreen_focused = windows::system_focused_window_is_native_fullscreen();
 
         if let Some(foc_id) = sys_focused {
             if self.wm.layout.has_window(&foc_id) {
@@ -264,6 +265,7 @@ impl DaemonState {
 
         self.wm.layout.advance_animations();
         self.wm.layout.refresh(true);
+        self.wm.track_focus(&self.config, Instant::now());
 
         let cfg_ref = &self.config;
         self.wm.layout.with_windows_mut(|w, _| {
@@ -276,7 +278,6 @@ impl DaemonState {
 
         let placements = self.wm.layout.window_placements();
         self.last_placements = placements.clone();
-        self.wm.track_focus(&self.config, Instant::now());
 
         if self.dry_run {
             return;

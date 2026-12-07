@@ -111,6 +111,8 @@ pub enum Msg {
     FocusedWindow,
     /// Print overview state.
     OverviewState,
+    /// Print configured keyboard layouts and the active one.
+    KeyboardLayouts,
     /// Continuously stream niri-ipc events as they happen.
     EventStream,
     /// Perform a niri action.
@@ -131,6 +133,7 @@ pub fn msg_to_request(msg: Msg) -> anyhow::Result<Request> {
         Msg::FocusedOutput => Request::FocusedOutput,
         Msg::FocusedWindow => Request::FocusedWindow,
         Msg::OverviewState => Request::OverviewState,
+        Msg::KeyboardLayouts => Request::KeyboardLayouts,
         Msg::EventStream => Request::EventStream,
         Msg::Action { action } => Request::Action(action),
         Msg::RawRequest => {
@@ -183,13 +186,15 @@ pub fn format_response(resp: &Response, json: bool) -> String {
                     .as_deref()
                     .map(|n| format!(" {n:?}"))
                     .unwrap_or_default();
+                let urgent_tag = if w.is_urgent { " [urgent]" } else { "" };
                 lines.push(format!(
-                    "{mark} [{}] idx={}{} output={} active_win={:?}",
+                    "{mark} [{}] idx={}{} output={} active_win={:?}{}",
                     w.id,
                     w.idx,
                     name,
                     w.output.as_deref().unwrap_or("-"),
-                    w.active_window_id
+                    w.active_window_id,
+                    urgent_tag
                 ));
             }
             lines.join("\n")
@@ -199,27 +204,45 @@ pub fn format_response(resp: &Response, json: bool) -> String {
             for w in wins {
                 let mark = if w.is_focused { "*" } else { " " };
                 let float_tag = if w.is_floating { " [floating]" } else { "" };
+                let urgent_tag = if w.is_urgent { " [urgent]" } else { "" };
                 lines.push(format!(
-                    "{mark} id={} ws={:?} app={:?} title={:?}{}",
+                    "{mark} id={} ws={:?} app={:?} title={:?}{}{}",
                     w.id,
                     w.workspace_id,
                     w.app_id.as_deref().unwrap_or(""),
                     w.title.as_deref().unwrap_or(""),
-                    float_tag
+                    float_tag,
+                    urgent_tag
                 ));
             }
             lines.join("\n")
         }
         Response::FocusedWindow(Some(w)) => {
             format!(
-                "Window id={}\n  app_id: {:?}\n  title: {:?}\n  pid: {:?}\n  workspace_id: {:?}\n  floating: {}",
-                w.id, w.app_id, w.title, w.pid, w.workspace_id, w.is_floating
+                "Window id={}\n  app_id: {:?}\n  title: {:?}\n  pid: {:?}\n  workspace_id: {:?}\n  floating: {}\n  urgent: {}",
+                w.id, w.app_id, w.title, w.pid, w.workspace_id, w.is_floating, w.is_urgent
             )
         }
         Response::FocusedWindow(None) => "No focused window.".to_string(),
         Response::FocusedOutput(Some(o)) => format!("Focused output: {:?}", o.name),
         Response::FocusedOutput(None) => "No focused output.".to_string(),
         Response::OverviewState(s) => format!("Overview open: {}", s.is_open),
+        Response::KeyboardLayouts(kl) => {
+            let mut lines = Vec::new();
+            for (i, name) in kl.names.iter().enumerate() {
+                let mark = if i == usize::from(kl.current_idx) {
+                    "*"
+                } else {
+                    " "
+                };
+                lines.push(format!("{mark} [{i}] {name}"));
+            }
+            if lines.is_empty() {
+                "No keyboard layouts.".to_string()
+            } else {
+                lines.join("\n")
+            }
+        }
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| format!("{other:?}")),
     }
 }
