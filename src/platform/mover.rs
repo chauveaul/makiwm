@@ -208,15 +208,16 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
 
     // Fast path: if only position changed and the Dock scripting addition is active,
     // move directly through SkyLight (instant + allows fully off-screen coordinates).
-    if !req.size_changed && sa.is_active() {
-        if sa.move_window(
+    if !req.size_changed
+        && sa.is_active()
+        && sa.move_window(
             req.wid,
             target.origin.x.round() as i32,
             target.origin.y.round() as i32,
-        ) {
-            let _ = sa.set_opacity(req.wid, if req.off_screen { 0.0 } else { 1.0 }, 0.0);
-            return;
-        }
+        )
+    {
+        let _ = sa.set_opacity(req.wid, if req.off_screen { 0.0 } else { 1.0 }, 0.0);
+        return;
     }
 
     // Electron / Chromium / Firefox animate AX resizes slowly when AXEnhancedUserInterface is on.

@@ -52,10 +52,8 @@ impl ScriptingAddition {
             enabled: AtomicBool::new(enabled),
             available: AtomicBool::new(false),
         };
-        if enabled {
-            if sa.probe().is_none() {
-                sa.try_auto_load();
-            }
+        if enabled && sa.probe().is_none() {
+            sa.try_auto_load();
         }
         sa
     }

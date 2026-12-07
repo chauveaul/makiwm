@@ -33,6 +33,9 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 use super::ax::{self, AxElement, WindowKind};
 use super::ffi::*;
 
+/// An NSWorkspace notification and the event it becomes for the app's pid.
+type NotificationSpec<'a> = (&'a objc2_foundation::NSNotificationName, fn(pid_t) -> WindowEvent);
+
 /// Snapshot of a discovered macOS window.
 #[derive(Debug, Clone)]
 pub struct DiscoveredWindow {
@@ -269,7 +272,7 @@ impl WindowWatcher {
         };
 
         unsafe {
-            let specs: [(&objc2_foundation::NSNotificationName, fn(pid_t) -> WindowEvent); 5] = [
+            let specs: [NotificationSpec; 5] = [
                 (
                     NSWorkspaceDidLaunchApplicationNotification,
                     WindowEvent::AppLaunched,

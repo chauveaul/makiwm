@@ -338,11 +338,11 @@ fn load_mt_fns() -> Option<MtFns> {
             (!p.is_null()).then_some(p)
         };
         Some(MtFns {
-            create_list: std::mem::transmute(get(c"MTDeviceCreateList")?),
-            register_cb: std::mem::transmute(get(c"MTRegisterContactFrameCallback")?),
-            unregister_cb: std::mem::transmute(get(c"MTUnregisterContactFrameCallback")?),
-            start: std::mem::transmute(get(c"MTDeviceStart")?),
-            stop: std::mem::transmute(get(c"MTDeviceStop")?),
+            create_list: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> CFArrayRef>(get(c"MTDeviceCreateList")?),
+            register_cb: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, MTContactCallback)>(get(c"MTRegisterContactFrameCallback")?),
+            unregister_cb: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, MTContactCallback)>(get(c"MTUnregisterContactFrameCallback")?),
+            start: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef, i32)>(get(c"MTDeviceStart")?),
+            stop: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(MTDeviceRef)>(get(c"MTDeviceStop")?),
         })
     }
 }

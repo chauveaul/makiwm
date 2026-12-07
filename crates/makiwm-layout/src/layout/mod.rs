@@ -2483,8 +2483,7 @@ impl<W: LayoutElement> Layout<W> {
                     let rect_global =
                         Rectangle::new(output_loc + rect_in_output.loc, rect_in_output.size);
                     let moving_between = tile.is_moving_between_workspaces();
-                    let visible = (ws_shown || moving_between)
-                        && (floating_visible || moving_between)
+                    let visible = ((ws_shown && floating_visible) || moving_between)
                         && rect_in_output.intersection(output_geo).is_some();
 
                     placements.push(WindowPlacement {
