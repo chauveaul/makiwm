@@ -1,0 +1,17 @@
+[package]
+name = "makiwm-layout"
+version.workspace = true
+description = "niri's scrollable-tiling layout engine, ported to run headless for makiwm"
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+niri-ipc = { path = "../niri-ipc" }
+niri_config = { package = "makiwm-config", path = "../makiwm-config" }
+tracing.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
