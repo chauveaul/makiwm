@@ -28,6 +28,18 @@ pub enum TapEvent {
     MouseMoved(CGPoint),
     OverviewClick(CGPoint),
     OverviewClose,
+    InteractiveMoveBegin(CGPoint),
+    InteractiveMoveUpdate(CGPoint),
+    InteractiveMoveEnd,
+    InteractiveResizeBegin(CGPoint),
+    InteractiveResizeUpdate(CGPoint),
+    InteractiveResizeEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Move,
+    Resize,
 }
 
 struct TapContext {
@@ -37,6 +49,7 @@ struct TapContext {
     focus_follows_mouse: bool,
     listen_only: bool,
     overview_open: Rc<Cell<bool>>,
+    drag_mode: Option<DragMode>,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
     /// suppressing tap-release modifier-only binds (like bare `Mod` release).
@@ -67,8 +80,10 @@ impl EventTap {
             kCGEventFlagsChanged,
             kCGEventScrollWheel,
             kCGEventLeftMouseDown,
+            kCGEventLeftMouseDragged,
             kCGEventLeftMouseUp,
             kCGEventRightMouseDown,
+            kCGEventRightMouseDragged,
             kCGEventRightMouseUp,
             kCGEventOtherMouseDown,
             kCGEventOtherMouseUp,
@@ -85,6 +100,7 @@ impl EventTap {
             focus_follows_mouse,
             listen_only,
             overview_open,
+            drag_mode: None,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
         }));
@@ -107,8 +123,8 @@ impl EventTap {
         };
         if tap.is_null() {
             unsafe { drop(Box::from_raw(ctx)) };
-            tracing::warn!(
-                "CGEventTapCreate returned null — grant Accessibility & Input Monitoring permissions"
+            tracing::debug!(
+                "CGEventTapCreate returned null — waiting for Accessibility & Input Monitoring permissions"
             );
             return None;
         }
@@ -168,6 +184,41 @@ unsafe extern "C" fn tap_callback(
             (ctx.on_event)(TapEvent::MouseMoved(loc));
         }
         return event;
+    }
+
+    // Active Mod+Drag interactive move / resize continuation & end.
+    if let Some(mode) = ctx.drag_mode {
+        match (mode, etype) {
+            (DragMode::Move, kCGEventLeftMouseDragged) => {
+                let loc = unsafe { CGEventGetLocation(event) };
+                (ctx.on_event)(TapEvent::InteractiveMoveUpdate(loc));
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            (DragMode::Move, kCGEventLeftMouseUp) => {
+                ctx.drag_mode = None;
+                (ctx.on_event)(TapEvent::InteractiveMoveEnd);
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            (DragMode::Resize, kCGEventRightMouseDragged) => {
+                let loc = unsafe { CGEventGetLocation(event) };
+                (ctx.on_event)(TapEvent::InteractiveResizeUpdate(loc));
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            (DragMode::Resize, kCGEventRightMouseUp) => {
+                ctx.drag_mode = None;
+                (ctx.on_event)(TapEvent::InteractiveResizeEnd);
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+            _ => {}
+        }
     }
 
     let flags = unsafe { CGEventGetFlags(event) };
@@ -271,16 +322,46 @@ unsafe extern "C" fn tap_callback(
             };
             trigger.and_then(|t| ctx.matcher.borrow_mut().match_trigger(t, mods, true))
         }
-        kCGEventLeftMouseDown | kCGEventLeftMouseUp => ctx.matcher.borrow_mut().match_trigger(
-            Trigger::MouseLeft,
-            mods,
-            etype == kCGEventLeftMouseDown,
-        ),
-        kCGEventRightMouseDown | kCGEventRightMouseUp => ctx.matcher.borrow_mut().match_trigger(
-            Trigger::MouseRight,
-            mods,
-            etype == kCGEventRightMouseDown,
-        ),
+        kCGEventLeftMouseDown | kCGEventLeftMouseUp => {
+            let m = ctx.matcher.borrow_mut().match_trigger(
+                Trigger::MouseLeft,
+                mods,
+                etype == kCGEventLeftMouseDown,
+            );
+            if m.is_none() && etype == kCGEventLeftMouseDown {
+                let mod_bits = ctx.matcher.borrow().compositor_mod().to_modifiers();
+                if mods == mod_bits {
+                    ctx.other_input_while_mod_held = true;
+                    ctx.drag_mode = Some(DragMode::Move);
+                    let loc = unsafe { CGEventGetLocation(event) };
+                    (ctx.on_event)(TapEvent::InteractiveMoveBegin(loc));
+                    if !ctx.listen_only {
+                        return std::ptr::null();
+                    }
+                }
+            }
+            m
+        }
+        kCGEventRightMouseDown | kCGEventRightMouseUp => {
+            let m = ctx.matcher.borrow_mut().match_trigger(
+                Trigger::MouseRight,
+                mods,
+                etype == kCGEventRightMouseDown,
+            );
+            if m.is_none() && etype == kCGEventRightMouseDown {
+                let mod_bits = ctx.matcher.borrow().compositor_mod().to_modifiers();
+                if mods == mod_bits {
+                    ctx.other_input_while_mod_held = true;
+                    ctx.drag_mode = Some(DragMode::Resize);
+                    let loc = unsafe { CGEventGetLocation(event) };
+                    (ctx.on_event)(TapEvent::InteractiveResizeBegin(loc));
+                    if !ctx.listen_only {
+                        return std::ptr::null();
+                    }
+                }
+            }
+            m
+        }
         kCGEventOtherMouseDown | kCGEventOtherMouseUp => {
             let btn = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) };
             let trigger = match btn {

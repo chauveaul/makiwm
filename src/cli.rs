@@ -89,6 +89,8 @@ pub enum Msg {
     FocusedWindow,
     /// Print overview state.
     OverviewState,
+    /// Continuously stream niri-ipc events as they happen.
+    EventStream,
     /// Perform a niri action.
     Action {
         #[command(subcommand)]
@@ -107,6 +109,7 @@ pub fn msg_to_request(msg: Msg) -> anyhow::Result<Request> {
         Msg::FocusedOutput => Request::FocusedOutput,
         Msg::FocusedWindow => Request::FocusedWindow,
         Msg::OverviewState => Request::OverviewState,
+        Msg::EventStream => Request::EventStream,
         Msg::Action { action } => Request::Action(action),
         Msg::RawRequest => {
             use std::io::Read;

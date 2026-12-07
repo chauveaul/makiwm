@@ -98,6 +98,7 @@ pub const kCGEventRightMouseDown: u32 = 3;
 pub const kCGEventRightMouseUp: u32 = 4;
 pub const kCGEventMouseMoved: u32 = 5;
 pub const kCGEventLeftMouseDragged: u32 = 6;
+pub const kCGEventRightMouseDragged: u32 = 7;
 pub const kCGEventKeyDown: u32 = 10;
 pub const kCGEventKeyUp: u32 = 11;
 pub const kCGEventFlagsChanged: u32 = 12;

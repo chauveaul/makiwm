@@ -3,6 +3,7 @@
 <p align="center">Niri's little brother, a scrollable-tiling window manager for macOS, written in Rust.</p>
 
 <p align="center">
+  <a href="https://github.com/chauveaul/makiwm/actions/workflows/ci.yml"><img src="https://github.com/chauveaul/makiwm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/chauveaul/makiwm/releases"><img src="https://img.shields.io/github/v/release/chauveaul/makiwm?include_prereleases" alt="Latest release"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/chauveaul/makiwm" alt="GPL-3.0 license"></a>
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000" alt="macOS Apple Silicon">
@@ -23,11 +24,19 @@ It is a single native Rust binary with zero Electron or scripting-runtime overhe
 - **Interactive live Overview (`Mod+O`).** Captures live window thumbnails via SkyLight and renders your zoomed-out workspace strip on a dimmed per-monitor backdrop with full keyboard navigation and click-to-focus.
 - **Non-blocking per-app movers.** Dedicated per-PID coalescing worker threads prevent a single slow Electron/Xcode window from stalling animations across the rest of your desktop.
 - **Optional Dock scripting addition (SIP off).** Automatically attaches to a yabai-compatible Dock scripting addition for instant SkyLight moves and true off-screen columns with zero edge peeking; falls back cleanly to Accessibility when unavailable.
-- **niri-compatible IPC.** Speaks `niri-ipc` JSON-lines over `$MAKIWM_SOCKET` (also exported as `$NIRI_SOCKET`), with full `makiwm msg` CLI support.
+- **Trackpad 3/4-finger swipe gestures.** 3-finger horizontal swipes scroll columns 1:1 with niri rubber-band physics, 3-finger vertical swipes switch workspaces, and 4-finger vertical swipes open/close Overview.
+- **Interactive drag move & resize.** Hold `Mod + Left Drag` to reorder columns or move windows across monitors, and `Mod + Right Drag` to resize from the nearest corner. Accidental titlebar drags or double-click zooms snap tiled windows cleanly back into place.
+- **Native menu bar strip & live `EventStream` IPC.** Speaks `niri-ipc` JSON-lines over `$MAKIWM_SOCKET` (also exported as `$NIRI_SOCKET`), including `makiwm msg event-stream` for SketchyBar/Übersicht, alongside a minimal native menu bar workspace indicator.
 
 ## Install
 
-**Homebrew** (macOS Apple Silicon):
+**Homebrew Cask (recommended — installs `/Applications/makiwm.app` + `makiwm` CLI, keeping a stable app path across upgrades):**
+
+```bash
+brew install --cask chauveaul/tap/makiwm
+```
+
+**Homebrew Formula (CLI + `brew services`):**
 
 ```bash
 brew install chauveaul/tap/makiwm
@@ -75,6 +84,7 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | `makiwm sa-status` | Check SIP status, Dock scripting addition handshake, and setup instructions |
 | `makiwm msg outputs` / `workspaces` / `windows` | Query live state (add `--json` for machine-readable output) |
 | `makiwm msg focused-output` / `focused-window` | Inspect the currently focused display or window |
+| `makiwm msg event-stream` | Stream live `niri-ipc` events (`WorkspacesChanged`, `WindowsChanged`, `WindowFocusChanged`, `OverviewOpenedOrClosed`) |
 | `makiwm msg action <action>` | Trigger any niri action (e.g. `focus-column-right`, `set-column-width +10%`, `adjust-column-seam +5%`, `toggle-overview`) |
 
 ## Configuration

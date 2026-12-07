@@ -47,6 +47,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Sub::Msg { socket, json, msg }) => {
+            if matches!(msg, cli::Msg::EventStream) {
+                return ipc::stream_events(socket.as_deref(), json);
+            }
             let req = msg_to_request(msg)?;
             let reply = ipc::send_request(socket.as_deref(), req)?;
             match reply {

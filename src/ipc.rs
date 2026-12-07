@@ -1,4 +1,5 @@
-//! Unix domain socket IPC server & client speaking `niri_ipc`'s JSON-lines protocol.
+//! Unix domain socket IPC server & client speaking `niri_ipc`'s JSON-lines protocol,
+//! including continuous `Request::EventStream` broadcasting for bars like SketchyBar/Übersicht.
 //!
 //! Listening on `$MAKIWM_SOCKET` (or `/tmp/makiwm-<uid>.sock`), makiwm speaks the exact same
 //! `niri_ipc::{Request, Reply, Response, Event}` wire format as upstream niri. Child processes
@@ -8,10 +9,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
-use niri_ipc::{Reply, Request};
+use niri_ipc::{Event, Reply, Request, Response};
 
 use crate::platform::RunLoopWaker;
 
@@ -37,18 +39,21 @@ pub fn default_socket_path() -> PathBuf {
 pub struct IncomingRequest {
     pub request: Request,
     pub reply_tx: Sender<Reply>,
+    /// Populated only for `Request::EventStream`: initial snapshot events to send immediately.
+    pub event_stream_tx: Option<Sender<String>>,
 }
 
-/// Background Unix socket server forwarding decoded `Request`s onto the daemon's main loop.
+/// Background Unix socket server forwarding decoded `Request`s onto the daemon's main loop
+/// and broadcasting `niri_ipc::Event` JSON lines to all active `EventStream` subscribers.
 pub struct IpcServer {
     path: PathBuf,
     rx: Receiver<IncomingRequest>,
+    subscribers: Arc<Mutex<Vec<Sender<String>>>>,
 }
 
 impl IpcServer {
     pub fn bind(path: PathBuf, waker: RunLoopWaker) -> Result<Self> {
         if path.exists() {
-            // Remove stale socket if no live server is listening.
             if UnixStream::connect(&path).is_ok() {
                 anyhow::bail!(
                     "another makiwm instance is already listening at {}",
@@ -62,6 +67,7 @@ impl IpcServer {
             .with_context(|| format!("failed to bind IPC socket at {}", path.display()))?;
 
         let (tx, rx) = mpsc::channel();
+        let subscribers: Arc<Mutex<Vec<Sender<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let sock_path = path.clone();
 
         thread::Builder::new()
@@ -82,7 +88,11 @@ impl IpcServer {
                 }
             })?;
 
-        Ok(Self { path, rx })
+        Ok(Self {
+            path,
+            rx,
+            subscribers,
+        })
     }
 
     #[allow(dead_code)]
@@ -93,6 +103,36 @@ impl IpcServer {
     /// Drains all queued IPC requests without blocking.
     pub fn try_recv(&self) -> Option<IncomingRequest> {
         self.rx.try_recv().ok()
+    }
+
+    /// Registers a new `EventStream` client and sends its initial state snapshot events.
+    pub fn add_event_subscriber(&self, sub_tx: Sender<String>, initial_events: Vec<Event>) {
+        for ev in initial_events {
+            if let Ok(mut line) = serde_json::to_string(&ev) {
+                line.push('\n');
+                if sub_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        }
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(sub_tx);
+        }
+    }
+
+    /// Broadcasts a `niri_ipc::Event` to all connected `EventStream` subscribers.
+    pub fn broadcast_event(&self, event: &Event) {
+        let Ok(mut subs) = self.subscribers.lock() else {
+            return;
+        };
+        if subs.is_empty() {
+            return;
+        }
+        let Ok(mut line) = serde_json::to_string(event) else {
+            return;
+        };
+        line.push('\n');
+        subs.retain(|tx| tx.send(line.clone()).is_ok());
     }
 }
 
@@ -130,8 +170,51 @@ fn handle_client(stream: UnixStream, tx: Sender<IncomingRequest>, waker: RunLoop
             }
         };
 
+        if matches!(request, Request::EventStream) {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel::<String>();
+            if tx
+                .send(IncomingRequest {
+                    request,
+                    reply_tx,
+                    event_stream_tx: Some(ev_tx),
+                })
+                .is_err()
+            {
+                break;
+            }
+            waker.wake();
+
+            match reply_rx.recv() {
+                Ok(reply) => {
+                    if write_reply(&mut writer, &reply).is_err() {
+                        break;
+                    }
+                    if !matches!(reply, Ok(Response::Handled)) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+
+            // Stream JSON-line events until client disconnects.
+            for ev_line in ev_rx {
+                if writer.write_all(ev_line.as_bytes()).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            break;
+        }
+
         let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.send(IncomingRequest { request, reply_tx }).is_err() {
+        if tx
+            .send(IncomingRequest {
+                request,
+                reply_tx,
+                event_stream_tx: None,
+            })
+            .is_err()
+        {
             break;
         }
         waker.wake();
@@ -162,4 +245,26 @@ pub fn send_request(socket_path: Option<&Path>, request: Request) -> Result<Repl
     let mut sock = niri_ipc::socket::Socket::connect_to(&path)
         .with_context(|| format!("failed to connect to makiwm socket at {}", path.display()))?;
     sock.send(request).context("failed to communicate with makiwm")
+}
+
+/// Connects to the daemon's `EventStream` and prints incoming `niri_ipc::Event`s until EOF.
+pub fn stream_events(socket_path: Option<&Path>, json: bool) -> Result<()> {
+    let path = socket_path
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let mut sock = niri_ipc::socket::Socket::connect_to(&path)
+        .with_context(|| format!("failed to connect to makiwm socket at {}", path.display()))?;
+    let reply = sock.send(Request::EventStream)?;
+    if let Err(err) = reply {
+        anyhow::bail!("EventStream rejected: {err}");
+    }
+    let mut read_event = sock.read_events();
+    while let Ok(ev) = read_event() {
+        if json {
+            println!("{}", serde_json::to_string(&ev)?);
+        } else {
+            println!("{ev:?}");
+        }
+    }
+    Ok(())
 }

@@ -13,7 +13,8 @@ use anyhow::Result;
 use makiwm_layout::geometry::{Logical, Point, Rectangle, Size, Transform};
 use makiwm_layout::{
     ActivateWindow, AddWindowTarget, AnimationSnapshot, Clock, Layout, LayoutElement, Output,
-    ResolvedWindowRules, ScrollDirection, SizingMode, Transaction, WindowPlacement, WorkspaceId,
+    ResizeEdge, ResolvedWindowRules, ScrollDirection, SizingMode, Transaction, WindowPlacement,
+    WorkspaceId,
 };
 use niri_config::binds::Action;
 use niri_config::input::ModKey;
@@ -22,8 +23,8 @@ use niri_config::output::OutputName;
 use niri_config::window_rule::Match;
 use niri_config::{Config, WorkspaceReference};
 use niri_ipc::{
-    LogicalOutput, Output as IpcOutput, Overview as IpcOverview, Reply, Request, Response,
-    Window as IpcWindow, Workspace as IpcWorkspace,
+    Event as IpcEvent, LogicalOutput, Output as IpcOutput, Overview as IpcOverview, Reply, Request,
+    Response, Window as IpcWindow, Workspace as IpcWorkspace,
 };
 use objc2::MainThreadMarker;
 
@@ -32,10 +33,12 @@ use crate::ipc::{self, IpcServer, MAKIWM_SOCKET_ENV};
 use crate::platform::ax::{self, AxElement, WindowKind};
 use crate::platform::displays::{self, Display};
 use crate::platform::event_tap::{EventTap, TapEvent};
-use crate::platform::ffi::{pid_t, CGRect, CGWindowID};
+use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
 use crate::platform::focus_ring::FocusRingOverlay;
+use crate::platform::gestures::{GestureEvent, TrackpadGestures};
 use crate::platform::keymap::BindMatcher;
+use crate::platform::menubar::MenuBarIndicator;
 use crate::platform::mover::WindowMover;
 use crate::platform::overview::OverviewOverlay;
 use crate::platform::sa::ScriptingAddition;
@@ -300,6 +303,12 @@ impl LayoutElement for MacWindow {
     fn set_preferred_scale_transform(&self, _scale: makiwm_layout::Scale, _transform: Transform) {}
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ActiveDrag {
+    Move { window_id: u64, start_pt: CGPoint },
+    Resize { window_id: u64, start_pt: CGPoint },
+}
+
 /// Core daemon state held on the main thread.
 struct DaemonState {
     config: Config,
@@ -325,8 +334,12 @@ struct DaemonState {
     last_sa_poll: Instant,
     /// Whether Accessibility permission was granted and initial window discovery ran.
     ax_ready: bool,
+    /// Active Mod+Drag interactive move or resize.
+    active_drag: Option<ActiveDrag>,
     /// Pending IPC server (None in dry-run).
     ipc_server: Option<IpcServer>,
+    /// Multitouch trackpad gesture recognizer (None in dry-run).
+    gestures: Option<TrackpadGestures>,
     /// Window watcher (for watching newly launched apps).
     watcher: Option<WindowWatcher>,
     /// Global CGEventTap (stored on state so it can hot-attach as soon as permissions are granted).
@@ -335,10 +348,17 @@ struct DaemonState {
     focus_ring: Option<FocusRingOverlay>,
     /// Interactive live Overview overlay (None in dry-run).
     overview: Option<OverviewOverlay>,
+    /// Native macOS menu bar workspace indicator (None in dry-run).
+    menubar: Option<MenuBarIndicator>,
     /// Shared flag read by `CGEventTap` so clicks & Esc/Return are intercepted during Overview.
     overview_open_flag: Rc<Cell<bool>>,
-    /// Cached placements for hit-testing (focus-follows-mouse).
+    /// Cached placements for hit-testing (focus-follows-mouse & drag start).
     last_placements: Vec<WindowPlacement<u64>>,
+    /// Last broadcast IPC snapshots so we only emit EventStream updates when state actually changes.
+    last_ipc_workspaces: Vec<IpcWorkspace>,
+    last_ipc_windows_json: String,
+    last_ipc_focused: Option<u64>,
+    last_ipc_overview: bool,
 }
 
 impl DaemonState {
@@ -360,8 +380,8 @@ impl DaemonState {
         )));
 
         let corner_radius = resolve_corner_radius(&config);
-        let (focus_ring, overview) = if dry_run {
-            (None, None)
+        let (focus_ring, overview, menubar) = if dry_run {
+            (None, None, None)
         } else {
             let ring_color = config
                 .layout
@@ -382,6 +402,7 @@ impl DaemonState {
                     config.layout.focus_ring.width,
                     corner_radius,
                 )),
+                Some(MenuBarIndicator::new(mtm)),
             )
         };
 
@@ -402,13 +423,20 @@ impl DaemonState {
             last_config_poll: Instant::now(),
             last_sa_poll: Instant::now(),
             ax_ready: ax::is_trusted(false),
+            active_drag: None,
             ipc_server: None,
+            gestures: None,
             watcher: None,
             event_tap: None,
             focus_ring,
             overview,
+            menubar,
             overview_open_flag: Rc::new(Cell::new(false)),
             last_placements: Vec::new(),
+            last_ipc_workspaces: Vec::new(),
+            last_ipc_windows_json: String::new(),
+            last_ipc_focused: None,
+            last_ipc_overview: false,
         };
 
         state.sync_displays(mtm);
@@ -676,6 +704,7 @@ impl DaemonState {
             if let Some(ref mut ov) = self.overview {
                 ov.sync(&displays, &placements);
             }
+            self.sync_menubar_and_events();
             return;
         }
 
@@ -691,6 +720,43 @@ impl DaemonState {
 
         if sync_os_focus || just_closed_overview {
             self.sync_focus_to_macos();
+        }
+        self.sync_menubar_and_events();
+    }
+
+    fn sync_menubar_and_events(&mut self) {
+        let overview_open = self.layout.is_overview_open();
+        let workspaces = self.ipc_workspaces();
+        let windows = self.ipc_windows();
+        let focused = self.layout.focus_window_id().copied();
+        let perms_ok = self.ax_ready && self.event_tap.is_some();
+
+        if let Some(ref mut mb) = self.menubar {
+            mb.update(&workspaces, perms_ok, overview_open);
+        }
+
+        if let Some(ref srv) = self.ipc_server {
+            if workspaces != self.last_ipc_workspaces {
+                srv.broadcast_event(&IpcEvent::WorkspacesChanged {
+                    workspaces: workspaces.clone(),
+                });
+                self.last_ipc_workspaces = workspaces;
+            }
+            let windows_json = serde_json::to_string(&windows).unwrap_or_default();
+            if windows_json != self.last_ipc_windows_json {
+                srv.broadcast_event(&IpcEvent::WindowsChanged { windows });
+                self.last_ipc_windows_json = windows_json;
+            }
+            if focused != self.last_ipc_focused {
+                srv.broadcast_event(&IpcEvent::WindowFocusChanged { id: focused });
+                self.last_ipc_focused = focused;
+            }
+            if overview_open != self.last_ipc_overview {
+                srv.broadcast_event(&IpcEvent::OverviewOpenedOrClosed {
+                    is_open: overview_open,
+                });
+                self.last_ipc_overview = overview_open;
+            }
         }
     }
 
@@ -987,20 +1053,37 @@ impl DaemonState {
                 if self.mover.is_recent_self_move(wid) {
                     return;
                 }
+                if self.active_drag.is_some() {
+                    return;
+                }
                 if let Some(frame) = element.frame() {
                     let new_sz = Size::from((
                         frame.size.width.round().max(1.0) as i32,
                         frame.size.height.round().max(1.0) as i32,
                     ));
-                    let mut changed = false;
+                    let mut is_floating = false;
+                    let mut found = false;
+                    let mut floating_resized = false;
                     self.layout.with_windows_mut(|w, _| {
-                        if w.id == id && w.is_floating.get() && w.size.get() != new_sz {
-                            w.size.set(new_sz);
-                            changed = true;
+                        if w.id == id {
+                            found = true;
+                            is_floating = w.is_floating.get();
+                            if is_floating && w.size.get() != new_sz {
+                                w.size.set(new_sz);
+                                floating_resized = true;
+                            }
                         }
                     });
-                    if changed {
+                    if floating_resized {
                         self.layout.update_window(&id, None);
+                    } else if found && !is_floating {
+                        // A tiled window was manually dragged or double-clicked to zoom/maximize
+                        // via macOS titlebar controls: snap it right back into its tiled column so
+                        // it never drifts away from the layout or focus ring. (Use Mod+LeftDrag to
+                        // move/reorder columns or Mod+RightDrag to resize.)
+                        self.mover.invalidate_window(wid);
+                        let placements = self.last_placements.clone();
+                        self.apply_placements(&placements);
                     }
                 }
             }
@@ -1066,6 +1149,78 @@ impl DaemonState {
             TapEvent::OverviewClose => {
                 self.layout.close_overview();
                 self.commit_and_sync(true);
+            }
+            TapEvent::InteractiveMoveBegin(pt) => {
+                if let Some((win_id, out, local_pt)) = self.hit_window_and_output(pt) {
+                    if self.layout.interactive_move_begin(win_id, &out, local_pt) {
+                        self.active_drag = Some(ActiveDrag::Move {
+                            window_id: win_id,
+                            start_pt: pt,
+                        });
+                        self.commit_and_sync(false);
+                    }
+                }
+            }
+            TapEvent::InteractiveMoveUpdate(pt) => {
+                if let Some(ActiveDrag::Move {
+                    window_id,
+                    start_pt,
+                }) = self.active_drag
+                {
+                    if let Some((out, local_pt)) = self.output_at_point(pt) {
+                        let delta = Point::from((pt.x - start_pt.x, pt.y - start_pt.y));
+                        self.layout
+                            .interactive_move_update(&window_id, delta, out, local_pt);
+                        self.commit_and_sync(false);
+                    }
+                }
+            }
+            TapEvent::InteractiveMoveEnd => {
+                if let Some(ActiveDrag::Move { window_id, .. }) = self.active_drag.take() {
+                    self.layout.interactive_move_end(&window_id);
+                    self.commit_and_sync(true);
+                }
+            }
+            TapEvent::InteractiveResizeBegin(pt) => {
+                if let Some((win_id, rect)) = self.hit_window_rect(pt) {
+                    let cx = rect.origin.x + rect.size.width * 0.5;
+                    let cy = rect.origin.y + rect.size.height * 0.5;
+                    let mut edges = ResizeEdge::empty();
+                    if pt.x < cx {
+                        edges |= ResizeEdge::LEFT;
+                    } else {
+                        edges |= ResizeEdge::RIGHT;
+                    }
+                    if pt.y < cy {
+                        edges |= ResizeEdge::TOP;
+                    } else {
+                        edges |= ResizeEdge::BOTTOM;
+                    }
+                    if self.layout.interactive_resize_begin(win_id, edges) {
+                        self.active_drag = Some(ActiveDrag::Resize {
+                            window_id: win_id,
+                            start_pt: pt,
+                        });
+                        self.commit_and_sync(false);
+                    }
+                }
+            }
+            TapEvent::InteractiveResizeUpdate(pt) => {
+                if let Some(ActiveDrag::Resize {
+                    window_id,
+                    start_pt,
+                }) = self.active_drag
+                {
+                    let delta = Point::from((pt.x - start_pt.x, pt.y - start_pt.y));
+                    self.layout.interactive_resize_update(&window_id, delta);
+                    self.commit_and_sync(false);
+                }
+            }
+            TapEvent::InteractiveResizeEnd => {
+                if let Some(ActiveDrag::Resize { window_id, .. }) = self.active_drag.take() {
+                    self.layout.interactive_resize_end(&window_id);
+                    self.commit_and_sync(true);
+                }
             }
             TapEvent::MouseMoved(pt) => {
                 if self.config.input.focus_follows_mouse.is_none() {
@@ -1643,6 +1798,9 @@ impl DaemonState {
                 corner_radius,
             );
         }
+        if let Some(ref g) = self.gestures {
+            g.set_natural_scroll(cfg.input.touchpad.natural_scroll);
+        }
         self.config = cfg;
         self.ensure_named_workspaces();
         let cfg_ref = &self.config;
@@ -1735,19 +1893,137 @@ impl DaemonState {
         out
     }
 
+    fn hit_window_rect(&self, pt: CGPoint) -> Option<(u64, CGRect)> {
+        self.last_placements
+            .iter()
+            .rev()
+            .find(|p| {
+                p.visible
+                    && pt.x >= p.rect.loc.x
+                    && pt.x <= p.rect.loc.x + p.rect.size.w
+                    && pt.y >= p.rect.loc.y
+                    && pt.y <= p.rect.loc.y + p.rect.size.h
+            })
+            .map(|p| {
+                (
+                    p.id,
+                    CGRect::new(p.rect.loc.x, p.rect.loc.y, p.rect.size.w, p.rect.size.h),
+                )
+            })
+    }
+
+    fn output_at_point(&self, pt: CGPoint) -> Option<(Output, Point<f64, Logical>)> {
+        self.outputs
+            .values()
+            .find(|(d, _)| {
+                pt.x >= d.frame.origin.x
+                    && pt.x <= d.frame.origin.x + d.frame.size.width
+                    && pt.y >= d.frame.origin.y
+                    && pt.y <= d.frame.origin.y + d.frame.size.height
+            })
+            .or_else(|| self.outputs.values().next())
+            .map(|(d, out)| {
+                (
+                    out.clone(),
+                    Point::from((pt.x - d.frame.origin.x, pt.y - d.frame.origin.y)),
+                )
+            })
+    }
+
+    fn hit_window_and_output(&self, pt: CGPoint) -> Option<(u64, Output, Point<f64, Logical>)> {
+        let (win_id, _) = self.hit_window_rect(pt)?;
+        let (out, local_pt) = self.output_at_point(pt)?;
+        Some((win_id, out, local_pt))
+    }
+
+    fn drain_gestures(&mut self) {
+        let pending: Vec<GestureEvent> = match self.gestures {
+            Some(ref g) => std::iter::from_fn(|| g.try_recv()).collect(),
+            None => return,
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        let mut needs_focus_sync = false;
+        for ev in pending {
+            match ev {
+                GestureEvent::ViewOffsetBegin => {
+                    if let Some(out) = self.layout.active_output().cloned() {
+                        self.layout.view_offset_gesture_begin(&out, None, true);
+                    }
+                }
+                GestureEvent::ViewOffsetUpdate { delta_x, timestamp } => {
+                    self.layout
+                        .view_offset_gesture_update(delta_x, timestamp, true);
+                }
+                GestureEvent::ViewOffsetEnd => {
+                    self.layout.view_offset_gesture_end(Some(true));
+                    needs_focus_sync = true;
+                }
+                GestureEvent::WorkspaceBegin => {
+                    if let Some(out) = self.layout.active_output().cloned() {
+                        self.layout.workspace_switch_gesture_begin(&out, true);
+                    }
+                }
+                GestureEvent::WorkspaceUpdate { delta_y, timestamp } => {
+                    self.layout
+                        .workspace_switch_gesture_update(delta_y, timestamp, true);
+                }
+                GestureEvent::WorkspaceEnd => {
+                    self.layout.workspace_switch_gesture_end(Some(true));
+                    needs_focus_sync = true;
+                }
+                GestureEvent::OverviewBegin => {
+                    self.layout.overview_gesture_begin();
+                }
+                GestureEvent::OverviewUpdate { delta_y, timestamp } => {
+                    self.layout.overview_gesture_update(delta_y, timestamp);
+                }
+                GestureEvent::OverviewEnd => {
+                    self.layout.overview_gesture_end();
+                    needs_focus_sync = true;
+                }
+            }
+        }
+        self.commit_and_sync(needs_focus_sync);
+    }
+
     fn drain_ipc(&mut self) {
         let pending: Vec<_> = match self.ipc_server {
             Some(ref srv) => std::iter::from_fn(|| srv.try_recv()).collect(),
             None => return,
         };
         for req in pending {
-            let reply = self.handle_ipc_request(req.request);
-            let _ = req.reply_tx.send(reply);
+            if let Some(sub_tx) = req.event_stream_tx {
+                let _ = req.reply_tx.send(Ok(Response::Handled));
+                let initial = vec![
+                    IpcEvent::WorkspacesChanged {
+                        workspaces: self.ipc_workspaces(),
+                    },
+                    IpcEvent::WindowsChanged {
+                        windows: self.ipc_windows(),
+                    },
+                    IpcEvent::WindowFocusChanged {
+                        id: self.layout.focus_window_id().copied(),
+                    },
+                    IpcEvent::OverviewOpenedOrClosed {
+                        is_open: self.layout.is_overview_open(),
+                    },
+                ];
+                if let Some(ref srv) = self.ipc_server {
+                    srv.add_event_subscriber(sub_tx, initial);
+                }
+            } else {
+                let reply = self.handle_ipc_request(req.request);
+                let _ = req.reply_tx.send(reply);
+            }
         }
     }
 
     fn tick(&mut self, self_rc: &Rc<RefCell<DaemonState>>) {
         self.drain_ipc();
+        self.drain_gestures();
 
         // Poll config file changes & missing permissions once per second.
         if self.last_config_poll.elapsed() >= Duration::from_secs(1) {
@@ -1765,12 +2041,11 @@ impl DaemonState {
                 self.discover_initial_windows();
             }
 
-            // Hot-attach CGEventTap as soon as Accessibility + Input Monitoring are granted,
-            // so users never need to restart makiwm after toggling permissions in System Settings.
-            if self.event_tap.is_none()
-                && self.ax_ready
-                && unsafe { crate::platform::ffi::CGPreflightListenEventAccess() }
-            {
+            // Hot-attach CGEventTap as soon as Accessibility + Input Monitoring are granted.
+            // Note: we call `EventTap::install` directly instead of gating on
+            // `CGPreflightListenEventAccess()`, because macOS caches `CGPreflightListenEventAccess`
+            // as `false` for the lifetime of the process even after the user enables the toggle.
+            if self.event_tap.is_none() && self.ax_ready {
                 let matcher = Rc::clone(&self.bind_matcher);
                 let overview_flag = Rc::clone(&self.overview_open_flag);
                 let ffm = self.config.input.focus_follows_mouse.is_some();
@@ -1784,6 +2059,7 @@ impl DaemonState {
                 {
                     tracing::info!("CGEventTap attached — global keybinds are now active");
                     self.event_tap = Some(tap);
+                    self.sync_menubar_and_events();
                 }
             }
 
@@ -1984,13 +2260,23 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         mtm,
     )));
 
-    // 1. Install CFRunLoop wake source for low-latency IPC dispatch.
+    // 1. Install CFRunLoop wake source for low-latency IPC & multitouch gesture dispatch.
     let state_ipc = Rc::clone(&state);
     let ipc_source = RunLoopSource::install(move || {
-        state_ipc.borrow_mut().drain_ipc();
+        if let Ok(mut st) = state_ipc.try_borrow_mut() {
+            st.drain_ipc();
+            st.drain_gestures();
+        }
     });
-    let server = IpcServer::bind(socket_path, ipc_source.waker())?;
-    state.borrow_mut().ipc_server = Some(server);
+    let waker = ipc_source.waker();
+    let server = IpcServer::bind(socket_path, waker.clone())?;
+    let natural_scroll = state.borrow().config.input.touchpad.natural_scroll;
+    let gestures = TrackpadGestures::start(natural_scroll, waker);
+    {
+        let mut st = state.borrow_mut();
+        st.ipc_server = Some(server);
+        st.gestures = gestures;
+    }
 
     // 2. Install window + NSWorkspace observers.
     let state_win = Rc::clone(&state);
@@ -2011,6 +2297,7 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         }
     });
     state.borrow_mut().event_tap = tap;
+    state.borrow_mut().sync_menubar_and_events();
 
     // 4. Start repeating frame timer for animations, permission hot-attach & config hot-reload.
     let state_tick = Rc::clone(&state);

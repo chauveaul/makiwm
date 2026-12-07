@@ -135,6 +135,13 @@ impl WindowMover {
         });
     }
 
+    /// Clears the cached last-submitted rect for `wid` so the next `set_frame` call forces an
+    /// immediate move/resize (used to snap tiled windows back after unauthorized manual drags or
+    /// titlebar double-click zooms).
+    pub fn invalidate_window(&mut self, wid: CGWindowID) {
+        self.last_submitted.remove(&wid);
+    }
+
     /// Drops cached state for a destroyed window.
     pub fn forget_window(&mut self, wid: CGWindowID) {
         self.last_submitted.remove(&wid);

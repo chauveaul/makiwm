@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish macOS arm64 Release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Extract version
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package CLI tarball and makiwm.app bundle
+        run: |
+          chmod +x scripts/package-app.sh
+          scripts/package-app.sh "${{ steps.meta.outputs.version }}" target/release/makiwm dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "${{ steps.meta.outputs.version }}" == 0.* || "${{ steps.meta.outputs.version }}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            gh release upload "${{ steps.meta.outputs.tag }}" \
+              "dist/makiwm_${{ steps.meta.outputs.version }}_darwin_arm64.tar.gz" \
+              "dist/makiwm_${{ steps.meta.outputs.version }}_darwin_arm64.app.zip" \
+              "dist/checksums.txt" \
+              --clobber
+          else
+            gh release create "${{ steps.meta.outputs.tag }}" \
+              "dist/makiwm_${{ steps.meta.outputs.version }}_darwin_arm64.tar.gz" \
+              "dist/makiwm_${{ steps.meta.outputs.version }}_darwin_arm64.app.zip" \
+              "dist/checksums.txt" \
+              --title "makiwm ${{ steps.meta.outputs.tag }}" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
+
+      - name: Update chauveaul/homebrew-tap (if HOMEBREW_TAP_TOKEN is configured)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          TAR_SHA=$(awk '/\.tar\.gz$/ {print $1}' dist/checksums.txt)
+          ZIP_SHA=$(awk '/\.app\.zip$/ {print $1}' dist/checksums.txt)
+
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/chauveaul/homebrew-tap.git" /tmp/tap
+          chmod +x scripts/update-tap.sh
+          scripts/update-tap.sh "${VERSION}" "${TAR_SHA}" "${ZIP_SHA}" /tmp/tap
+
+          cd /tmp/tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/makiwm.rb Casks/makiwm.rb
+          git commit -m "Update makiwm to ${TAG}"
+          git push origin main
