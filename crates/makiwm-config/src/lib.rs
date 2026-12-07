@@ -3031,6 +3031,7 @@ mod tests {
                 hide_corner: BottomRight,
                 off_screen_peek: 1,
                 animation_fps: 120,
+                restore_layout: true,
             },
         }
         "#);

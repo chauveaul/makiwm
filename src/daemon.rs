@@ -45,6 +45,7 @@ use crate::platform::sa::ScriptingAddition;
 use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
 use crate::platform::windows::{self, DiscoveredWindow, WindowEvent, WindowWatcher};
 use crate::platform::{RunLoopSource, RunLoopTimer};
+use crate::session::{self, LayoutSnapshot};
 use crate::wm::{WindowInfo, Wm};
 
 /// A macOS window managed by `makiwm-layout`.
@@ -378,6 +379,14 @@ struct DaemonState {
     last_vanished_check: Instant,
     /// Managed windows missing from the window server at the last check.
     missing_windows: HashSet<u64>,
+    /// Where the layout is saved for the next start (`macos { restore-layout }`).
+    layout_path: Option<PathBuf>,
+    /// The layout as last saved, to only write when it changed.
+    saved_layout: Option<LayoutSnapshot>,
+    last_layout_save: Instant,
+    /// Set once startup discovery (and the restore) ran; saving before that would overwrite
+    /// the saved layout with the default one.
+    layout_ready: bool,
     /// Whether Accessibility permission was granted and initial window discovery ran.
     ax_ready: bool,
     /// Active Mod+Drag interactive move or resize.
@@ -483,6 +492,10 @@ impl DaemonState {
             last_sa_poll: Instant::now(),
             last_vanished_check: Instant::now(),
             missing_windows: HashSet::new(),
+            layout_path: session::default_path(),
+            saved_layout: None,
+            last_layout_save: Instant::now(),
+            layout_ready: false,
             ax_ready: ax::is_trusted(false),
             active_drag: None,
             ipc_server: None,
@@ -586,6 +599,15 @@ impl DaemonState {
             }
             self.add_discovered_window(w, true);
         }
+
+        if self.config.macos.restore_layout {
+            if let Some(snapshot) = self.layout_path.as_deref().and_then(session::load) {
+                let placed = self.wm.restore(&snapshot, &self.config, Instant::now());
+                tracing::info!("restored the saved layout ({placed} window(s) put back)");
+                self.saved_layout = Some(snapshot);
+            }
+        }
+        self.layout_ready = true;
 
         if let Some(foc_id) = sys_focused {
             if self.wm.layout.has_window(&foc_id) {
@@ -1768,6 +1790,11 @@ impl DaemonState {
             self.follow_system_focus();
         }
 
+        if self.layout_ready && self.last_layout_save.elapsed() >= Duration::from_secs(2) {
+            self.last_layout_save = Instant::now();
+            self.save_layout();
+        }
+
         if self.ax_ready && self.last_vanished_check.elapsed() >= Duration::from_secs(2) {
             self.last_vanished_check = Instant::now();
             self.remove_vanished_windows();
@@ -1781,6 +1808,35 @@ impl DaemonState {
 
         if self.wm.layout.are_animations_ongoing(None) {
             self.commit_and_sync(false);
+        }
+    }
+
+    /// Saves the layout for the next start, if it changed since the last save. Skipped while
+    /// animating (the layout isn't settled) and when empty (nothing worth replacing a good
+    /// snapshot with).
+    fn save_layout(&mut self) {
+        if !self.config.macos.restore_layout || self.wm.layout.are_animations_ongoing(None) {
+            return;
+        }
+        let Some(path) = self.layout_path.clone() else {
+            return;
+        };
+        let snapshot = self.wm.snapshot();
+        if snapshot.is_empty()
+            || self
+                .saved_layout
+                .as_ref()
+                .is_some_and(|saved| saved.same_layout(&snapshot))
+        {
+            return;
+        }
+        match session::save(&path, &snapshot) {
+            Ok(()) => self.saved_layout = Some(snapshot),
+            Err(err) => {
+                tracing::warn!("couldn't save the layout to {}: {err}", path.display());
+                // Don't retry every 2 s; try again when the layout changes next.
+                self.saved_layout = Some(snapshot);
+            }
         }
     }
 

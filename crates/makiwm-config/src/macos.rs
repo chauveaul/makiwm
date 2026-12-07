@@ -6,6 +6,7 @@
 //!     hide-corner "bottom-right"    // or "bottom-left"
 //!     off-screen-peek 1             // px of a parked window left on screen
 //!     animation-fps 120
+//!     restore-layout true           // put windows back where they were after a restart
 //! }
 //! ```
 
@@ -27,6 +28,8 @@ pub struct Macos {
     /// Pixels of a parked window that remain visible on screen.
     pub off_screen_peek: u32,
     pub animation_fps: u32,
+    /// Save the layout and restore it when makiwm restarts.
+    pub restore_layout: bool,
 }
 
 impl Default for Macos {
@@ -36,6 +39,7 @@ impl Default for Macos {
             hide_corner: HideCorner::BottomRight,
             off_screen_peek: 1,
             animation_fps: 120,
+            restore_layout: true,
         }
     }
 }
@@ -50,12 +54,20 @@ pub struct MacosPart {
     pub off_screen_peek: Option<u32>,
     #[knuffel(child, unwrap(argument))]
     pub animation_fps: Option<u32>,
+    #[knuffel(child, unwrap(argument))]
+    pub restore_layout: Option<bool>,
 }
 
 impl MergeWith<MacosPart> for Macos {
     fn merge_with(&mut self, part: &MacosPart) {
         merge!((self, part), scripting_addition);
-        merge_clone!((self, part), hide_corner, off_screen_peek, animation_fps);
+        merge_clone!(
+            (self, part),
+            hide_corner,
+            off_screen_peek,
+            animation_fps,
+            restore_layout
+        );
         // An fps of 0 makes no sense; clamp to at least 1.
         self.animation_fps = self.animation_fps.max(1);
     }
@@ -74,6 +86,7 @@ mod tests {
         assert_eq!(config.macos.hide_corner, HideCorner::BottomRight);
         assert_eq!(config.macos.off_screen_peek, 1);
         assert_eq!(config.macos.animation_fps, 120);
+        assert!(config.macos.restore_layout);
     }
 
     #[test]
@@ -85,6 +98,7 @@ mod tests {
                 hide-corner "bottom-left"
                 off-screen-peek 3
                 animation-fps 60
+                restore-layout false
             }
             "#,
         )
@@ -96,6 +110,7 @@ mod tests {
                 hide_corner: HideCorner::BottomLeft,
                 off_screen_peek: 3,
                 animation_fps: 60,
+                restore_layout: false,
             }
         );
     }

@@ -798,7 +798,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
 
     use makiwm_layout::geometry::{Logical, Rectangle, Size};
@@ -809,7 +809,7 @@ mod tests {
 
     /// A stand-in window that takes whatever size the layout asks for.
     #[derive(Debug)]
-    struct TestWindow {
+    pub(crate) struct TestWindow {
         id: u64,
         app_id: String,
         title: String,
@@ -879,14 +879,14 @@ mod tests {
     }
 
     /// A core with `outputs` side by side (each 1000x800) and no animations.
-    struct Harness {
-        wm: Wm<TestWindow>,
-        config: Config,
-        now: Instant,
+    pub(crate) struct Harness {
+        pub(crate) wm: Wm<TestWindow>,
+        pub(crate) config: Config,
+        pub(crate) now: Instant,
     }
 
     impl Harness {
-        fn new(extra_kdl: &str, outputs: &[&str]) -> Self {
+        pub(crate) fn new(extra_kdl: &str, outputs: &[&str]) -> Self {
             let kdl = format!("animations {{ off; }}\n{extra_kdl}");
             let config = Config::parse_mem(&kdl).expect("test config parses");
             // Animations are off, so let them finish at once (the daemon does the same).
@@ -905,7 +905,7 @@ mod tests {
         }
 
         /// Opens a window on the active workspace and focuses it.
-        fn open(&mut self, id: u64, app: &str) {
+        pub(crate) fn open(&mut self, id: u64, app: &str) {
             let win = TestWindow {
                 id,
                 app_id: app.to_string(),
@@ -928,13 +928,13 @@ mod tests {
         }
 
         /// Runs an action the way the daemon does, then lets time pass past any debounce.
-        fn run(&mut self, action: Action) -> Option<Action> {
+        pub(crate) fn run(&mut self, action: Action) -> Option<Action> {
             let rest = self.wm.dispatch(action, &self.config, self.now);
             self.settle();
             rest
         }
 
-        fn settle(&mut self) {
+        pub(crate) fn settle(&mut self) {
             self.wm.layout.advance_animations();
             self.wm.layout.refresh(true);
             self.wm.track_focus(&self.config, self.now);
@@ -942,7 +942,7 @@ mod tests {
             self.wm.track_focus(&self.config, self.now);
         }
 
-        fn focused(&self) -> Option<u64> {
+        pub(crate) fn focused(&self) -> Option<u64> {
             self.wm.layout.focus_window_id().copied()
         }
 

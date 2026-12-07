@@ -4464,6 +4464,21 @@ impl<W: LayoutElement> Column<W> {
         }
     }
 
+    // makiwm: read access for saving the layout across restarts.
+    pub fn desired_width(&self) -> ColumnWidth {
+        self.width
+    }
+
+    // makiwm
+    pub fn is_full_width(&self) -> bool {
+        self.is_full_width
+    }
+
+    // makiwm
+    pub fn display_mode(&self) -> ColumnDisplay {
+        self.display_mode
+    }
+
     pub fn contains(&self, window: &W::Id) -> bool {
         self.tiles
             .iter()

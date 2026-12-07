@@ -8,6 +8,7 @@ mod logging;
 mod mru;
 mod platform;
 mod rescue;
+mod session;
 mod setup;
 mod wm;
 

@@ -112,6 +112,7 @@ macos {
     hide-corner "bottom-right" // or "bottom-left"
     off-screen-peek 1          // px kept on-screen when SA is not loaded
     animation-fps 120
+    restore-layout true        // put windows back in their columns after a restart
 }
 
 binds {
