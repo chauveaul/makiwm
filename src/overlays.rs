@@ -19,7 +19,7 @@ use crate::platform::displays::Display;
 use crate::platform::ffi::{CGPoint, CGRect};
 use crate::platform::focus_ring::{DecoratedWindow, DecorationsOverlay, DecorationsStyle};
 use crate::platform::hotkey_overlay::HotkeyOverlay;
-use crate::platform::menubar::MenuBarIndicator;
+use crate::platform::menubar::{MenuAction, MenuBarIndicator};
 use crate::platform::overview::OverviewOverlay;
 use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
 use crate::platform::tab_indicator::{TabIndicatorOverlay, TabIndicatorStyle};
@@ -97,7 +97,7 @@ impl Overlays {
                 config.layout.focus_ring.width,
                 corner_radius,
             ),
-            menubar: MenuBarIndicator::new(mtm),
+            menubar: MenuBarIndicator::new(mtm, config.macos.menubar),
             switcher: SwitcherOverlay::new(mtm),
             switcher_drawn: None,
             hotkey: HotkeyOverlay::new(mtm),
@@ -128,6 +128,7 @@ impl Overlays {
             cfg.layout.focus_ring.width,
             corner_radius,
         );
+        self.menubar.set_enabled(cfg.macos.menubar);
     }
 
     /// Shows, redraws, or hides the switcher and hotkey overlays and keeps `flags` current.
@@ -326,8 +327,15 @@ impl Overlays {
         workspaces: &[IpcWorkspace],
         perms_ok: bool,
         overview_open: bool,
+        sa_enabled: bool,
+        sa_active: bool,
     ) {
-        self.menubar.update(workspaces, perms_ok, overview_open);
+        self.menubar
+            .update(workspaces, perms_ok, overview_open, sa_enabled, sa_active);
+    }
+
+    pub fn drain_menu_actions(&self) -> Vec<MenuAction> {
+        self.menubar.drain_actions()
     }
 
     pub fn show_banner(

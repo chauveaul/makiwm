@@ -328,7 +328,13 @@ impl DaemonState {
         let perms_ok = self.ax_ready && self.event_tap.is_some();
 
         if let Some(ref mut overlays) = self.overlays {
-            overlays.update_menubar(&workspaces, perms_ok, overview_open);
+            overlays.update_menubar(
+                &workspaces,
+                perms_ok,
+                overview_open,
+                self.config.macos.scripting_addition,
+                self.sa.is_active(),
+            );
         }
 
         if let Some(ref srv) = self.ipc_server {
@@ -742,6 +748,26 @@ impl DaemonState {
         }
     }
 
+    fn handle_menu_action(&mut self, action: crate::platform::menubar::MenuAction) {
+        use crate::platform::menubar::MenuAction;
+        match action {
+            MenuAction::FocusWorkspace(id) => {
+                self.dispatch_action(Action::FocusWorkspace(
+                    niri_ipc::WorkspaceReferenceArg::Id(id).into(),
+                ));
+            }
+            MenuAction::ToggleOverview => self.dispatch_action(Action::ToggleOverview),
+            MenuAction::ShowHotkeys => self.dispatch_action(Action::ShowHotkeyOverlay),
+            MenuAction::ReloadConfig => self.dispatch_action(Action::LoadConfigFile(None)),
+            MenuAction::RescueWindows => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = Command::new(exe).arg("rescue").spawn();
+                }
+            }
+            MenuAction::Quit => self.dispatch_action(Action::Quit(true)),
+        }
+    }
+
     fn dispatch_action(&mut self, action: Action) {
         tracing::debug!("action: {action:?}");
 
@@ -1003,6 +1029,15 @@ impl DaemonState {
             }
             self.last_vanished_check = Instant::now();
             self.remove_vanished_windows();
+        }
+
+        let menu_actions = self
+            .overlays
+            .as_ref()
+            .map(|o| o.drain_menu_actions())
+            .unwrap_or_default();
+        for action in menu_actions {
+            self.handle_menu_action(action);
         }
 
         self.wm.track_focus(&self.config, Instant::now());

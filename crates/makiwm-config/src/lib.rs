@@ -3034,6 +3034,7 @@ mod tests {
                 restore_layout: true,
                 restart_on_crash: true,
                 workspace_switch: Auto,
+                menubar: true,
             },
         }
         "#);

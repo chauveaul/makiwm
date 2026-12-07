@@ -59,6 +59,8 @@ pub struct Macos {
     /// Relaunch the app after a crash (app installs only).
     pub restart_on_crash: bool,
     pub workspace_switch: WorkspaceSwitchMode,
+    /// Show the native macOS menu bar workspace indicator and dropdown menu.
+    pub menubar: bool,
 }
 
 impl Default for Macos {
@@ -71,6 +73,7 @@ impl Default for Macos {
             restore_layout: true,
             restart_on_crash: true,
             workspace_switch: WorkspaceSwitchMode::Auto,
+            menubar: true,
         }
     }
 }
@@ -91,6 +94,8 @@ pub struct MacosPart {
     pub restart_on_crash: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub workspace_switch: Option<WorkspaceSwitchMode>,
+    #[knuffel(child, unwrap(argument))]
+    pub menubar: Option<bool>,
 }
 
 impl MergeWith<MacosPart> for Macos {
@@ -103,7 +108,8 @@ impl MergeWith<MacosPart> for Macos {
             animation_fps,
             restore_layout,
             restart_on_crash,
-            workspace_switch
+            workspace_switch,
+            menubar
         );
         // An fps of 0 makes no sense; clamp to at least 1.
         self.animation_fps = self.animation_fps.max(1);
@@ -126,6 +132,7 @@ mod tests {
         assert!(config.macos.restore_layout);
         assert!(config.macos.restart_on_crash);
         assert_eq!(config.macos.workspace_switch, WorkspaceSwitchMode::Auto);
+        assert!(config.macos.menubar);
     }
 
     #[test]
@@ -148,6 +155,7 @@ mod tests {
                 restore-layout false
                 restart-on-crash false
                 workspace-switch "instant"
+                menubar false
             }
             "#,
         )
@@ -162,6 +170,7 @@ mod tests {
                 restore_layout: false,
                 restart_on_crash: false,
                 workspace_switch: WorkspaceSwitchMode::Instant,
+                menubar: false,
             }
         );
     }
