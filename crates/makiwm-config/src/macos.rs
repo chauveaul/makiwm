@@ -51,10 +51,13 @@ pub enum BannerPosition {
     BottomCenter,
 }
 
-/// Where windows on inactive workspaces are parked.
+/// Where windows on inactive workspaces are parked when the scripting addition is not active.
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum HideCorner {
+    /// Tuck under the bottom edge at each window's own horizontal column position so workspace
+    /// switches and tab changes move purely vertically.
     #[default]
+    Below,
     BottomRight,
     BottomLeft,
 }
@@ -81,7 +84,7 @@ impl Default for Macos {
     fn default() -> Self {
         Self {
             scripting_addition: false,
-            hide_corner: HideCorner::BottomRight,
+            hide_corner: HideCorner::Below,
             off_screen_peek: 1,
             animation_fps: 120,
             restore_layout: true,
@@ -144,7 +147,7 @@ mod tests {
         let config = Config::parse_mem("").unwrap();
         assert_eq!(config.macos, Macos::default());
         assert!(!config.macos.scripting_addition);
-        assert_eq!(config.macos.hide_corner, HideCorner::BottomRight);
+        assert_eq!(config.macos.hide_corner, HideCorner::Below);
         assert_eq!(config.macos.off_screen_peek, 1);
         assert_eq!(config.macos.animation_fps, 120);
         assert!(config.macos.restore_layout);

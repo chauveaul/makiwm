@@ -24,31 +24,46 @@ use super::ax::AxElement;
 use super::ffi::{pid_t, CGPoint, CGRect, CGSize, CGWindowID};
 use super::sa::ScriptingAddition;
 
+/// Context describing the display and parking mode for [`placement_target_rect`].
+#[derive(Debug, Clone, Copy)]
+pub struct PlacementContext {
+    pub output_rect: CGRect,
+    /// Display visible frame (below the menu bar and above the Dock).
+    pub visible_rect: CGRect,
+    pub on_active_ws: bool,
+    /// True when another display sits directly below `output_rect`, so parking under the bottom
+    /// edge would bleed onto the lower display.
+    pub has_display_below: bool,
+    pub sa_active: bool,
+    pub peek: f64,
+    pub hide_corner: HideCorner,
+}
+
 /// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
 ///
 /// - When the scripting addition (`sa_active`) is active, hidden windows park truly off-screen
-///   at `output_right + 2000` (with opacity 0).
-/// - Without it, macOS clamps Accessibility positions to keep ≥ 1 px on-screen, so scrolled
-///   columns on the active workspace tuck neatly on the left/right edge by `peek` px, and hidden
-///   windows park in `hide_corner`.
-pub fn placement_target_rect(
-    rect: CGRect,
-    visible: bool,
-    on_active_ws: bool,
-    output_rect: CGRect,
-    sa_active: bool,
-    peek: f64,
-    hide_corner: HideCorner,
-) -> (CGRect, bool) {
+///   in their natural direction (horizontally for scrolled columns, vertically above/below at
+///   their own `x` for inactive workspaces and tabs).
+/// - Without it, macOS clamps Accessibility positions to keep ≥ 1 px on-screen and below the menu
+///   bar, so scrolled columns tuck at the left/right edges and inactive workspaces / tabs park
+///   straight below the bottom edge at their own `x` (`HideCorner::Below`, the default) so
+///   vertical moves never sweep sideways across the screen.
+pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect, bool) {
     let w = rect.size.width.max(1.0);
     let h = rect.size.height.max(1.0);
+    let out_left = ctx.output_rect.origin.x;
+    let out_right = out_left + ctx.output_rect.size.width;
+    let out_top = ctx.output_rect.origin.y;
+    let out_bottom = out_top + ctx.output_rect.size.height;
+    let vis_top = ctx.visible_rect.origin.y.max(out_top);
+    let min_x = out_left - w + ctx.peek;
+    let max_x = out_right - ctx.peek;
+    let max_y = out_bottom - ctx.peek;
 
     if visible {
         let mut r = CGRect::new(rect.origin.x, rect.origin.y, w, h);
         let mut is_off = false;
-        if !sa_active {
-            let min_x = output_rect.origin.x - w + peek;
-            let max_x = output_rect.origin.x + output_rect.size.width - peek;
+        if !ctx.sa_active {
             if r.origin.x < min_x {
                 r.origin.x = min_x;
                 is_off = true;
@@ -56,35 +71,46 @@ pub fn placement_target_rect(
                 r.origin.x = max_x;
                 is_off = true;
             }
+            if r.origin.y < vis_top {
+                r.origin.y = vis_top;
+            } else if r.origin.y > max_y {
+                r.origin.y = max_y;
+                is_off = true;
+            }
         }
         return (r, is_off);
     }
 
-    if sa_active {
-        return (
-            CGRect::new(
-                output_rect.origin.x + output_rect.size.width + 2000.0,
-                output_rect.origin.y,
-                w,
-                h,
-            ),
-            true,
-        );
+    if ctx.sa_active {
+        if ctx.on_active_ws && rect.origin.x + w <= out_left + 0.5 {
+            return (CGRect::new(out_left - w - 200.0, rect.origin.y, w, h), true);
+        }
+        if ctx.on_active_ws && rect.origin.x >= out_right - 0.5 {
+            return (CGRect::new(out_right + 200.0, rect.origin.y, w, h), true);
+        }
+        let y = if rect.origin.y + h <= out_top + 0.5 {
+            out_top - h - 200.0
+        } else {
+            out_bottom + 200.0
+        };
+        return (CGRect::new(rect.origin.x, y, w, h), true);
     }
 
-    let out_left = output_rect.origin.x;
-    let out_right = output_rect.origin.x + output_rect.size.width;
-    if on_active_ws && rect.origin.x + w <= out_left + 0.5 {
-        (CGRect::new(out_left - w + peek, rect.origin.y, w, h), true)
-    } else if on_active_ws && rect.origin.x >= out_right - 0.5 {
-        (CGRect::new(out_right - peek, rect.origin.y, w, h), true)
+    if ctx.on_active_ws && rect.origin.x + w <= out_left + 0.5 {
+        (CGRect::new(min_x, rect.origin.y, w, h), true)
+    } else if ctx.on_active_ws && rect.origin.x >= out_right - 0.5 {
+        (CGRect::new(max_x, rect.origin.y, w, h), true)
     } else {
-        let x = match hide_corner {
-            HideCorner::BottomRight => out_right - peek,
-            HideCorner::BottomLeft => out_left - w + peek,
+        let effective_corner = match ctx.hide_corner {
+            HideCorner::Below if ctx.has_display_below => HideCorner::BottomRight,
+            other => other,
         };
-        let y = output_rect.origin.y + output_rect.size.height - peek;
-        (CGRect::new(x, y, w, h), true)
+        let x = match effective_corner {
+            HideCorner::Below => rect.origin.x.clamp(min_x, max_x),
+            HideCorner::BottomRight => max_x,
+            HideCorner::BottomLeft => min_x,
+        };
+        (CGRect::new(x, max_y, w, h), true)
     }
 }
 
@@ -362,75 +388,139 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
 mod tests {
     use super::*;
 
+    fn ctx(
+        out: CGRect,
+        on_active_ws: bool,
+        sa_active: bool,
+        hide_corner: HideCorner,
+    ) -> PlacementContext {
+        PlacementContext {
+            output_rect: out,
+            visible_rect: CGRect::new(
+                out.origin.x,
+                out.origin.y + 38.0,
+                out.size.width,
+                out.size.height - 38.0,
+            ),
+            on_active_ws,
+            has_display_below: false,
+            sa_active,
+            peek: 1.0,
+            hide_corner,
+        }
+    }
+
     #[test]
     fn placement_target_parks_offscreen_with_sa_and_tucks_or_corners_without_sa() {
         let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
-        let left_off = CGRect::new(-500.0, 25.0, 400.0, 800.0);
-        let right_off = CGRect::new(1600.0, 25.0, 400.0, 800.0);
-        let hidden_ws = CGRect::new(100.0, 25.0, 400.0, 800.0);
+        let left_off = CGRect::new(-500.0, 40.0, 400.0, 800.0);
+        let right_off = CGRect::new(1600.0, 40.0, 400.0, 800.0);
+        let hidden_below = CGRect::new(100.0, 950.0, 400.0, 800.0);
+        let hidden_above = CGRect::new(100.0, -850.0, 400.0, 800.0);
 
-        // With SA: any non-visible window parks far off-screen.
+        // With SA: inactive workspaces park purely vertically at their own X (never sideways).
         let (r, off) = placement_target_rect(
-            hidden_ws,
+            hidden_below,
             false,
-            false,
-            out,
-            true,
-            1.0,
-            HideCorner::BottomRight,
+            ctx(out, false, true, HideCorner::Below),
         );
         assert!(off);
-        assert!(r.origin.x > out.size.width + 1000.0);
+        assert_eq!(r.origin.x, 100.0);
+        assert!(r.origin.y > out.size.height);
+
+        let (r, off) = placement_target_rect(
+            hidden_above,
+            false,
+            ctx(out, false, true, HideCorner::Below),
+        );
+        assert!(off);
+        assert_eq!(r.origin.x, 100.0);
+        assert!(r.origin.y + r.size.height < out.origin.y);
+
+        // With SA: active-workspace scrolled columns still park horizontally at their own Y.
+        let (r, off) =
+            placement_target_rect(right_off, false, ctx(out, true, true, HideCorner::Below));
+        assert!(off);
+        assert!(r.origin.x > out.size.width);
+        assert_eq!(r.origin.y, 40.0);
 
         // Without SA: active-workspace scrolled windows tuck on their side by `peek` px.
-        let (r, off) = placement_target_rect(
-            left_off,
-            false,
-            true,
-            out,
-            false,
-            2.0,
-            HideCorner::BottomRight,
-        );
+        let mut c = ctx(out, true, false, HideCorner::Below);
+        c.peek = 2.0;
+        let (r, off) = placement_target_rect(left_off, false, c);
         assert!(off);
         assert_eq!(r.origin.x, -400.0 + 2.0);
-        let (r, off) = placement_target_rect(
-            right_off,
-            false,
-            true,
-            out,
-            false,
-            2.0,
-            HideCorner::BottomRight,
-        );
+        assert_eq!(r.origin.y, 40.0);
+        let (r, off) = placement_target_rect(right_off, false, c);
         assert!(off);
         assert_eq!(r.origin.x, 1440.0 - 2.0);
+        assert_eq!(r.origin.y, 40.0);
 
-        // Without SA: inactive-workspace windows park in hide_corner.
+        // Without SA: explicit BottomLeft still parks in the bottom-left corner.
         let (r, off) = placement_target_rect(
-            hidden_ws,
+            hidden_below,
             false,
-            false,
-            out,
-            false,
-            1.0,
-            HideCorner::BottomLeft,
+            ctx(out, false, false, HideCorner::BottomLeft),
         );
         assert!(off);
         assert_eq!(r.origin.x, -400.0 + 1.0);
         assert_eq!(r.origin.y, 900.0 - 1.0);
 
         // Visible window inside bounds stays untouched.
-        let (r, off) = placement_target_rect(
-            hidden_ws,
-            true,
-            true,
-            out,
-            false,
-            1.0,
-            HideCorner::BottomRight,
-        );
+        let visible_win = CGRect::new(100.0, 50.0, 400.0, 800.0);
+        let (r, off) =
+            placement_target_rect(visible_win, true, ctx(out, true, false, HideCorner::Below));
         assert!(!off);
         assert_eq!(r.origin.x, 100.0);
+        assert_eq!(r.origin.y, 50.0);
+    }
+
+    #[test]
+    fn placement_target_parks_vertically_at_own_x_on_builtin_and_external_displays() {
+        // Primary display + offset external display to the right.
+        for out in [
+            CGRect::new(0.0, 0.0, 1800.0, 1169.0),
+            CGRect::new(1800.0, 0.0, 2560.0, 1440.0),
+        ] {
+            let win_x = out.origin.x + 220.0;
+            let below_ws = CGRect::new(win_x, out.origin.y + out.size.height + 50.0, 800.0, 900.0);
+            let hidden_tab = CGRect::new(win_x, out.origin.y + 50.0, 800.0, 900.0);
+
+            // Hidden window on workspace below parks straight under the bottom edge at its own X.
+            let (r, off) =
+                placement_target_rect(below_ws, false, ctx(out, false, false, HideCorner::Below));
+            assert!(off);
+            assert_eq!(r.origin.x, win_x);
+            assert_eq!(r.origin.y, out.origin.y + out.size.height - 1.0);
+
+            // Hidden tab in a tabbed column on the active workspace also parks below at its own X.
+            let (r, off) =
+                placement_target_rect(hidden_tab, false, ctx(out, true, false, HideCorner::Below));
+            assert!(off);
+            assert_eq!(r.origin.x, win_x);
+            assert_eq!(r.origin.y, out.origin.y + out.size.height - 1.0);
+
+            // Upward-sliding window clamps Y to the menu bar without moving X sideways.
+            let sliding_up = CGRect::new(win_x, out.origin.y - 200.0, 800.0, 900.0);
+            let (r, off) =
+                placement_target_rect(sliding_up, true, ctx(out, false, false, HideCorner::Below));
+            assert!(!off);
+            assert_eq!(r.origin.x, win_x);
+            assert_eq!(r.origin.y, out.origin.y + 38.0);
+        }
+
+        // Stacked monitor (another display sits directly below): falls back to BottomRight so the
+        // parked window doesn't bleed into the lower display.
+        let upper = CGRect::new(0.0, -1440.0, 2560.0, 1440.0);
+        let mut stacked_ctx = ctx(upper, false, false, HideCorner::Below);
+        stacked_ctx.has_display_below = true;
+        let (r, off) = placement_target_rect(
+            CGRect::new(200.0, -2000.0, 800.0, 900.0),
+            false,
+            stacked_ctx,
+        );
+        assert!(off);
+        assert_eq!(r.origin.x, 2560.0 - 1.0);
+        assert_eq!(r.origin.y, -1.0);
     }
 }

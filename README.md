@@ -112,7 +112,7 @@ macos {
     // Enable instant SkyLight moves & true off-screen columns (requires SIP partially off + SA loaded):
     // scripting-addition
 
-    hide-corner "bottom-right" // or "bottom-left"
+    hide-corner "below"        // "below" (vertical), "bottom-right", or "bottom-left"
     off-screen-peek 1          // px kept on-screen when SA is not loaded
     animation-fps 120
     restore-layout true        // put windows back after a restart, and when re-docking (per display set)

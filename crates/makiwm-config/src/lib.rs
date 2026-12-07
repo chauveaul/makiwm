@@ -3028,7 +3028,7 @@ mod tests {
             },
             macos: Macos {
                 scripting_addition: false,
-                hide_corner: BottomRight,
+                hide_corner: Below,
                 off_screen_peek: 1,
                 animation_fps: 120,
                 restore_layout: true,

@@ -32,7 +32,7 @@ use crate::platform::focus;
 use crate::platform::gestures::TrackpadGestures;
 use crate::platform::keymap::BindMatcher;
 use crate::platform::lid::{LidEvent, LidWatcher};
-use crate::platform::mover::{placement_target_rect, WindowMover};
+use crate::platform::mover::{placement_target_rect, PlacementContext, WindowMover};
 use crate::platform::sa::ScriptingAddition;
 use crate::platform::windows::{
     self, DiscoveredWindow, OtherSpacesTracker, WindowEvent, WindowWatcher,
@@ -427,11 +427,20 @@ impl DaemonState {
             let Some((win, _)) = self.wm.layout.find_window_and_output(&p.id) else {
                 continue;
             };
-            let output_rect = self
+            let (output_rect, visible_rect, has_display_below) = self
                 .displays
                 .get(&p.output_name)
-                .map(|d| d.frame)
-                .unwrap_or_else(|| CGRect::new(0.0, 0.0, 1440.0, 900.0));
+                .map(|d| {
+                    (
+                        d.frame,
+                        d.visible_frame,
+                        display_has_below(d, &self.displays),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let fallback = CGRect::new(0.0, 0.0, 1440.0, 900.0);
+                    (fallback, fallback, false)
+                });
             let rect = CGRect::new(
                 p.rect.loc.x,
                 p.rect.loc.y,
@@ -441,11 +450,15 @@ impl DaemonState {
             let (target_rect, off_screen) = placement_target_rect(
                 rect,
                 p.visible,
-                active_ws_ids.contains(&p.workspace_id),
-                output_rect,
-                sa_active,
-                peek,
-                hide_corner,
+                PlacementContext {
+                    output_rect,
+                    visible_rect,
+                    on_active_ws: active_ws_ids.contains(&p.workspace_id),
+                    has_display_below,
+                    sa_active,
+                    peek,
+                    hide_corner,
+                },
             );
             let opacity = if off_screen {
                 0.0
@@ -1454,6 +1467,18 @@ impl DaemonState {
             self.spawn_command("/bin/sh", &["-c".to_string(), sh.command.clone()]);
         }
     }
+}
+
+fn display_has_below(output: &Display, displays: &HashMap<String, Display>) -> bool {
+    let out_bottom = output.frame.origin.y + output.frame.size.height;
+    let out_left = output.frame.origin.x;
+    let out_right = out_left + output.frame.size.width;
+    displays.values().any(|other| {
+        other.id != output.id
+            && other.frame.origin.y >= out_bottom - 1.0
+            && other.frame.origin.x < out_right
+            && other.frame.origin.x + other.frame.size.width > out_left
+    })
 }
 
 fn cg_rect_to_logical(r: CGRect) -> Rectangle<i32, Logical> {

@@ -71,8 +71,10 @@ macos {
     // Enable the yabai-style Dock scripting addition (requires SIP disabled).
     // scripting-addition
 
-    // Corner where windows on inactive workspaces are parked ("bottom-right" or "bottom-left").
-    hide-corner "bottom-right"
+    // Where windows on inactive workspaces are parked without the scripting addition:
+    // "below" (default, keeps each window's X so vertical moves stay vertical),
+    // "bottom-right", or "bottom-left".
+    hide-corner "below"
 
     // Pixels of a parked window kept visible on screen.
     off-screen-peek 1

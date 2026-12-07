@@ -5159,6 +5159,100 @@ mod window_placements {
     }
 
     #[test]
+    fn workspace_switch_mid_animation_moves_only_vertically() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let mut layout = Layout::with_options(clock, Options::default());
+
+        let output = make_output(
+            "Main",
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 720))),
+            1.0,
+        );
+        layout.add_output(output, None);
+
+        // Two columns on workspace 0.
+        for id in [1, 2] {
+            layout.add_window(
+                TestWindow::new(TestWindowParams::new(id)),
+                AddWindowTarget::Auto,
+                None,
+                None,
+                false,
+                false,
+                ActivateWindow::Smart,
+            );
+        }
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        // Two columns on workspace 1.
+        layout.switch_workspace_down();
+        complete_all_animations(&mut layout);
+        for id in [3, 4] {
+            layout.add_window(
+                TestWindow::new(TestWindowParams::new(id)),
+                AddWindowTarget::Auto,
+                None,
+                None,
+                false,
+                false,
+                ActivateWindow::Smart,
+            );
+        }
+        communicate_all(&mut layout);
+        complete_all_animations(&mut layout);
+
+        let initial_xs: std::collections::HashMap<usize, f64> = layout
+            .window_placements()
+            .into_iter()
+            .map(|p| (p.id, p.rect.loc.x))
+            .collect();
+
+        // Switch up from workspace 1 -> 0 and sample across the whole animation:
+        // every window's X must stay constant while Y increases (slides downward).
+        layout.switch_workspace_up();
+        let mut prev_ys: std::collections::HashMap<usize, f64> = layout
+            .window_placements()
+            .into_iter()
+            .map(|p| (p.id, p.rect.loc.y))
+            .collect();
+        for _ in 0..8 {
+            advance_by(&mut layout, Duration::from_millis(25));
+            for p in layout.window_placements() {
+                assert_abs_diff_eq!(p.rect.loc.x, initial_xs[&p.id], epsilon = 1e-4);
+                assert!(
+                    p.rect.loc.y >= prev_ys[&p.id] - 1e-4,
+                    "win {} should move monotonically down during switch_workspace_up",
+                    p.id
+                );
+                prev_ys.insert(p.id, p.rect.loc.y);
+            }
+        }
+        complete_all_animations(&mut layout);
+
+        // Switch back down from workspace 0 -> 1: X stays constant while Y decreases (slides up).
+        layout.switch_workspace_down();
+        let mut prev_ys: std::collections::HashMap<usize, f64> = layout
+            .window_placements()
+            .into_iter()
+            .map(|p| (p.id, p.rect.loc.y))
+            .collect();
+        for _ in 0..8 {
+            advance_by(&mut layout, Duration::from_millis(25));
+            for p in layout.window_placements() {
+                assert_abs_diff_eq!(p.rect.loc.x, initial_xs[&p.id], epsilon = 1e-4);
+                assert!(
+                    p.rect.loc.y <= prev_ys[&p.id] + 1e-4,
+                    "win {} should move monotonically up during switch_workspace_down",
+                    p.id
+                );
+                prev_ys.insert(p.id, p.rect.loc.y);
+            }
+        }
+    }
+
+    #[test]
     fn multi_monitor_floating_fullscreen_and_overview() {
         let clock = Clock::with_time(Duration::ZERO);
         let mut layout = Layout::with_options(clock, Options::default());
