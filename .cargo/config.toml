@@ -1,0 +1,6 @@
+# makiwm: knuffel 3.2's unboxed chumsky 0.9 grammar produces a ~1.37 MB
+# legacy-mangled drop_in_place symbol, tripping Apple ld_prime's ~1 MB
+# SymbolString::maxLength assertion on macOS. Rust's v0 symbol mangling uses
+# backreferences and shrinks the symbol to ~4 KB with no linker warnings.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "symbol-mangling-version=v0"]

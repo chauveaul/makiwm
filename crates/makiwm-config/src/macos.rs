@@ -1,0 +1,153 @@
+//! makiwm: macOS-specific `macos { }` config section (not present in upstream niri).
+//!
+//! ```kdl
+//! macos {
+//!     scripting-addition            // use the Dock scripting addition (requires SIP off)
+//!     hide-corner "bottom-right"    // or "bottom-left"
+//!     off-screen-peek 1             // px of a parked window left on screen
+//!     animation-fps 120
+//! }
+//! ```
+
+use crate::utils::{Flag, MergeWith};
+
+/// Where windows on inactive workspaces are parked.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HideCorner {
+    #[default]
+    BottomRight,
+    BottomLeft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Macos {
+    /// Use the yabai-style Dock scripting addition (only works with SIP disabled).
+    pub scripting_addition: bool,
+    pub hide_corner: HideCorner,
+    /// Pixels of a parked window that remain visible on screen.
+    pub off_screen_peek: u32,
+    pub animation_fps: u32,
+}
+
+impl Default for Macos {
+    fn default() -> Self {
+        Self {
+            scripting_addition: false,
+            hide_corner: HideCorner::BottomRight,
+            off_screen_peek: 1,
+            animation_fps: 120,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MacosPart {
+    #[knuffel(child)]
+    pub scripting_addition: Option<Flag>,
+    #[knuffel(child, unwrap(argument))]
+    pub hide_corner: Option<HideCorner>,
+    #[knuffel(child, unwrap(argument))]
+    pub off_screen_peek: Option<u32>,
+    #[knuffel(child, unwrap(argument))]
+    pub animation_fps: Option<u32>,
+}
+
+impl MergeWith<MacosPart> for Macos {
+    fn merge_with(&mut self, part: &MacosPart) {
+        merge!((self, part), scripting_addition);
+        merge_clone!((self, part), hide_corner, off_screen_peek, animation_fps);
+        // An fps of 0 makes no sense; clamp to at least 1.
+        self.animation_fps = self.animation_fps.max(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    #[test]
+    fn defaults() {
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(config.macos, Macos::default());
+        assert!(!config.macos.scripting_addition);
+        assert_eq!(config.macos.hide_corner, HideCorner::BottomRight);
+        assert_eq!(config.macos.off_screen_peek, 1);
+        assert_eq!(config.macos.animation_fps, 120);
+    }
+
+    #[test]
+    fn parse_all() {
+        let config = Config::parse_mem(
+            r#"
+            macos {
+                scripting-addition
+                hide-corner "bottom-left"
+                off-screen-peek 3
+                animation-fps 60
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.macos,
+            Macos {
+                scripting_addition: true,
+                hide_corner: HideCorner::BottomLeft,
+                off_screen_peek: 3,
+                animation_fps: 60,
+            }
+        );
+    }
+
+    #[test]
+    fn merge_multiple_sections() {
+        // Within a single file, duplicate `macos` sections are rejected like other single-part sections.
+        assert!(Config::parse_mem(
+            r#"
+            macos { scripting-addition; }
+            macos { animation-fps 60; }
+            "#,
+        )
+        .is_err());
+
+        // Across included files, `macos` sections merge field-by-field.
+        let dir = std::env::temp_dir().join(format!(
+            "makiwm-config-macos-merge-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_path = dir.join("config.kdl");
+        let inc_path = dir.join("override.kdl");
+        std::fs::write(
+            &inc_path,
+            r#"macos { scripting-addition false; hide-corner "bottom-left"; }"#,
+        )
+        .unwrap();
+        let res = Config::parse(
+            &main_path,
+            r#"
+            macos { scripting-addition; animation-fps 60; }
+            include "override.kdl"
+            "#,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let config = res.config.unwrap();
+        assert!(!config.macos.scripting_addition);
+        assert_eq!(config.macos.hide_corner, HideCorner::BottomLeft);
+        assert_eq!(config.macos.animation_fps, 60);
+        assert_eq!(config.macos.off_screen_peek, 1);
+    }
+
+    #[test]
+    fn clamps_zero_animation_fps() {
+        let config = Config::parse_mem("macos { animation-fps 0; }").unwrap();
+        assert_eq!(config.macos.animation_fps, 1);
+    }
+
+    #[test]
+    fn invalid_corner() {
+        assert!(Config::parse_mem(r#"macos { hide-corner "top-left"; }"#).is_err());
+    }
+}

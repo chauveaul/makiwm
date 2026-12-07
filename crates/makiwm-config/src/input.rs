@@ -7,8 +7,9 @@ use std::str::FromStr;
 use knuffel::errors::DecodeError;
 use knuffel::DecodeScalar;
 use miette::miette;
-use smithay::input::keyboard::{keysyms, Keysym, XkbConfig};
-use smithay::reexports::input;
+// makiwm: smithay types replaced by crate::compat.
+use crate::compat::{keysyms, Keysym, XkbConfig};
+use crate::compat::input;
 
 use crate::binds::Modifiers;
 use crate::utils::{expand_home_path, Flag, MergeWith, Percent};

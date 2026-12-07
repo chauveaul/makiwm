@@ -7,9 +7,10 @@ use miette::miette;
 use niri_ipc::{
     ColumnDisplay, LayoutSwitchTarget, PositionChange, SizeChange, WorkspaceReferenceArg,
 };
-use smithay::input::keyboard::keysyms::KEY_NoSymbol;
-use smithay::input::keyboard::xkb::{keysym_from_name, KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS};
-use smithay::input::keyboard::Keysym;
+// makiwm: smithay keysym APIs replaced by crate::compat.
+use crate::compat::keysyms::KEY_NoSymbol;
+use crate::compat::xkb::{keysym_from_name, KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS};
+use crate::compat::Keysym; // makiwm: was smithay::input::keyboard::Keysym
 use tracing::warn;
 
 use crate::input::ModKey;

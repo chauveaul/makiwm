@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use knuffel::errors::DecodeError;
 use miette::{miette, IntoDiagnostic as _};
-use smithay::backend::renderer::Color32F;
+use crate::compat::Color32F; // makiwm: was smithay::backend::renderer::Color32F
 
 use crate::utils::{Flag, MergeWith};
 use crate::FloatOrInt;

@@ -15,6 +15,8 @@ miette = { version = "5.10.0", features = ["fancy-no-backtrace"] }
 niri-ipc = { path = "../niri-ipc" }
 regex = "1.13.1"
 tracing.workspace = true
+tracy-client.workspace = true # makiwm: no-op (default features off)
+xkeysym = "0.2.1"
 
 [dev-dependencies]
 insta.workspace = true

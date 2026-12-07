@@ -31,12 +31,16 @@ pub mod macros;
 pub mod animations;
 pub mod appearance;
 pub mod binds;
+// makiwm: smithay replacements.
+pub mod compat;
 pub mod debug;
 pub mod error;
 pub mod gestures;
 pub mod input;
 pub mod layer_rule;
 pub mod layout;
+// makiwm: macOS-specific config section.
+pub mod macos;
 pub mod misc;
 pub mod output;
 pub mod recent_windows;
@@ -53,6 +57,7 @@ pub use crate::gestures::Gestures;
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
+pub use crate::macos::{HideCorner, Macos}; // makiwm
 pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
@@ -92,6 +97,8 @@ pub struct Config {
     pub debug: Debug,
     pub workspaces: Vec<Workspace>,
     pub recent_windows: RecentWindows,
+    // makiwm: macOS-specific section.
+    pub macos: Macos,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +214,8 @@ where
                 "xwayland-satellite" => m_merge!(xwayland_satellite),
                 "switch-events" => m_merge!(switch_events),
                 "debug" => m_merge!(debug),
+                // makiwm: macOS-specific section.
+                "macos" => m_merge!(macos),
 
                 // Multipart sections.
                 "output" => {
@@ -630,7 +639,7 @@ impl ConfigPath {
 mod tests {
     use insta::{assert_debug_snapshot, assert_snapshot};
     use pretty_assertions::assert_eq;
-    use smithay::input::keyboard::Keysym;
+    use crate::compat::Keysym; // makiwm: was smithay::input::keyboard::Keysym
 
     use super::*;
 
@@ -3017,6 +3026,12 @@ mod tests {
                     },
                 ],
             },
+            macos: Macos {
+                scripting_addition: false,
+                hide_corner: BottomRight,
+                off_screen_peek: 1,
+                animation_fps: 120,
+            },
         }
         "#);
     }
@@ -3067,6 +3082,7 @@ mod tests {
         default_config.window_rules.clear();
         default_config.binds.0.clear();
 
+        // makiwm: default-config.kdl sets mod-key "Alt" and drops waybar.
         assert_snapshot!(
             diff_lines(
                 &format!("{empty_config:#?}"),
@@ -3082,14 +3098,10 @@ mod tests {
         -            natural_scroll: false,
         +            natural_scroll: true,
 
-        -    spawn_at_startup: [],
-        +    spawn_at_startup: [
-        +        SpawnAtStartup {
-        +            command: [
-        +                "waybar",
-        +            ],
-        +        },
-        +    ],
+        -        mod_key: None,
+        +        mod_key: Some(
+        +            Alt,
+        +        ),
 
         -                0.3333333333333333,
         +                0.33333,
