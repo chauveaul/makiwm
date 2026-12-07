@@ -2432,12 +2432,14 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     // makiwm: tab indicator tabs in workspace coordinates; see `Column::tab_indicator_tabs`.
     pub fn tab_indicators_with_render_positions(
         &self,
-    ) -> impl Iterator<Item = (Rectangle<f64, Logical>, bool)> + '_ {
+    ) -> impl Iterator<Item = (Rectangle<f64, Logical>, bool, bool)> + '_ {
         self.columns_with_render_positions()
             .flat_map(|(col, col_pos)| {
                 col.tab_indicator_tabs()
                     .into_iter()
-                    .map(move |(rect, active)| (Rectangle::new(col_pos + rect.loc, rect.size), active))
+                    .map(move |(rect, active, urgent)| {
+                        (Rectangle::new(col_pos + rect.loc, rect.size), active, urgent)
+                    })
             })
     }
 
@@ -4492,9 +4494,9 @@ impl<W: LayoutElement> Column<W> {
     }
 
     // makiwm: the tab indicator's tabs relative to the column's render position, each with
-    // whether it's the active tab. Empty when the column shows no indicator (not tabbed, not in
-    // normal sizing, turned off, or a single tab with `hide-when-single-tab`).
-    pub fn tab_indicator_tabs(&self) -> Vec<(Rectangle<f64, Logical>, bool)> {
+    // `(rect, is_active_tab, is_urgent)`. Empty when the column shows no indicator (not tabbed,
+    // not in normal sizing, turned off, or a single tab with `hide-when-single-tab`).
+    pub fn tab_indicator_tabs(&self) -> Vec<(Rectangle<f64, Logical>, bool, bool)> {
         let config = self.tab_indicator.config();
         let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
         if !enabled || config.off || (config.hide_when_single_tab && self.tiles.len() == 1) {
@@ -4503,7 +4505,10 @@ impl<W: LayoutElement> Column<W> {
         self.tab_indicator
             .tab_rects(self.tab_indicator_area(), self.tiles.len(), self.scale)
             .enumerate()
-            .map(|(idx, rect)| (rect, idx == self.active_tile_idx))
+            .map(|(idx, rect)| {
+                let urgent = self.tiles[idx].window().is_urgent();
+                (rect, idx == self.active_tile_idx, urgent)
+            })
             .collect()
     }
 

@@ -20,6 +20,7 @@ const LEVEL: isize = 3;
 pub struct TabIndicatorStyle {
     pub active: Color,
     pub inactive: Color,
+    pub urgent: Color,
     pub corner_radius: f64,
 }
 
@@ -28,13 +29,14 @@ impl TabIndicatorStyle {
     /// focus ring or border colors like niri when `tab-indicator` doesn't set its own.
     pub fn from_layout(layout: &Layout) -> Self {
         let ti = &layout.tab_indicator;
-        let (fallback_active, fallback_inactive) = if layout.focus_ring.off {
+        let (fallback_active, fallback_inactive, fallback_urgent) = if layout.focus_ring.off {
             let b = &layout.border;
             (
                 b.active_gradient.map(|g| g.from).unwrap_or(b.active_color),
                 b.inactive_gradient
                     .map(|g| g.from)
                     .unwrap_or(b.inactive_color),
+                b.urgent_gradient.map(|g| g.from).unwrap_or(b.urgent_color),
             )
         } else {
             let f = &layout.focus_ring;
@@ -43,6 +45,7 @@ impl TabIndicatorStyle {
                 f.inactive_gradient
                     .map(|g| g.from)
                     .unwrap_or(f.inactive_color),
+                f.urgent_gradient.map(|g| g.from).unwrap_or(f.urgent_color),
             )
         };
         let active = ti
@@ -55,9 +58,15 @@ impl TabIndicatorStyle {
             .map(|g| g.from)
             .or(ti.inactive_color)
             .unwrap_or(fallback_inactive);
+        let urgent = ti
+            .urgent_gradient
+            .map(|g| g.from)
+            .or(ti.urgent_color)
+            .unwrap_or(fallback_urgent);
         Self {
             active,
             inactive,
+            urgent,
             corner_radius: ti.corner_radius.max(0.0),
         }
     }
@@ -125,6 +134,7 @@ impl TabIndicatorOverlay {
             let origin = display.frame.origin;
             let active = cg_color(style.active);
             let inactive = cg_color(style.inactive);
+            let urgent = cg_color(style.urgent);
             without_animation(|| {
                 window.clear();
                 for tab in tabs {
@@ -134,7 +144,13 @@ impl TabIndicatorOverlay {
                         tab.rect.size.w,
                         tab.rect.size.h,
                     );
-                    let color = if tab.is_active_tab { &active } else { &inactive };
+                    let color = if tab.is_urgent {
+                        &urgent
+                    } else if tab.is_active_tab {
+                        &active
+                    } else {
+                        &inactive
+                    };
                     // The radius can't exceed half the bar's thickness.
                     let radius = style
                         .corner_radius

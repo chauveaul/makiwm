@@ -342,6 +342,12 @@ impl WindowInfo for MacWindow {
     fn title(&self) -> &str {
         &self.title
     }
+
+    fn set_urgent(&mut self, urgent: bool) {
+        if self.is_urgent.replace(urgent) != urgent {
+            self.rules_dirty.set(true);
+        }
+    }
 }
 
 /// The switcher state an overlay drawing reflects.
@@ -462,6 +468,7 @@ struct DaemonState {
     last_ipc_workspaces: Vec<IpcWorkspace>,
     last_ipc_windows_json: String,
     last_ipc_focused: Option<u64>,
+    last_ipc_urgent: HashSet<u64>,
     last_ipc_overview: bool,
 }
 
@@ -599,6 +606,7 @@ impl DaemonState {
             last_ipc_workspaces: Vec::new(),
             last_ipc_windows_json: String::new(),
             last_ipc_focused: None,
+            last_ipc_urgent: HashSet::new(),
             last_ipc_overview: false,
         };
 
@@ -946,6 +954,15 @@ impl DaemonState {
                 srv.broadcast_event(&IpcEvent::WindowFocusChanged { id: focused });
                 self.last_ipc_focused = focused;
             }
+            if self.wm.urgent != self.last_ipc_urgent {
+                for &id in self.wm.urgent.difference(&self.last_ipc_urgent) {
+                    srv.broadcast_event(&IpcEvent::WindowUrgencyChanged { id, urgent: true });
+                }
+                for &id in self.last_ipc_urgent.difference(&self.wm.urgent) {
+                    srv.broadcast_event(&IpcEvent::WindowUrgencyChanged { id, urgent: false });
+                }
+                self.last_ipc_urgent = self.wm.urgent.clone();
+            }
             if overview_open != self.last_ipc_overview {
                 srv.broadcast_event(&IpcEvent::OverviewOpenedOrClosed {
                     is_open: overview_open,
@@ -968,26 +985,19 @@ impl DaemonState {
         let windows: Vec<DecoratedWindow> = placements
             .iter()
             .filter(|p| p.visible && !self.other_space_windows.contains(&p.id))
-            .map(|p| {
-                let is_urgent = self
-                    .wm
-                    .layout
-                    .find_window_and_output(&p.id)
-                    .is_some_and(|(w, _)| w.is_urgent());
-                DecoratedWindow {
-                    id: p.id,
-                    output_name: p.output_name.clone(),
-                    rect: CGRect::new(
-                        p.rect.loc.x,
-                        p.rect.loc.y,
-                        p.rect.size.w.max(1.0),
-                        p.rect.size.h.max(1.0),
-                    ),
-                    is_active: p.is_active,
-                    is_floating: p.is_floating,
-                    is_fullscreen: p.is_fullscreen,
-                    is_urgent,
-                }
+            .map(|p| DecoratedWindow {
+                id: p.id,
+                output_name: p.output_name.clone(),
+                rect: CGRect::new(
+                    p.rect.loc.x,
+                    p.rect.loc.y,
+                    p.rect.size.w.max(1.0),
+                    p.rect.size.h.max(1.0),
+                ),
+                is_active: p.is_active,
+                is_floating: p.is_floating,
+                is_fullscreen: p.is_fullscreen,
+                is_urgent: self.wm.is_urgent(p.id),
             })
             .collect();
         let insert_hint = self.wm.layout.insert_hint_placement();

@@ -135,6 +135,8 @@ pub struct TabIndicatorPlacement {
     pub rect: Rectangle<f64, Logical>,
     /// Whether this tab is the column's active tab.
     pub is_active_tab: bool,
+    /// Whether this tab's window is marked urgent.
+    pub is_urgent: bool,
 }
 
 /// makiwm: drop target hint shown during an interactive window drag.
@@ -2567,7 +2569,8 @@ impl<W: LayoutElement> Layout<W> {
                 if ws_geo.intersection(output_geo).is_none() {
                     continue;
                 }
-                for (rect, is_active_tab) in ws.scrolling_space().tab_indicators_with_render_positions()
+                for (rect, is_active_tab, is_urgent) in
+                    ws.scrolling_space().tab_indicators_with_render_positions()
                 {
                     let in_output =
                         Rectangle::new(ws_geo.loc + rect.loc.upscale(zoom), rect.size.upscale(zoom));
@@ -2578,6 +2581,7 @@ impl<W: LayoutElement> Layout<W> {
                         output_name: output_name.clone(),
                         rect: Rectangle::new(output_loc + in_output.loc, in_output.size),
                         is_active_tab,
+                        is_urgent,
                     });
                 }
             }

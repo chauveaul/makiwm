@@ -6,7 +6,7 @@
 //! IPC. Keeping this part free of macOS lets tests drive real actions through the real layout
 //! engine with stand-in windows and outputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use makiwm_layout::{
@@ -21,6 +21,7 @@ use crate::mru::{sort_by_recency, FocusHistory, Switcher, SwitcherEntry};
 pub trait WindowInfo {
     fn app_id(&self) -> Option<&str>;
     fn title(&self) -> &str;
+    fn set_urgent(&mut self, _urgent: bool) {}
 }
 
 pub struct Wm<W: LayoutElement<Id = u64>> {
@@ -28,6 +29,9 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
     /// Connected outputs by name.
     pub outputs: HashMap<String, Output>,
     pub focus_history: FocusHistory,
+    /// Windows marked urgent (via IPC actions); focusing a window clears its urgency.
+    pub urgent: HashSet<u64>,
+    last_focused_for_urgency: Option<u64>,
     /// The recent-windows switcher, while it is open.
     pub switcher: Option<Switcher>,
     /// Scope the switcher had when it last closed; it reopens with it.
@@ -58,6 +62,8 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             layout: Layout::new(clock, config),
             outputs: HashMap::new(),
             focus_history: FocusHistory::default(),
+            urgent: HashSet::new(),
+            last_focused_for_urgency: None,
             switcher: None,
             last_switcher_scope: MruScope::All,
             hotkey_overlay_open: !config.hotkey_overlay.skip_at_startup,
@@ -85,16 +91,53 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         self.layout
             .remove_window(&id, makiwm_layout::Transaction::new());
         self.focus_history.forget(id);
+        self.urgent.remove(&id);
         if let Some(switcher) = &mut self.switcher {
             switcher.remove(id);
         }
     }
 
+    pub fn is_urgent(&self, id: u64) -> bool {
+        self.urgent.contains(&id)
+    }
+
+    pub fn set_window_urgent(&mut self, id: u64, urgent: bool) -> bool {
+        if urgent && !self.layout.has_window(&id) {
+            return false;
+        }
+        let changed = if urgent {
+            self.urgent.insert(id)
+        } else {
+            self.urgent.remove(&id)
+        };
+        if changed {
+            self.layout.with_windows_mut(|w, _| {
+                if *w.id() == id {
+                    w.set_urgent(urgent);
+                }
+            });
+        }
+        changed
+    }
+
+    pub fn toggle_window_urgent(&mut self, id: u64) -> bool {
+        let next = !self.urgent.contains(&id);
+        self.set_window_urgent(id, next)
+    }
+
     /// Records the current focus in the recently-used history and applies a debounced stamp
-    /// that is due. Call after anything that may move focus, and periodically.
+    /// that is due. Also clears urgency when focus moves onto an urgent window.
     pub fn track_focus(&mut self, config: &Config, now: Instant) {
         let debounce = Duration::from_millis(u64::from(config.recent_windows.debounce_ms));
         let focused = self.layout.focus_window_id().copied();
+        if focused != self.last_focused_for_urgency {
+            self.last_focused_for_urgency = focused;
+            if let Some(id) = focused {
+                if self.urgent.contains(&id) {
+                    self.set_window_urgent(id, false);
+                }
+            }
+        }
         self.focus_history.focus_changed(focused, now, debounce);
         self.focus_history.tick(now);
     }
@@ -530,6 +573,17 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
                 }
             }
 
+            // Urgency
+            Action::SetWindowUrgent(id) => {
+                self.set_window_urgent(id, true);
+            }
+            Action::UnsetWindowUrgent(id) => {
+                self.set_window_urgent(id, false);
+            }
+            Action::ToggleWindowUrgent(id) => {
+                self.toggle_window_urgent(id);
+            }
+
             // Overview
             Action::ToggleOverview => self.layout.toggle_overview(),
             Action::OpenOverview => {
@@ -833,6 +887,7 @@ pub(crate) mod tests {
         size: Cell<Size<i32, Logical>>,
         requested: Cell<Option<Size<i32, Logical>>>,
         sizing_mode: Cell<SizingMode>,
+        is_urgent: Cell<bool>,
         rules: ResolvedWindowRules,
     }
 
@@ -881,6 +936,9 @@ pub(crate) mod tests {
         fn rules(&self) -> &ResolvedWindowRules {
             &self.rules
         }
+        fn is_urgent(&self) -> bool {
+            self.is_urgent.get()
+        }
         fn take_animation_snapshot(&mut self) -> Option<makiwm_layout::AnimationSnapshot> {
             None
         }
@@ -892,6 +950,9 @@ pub(crate) mod tests {
         }
         fn title(&self) -> &str {
             &self.title
+        }
+        fn set_urgent(&mut self, urgent: bool) {
+            self.is_urgent.set(urgent);
         }
     }
 
@@ -930,6 +991,7 @@ pub(crate) mod tests {
                 size: Cell::new(Size::from((400, 600))),
                 requested: Cell::new(None),
                 sizing_mode: Cell::new(SizingMode::Normal),
+                is_urgent: Cell::new(false),
                 rules: ResolvedWindowRules::default(),
             };
             self.wm.layout.add_window(
@@ -1509,5 +1571,46 @@ pub(crate) mod tests {
         h.wm.layout.interactive_move_end(&2);
         h.settle();
         assert!(h.wm.layout.insert_hint_placement().is_none());
+    }
+
+    #[test]
+    fn urgent_windows_set_unset_toggle_and_clear_on_focus() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "chat");
+        assert_eq!(h.focused(), Some(2));
+
+        // Marking an unfocused window urgent sets urgency on the window and its workspace.
+        h.run(Action::SetWindowUrgent(1));
+        assert!(h.wm.is_urgent(1));
+        assert!(h.wm.layout.active_workspace().unwrap().is_urgent());
+
+        // Toggle flips it off and back on.
+        h.run(Action::ToggleWindowUrgent(1));
+        assert!(!h.wm.is_urgent(1));
+        assert!(!h.wm.layout.active_workspace().unwrap().is_urgent());
+        h.run(Action::ToggleWindowUrgent(1));
+        assert!(h.wm.is_urgent(1));
+
+        // Tab indicator carries the urgent flag for urgent tabs.
+        h.run(Action::ConsumeOrExpelWindowLeft);
+        h.run(Action::SetColumnDisplay(niri_ipc::ColumnDisplay::Tabbed));
+        let tabs = h.wm.layout.tab_indicator_placements();
+        assert_eq!(
+            tabs.iter().map(|t| t.is_urgent).collect::<Vec<_>>(),
+            vec![true, false]
+        );
+
+        // Moving focus onto the urgent window clears its urgency.
+        h.run(Action::FocusWindowUp);
+        assert_eq!(h.focused(), Some(1));
+        assert!(!h.wm.is_urgent(1));
+        assert!(!h.wm.layout.active_workspace().unwrap().is_urgent());
+
+        // Unset on an already non-urgent or unknown window is a no-op.
+        h.run(Action::SetWindowUrgent(999));
+        assert!(!h.wm.is_urgent(999));
+        h.run(Action::UnsetWindowUrgent(1));
+        assert!(!h.wm.is_urgent(1));
     }
 }

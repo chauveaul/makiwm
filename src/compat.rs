@@ -79,10 +79,6 @@ pub fn action_support_with_sa(action: &Action, scripting_addition: bool) -> Opti
             Unavailable("needs the Dock scripting addition")
         }
 
-        Action::SetWindowUrgent(_)
-        | Action::UnsetWindowUrgent(_)
-        | Action::ToggleWindowUrgent(_) => NotYet,
-
         _ => return None,
     };
     Some(reason)
@@ -237,6 +233,9 @@ mod tests {
             action_support(&Action::SwitchLayout(niri_ipc::LayoutSwitchTarget::Next)),
             None
         );
+        assert_eq!(action_support(&Action::SetWindowUrgent(1)), None);
+        assert_eq!(action_support(&Action::UnsetWindowUrgent(1)), None);
+        assert_eq!(action_support(&Action::ToggleWindowUrgent(1)), None);
     }
 
     #[test]
