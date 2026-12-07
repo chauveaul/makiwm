@@ -11,9 +11,17 @@ A [niri](https://github.com/YaLTeR/niri)-faithful scrollable-tiling window manag
 - `crates/niri-ipc`: Upstream `niri-ipc` JSON-lines protocol and `clap` action CLI (unchanged).
 - `crates/makiwm-config`: Headless macOS port of `niri-config` (pure-Rust `xkeysym` instead of `smithay`), preserving 100% niri KDL syntax plus an optional top-level `macos { }` section.
 - `crates/makiwm-layout`: Headless port of niri's scrollable-tiling layout engine and spring/easing animations (columns, view-offset centering, preset widths/heights, tabbed columns, floating space, fullscreen/maximized modes, dynamic vertical workspaces, multi-monitor, overview zoom math, and `Layout::window_placements()`).
-- `src/`: macOS daemon and CLI (`CGEventTap` global hotkeys with Carbon layout-aware `UCKeyTranslate` keycode→keysym mapping, `AXUIElement` / `AXObserver` / `NSWorkspace` window tracking, per-PID async coalescing mover threads, SkyLight window focus, optional yabai-compatible Dock scripting addition client, Unix socket IPC server, and mtime config hot-reload).
+- `src/`: macOS daemon and CLI (`CGEventTap` global hotkeys with Carbon layout-aware `UCKeyTranslate` keycode→keysym mapping, `AXUIElement` / `AXObserver` / `NSWorkspace` window tracking, per-PID async coalescing mover threads, SkyLight window focus, visual CoreAnimation focus-ring overlay, interactive live Overview overlay via SkyLight window capture, optional yabai-compatible Dock scripting addition client, Unix socket IPC server, and mtime config hot-reload).
 
-## Building & Testing
+## Installation
+
+### Homebrew (Apple Silicon)
+
+```bash
+brew install chauveaul/tap/makiwm
+```
+
+### Building & Testing from Source
 
 ```bash
 cargo build --release

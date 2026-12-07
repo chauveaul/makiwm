@@ -5,10 +5,10 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 description = "A niri-faithful scrollable-tiling window manager for macOS"
-authors = ["meze"]
+authors = ["chauveaul"]
 license = "GPL-3.0-or-later"
 edition = "2021"
-repository = "https://github.com/meze/makiwm"
+repository = "https://github.com/chauveaul/makiwm"
 rust-version = "1.88"
 
 [workspace.dependencies]
