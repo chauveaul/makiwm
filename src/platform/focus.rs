@@ -1,0 +1,139 @@
+//! Focusing and raising macOS windows.
+//!
+//! Uses yabai's private SkyLight sequence (`_SLPSSetFrontProcessWithOptions` +
+//! `SLPSPostEventRecordTo` make-key-window) so we can focus a specific window cleanly without
+//! dragging every other window of the same app to the front. Falls back to `NSRunningApplication`
+//! + `AXRaise` if SkyLight symbols are unavailable.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+
+use super::ax::AxElement;
+use super::ffi::*;
+use super::sa::ScriptingAddition;
+
+#[derive(Debug, Default)]
+struct LastFocus {
+    psn: ProcessSerialNumber,
+    wid: CGWindowID,
+}
+
+static LAST_FOCUS: Mutex<LastFocus> = Mutex::new(LastFocus {
+    psn: ProcessSerialNumber { high: 0, low: 0 },
+    wid: 0,
+});
+
+fn psn_for_pid(pid: pid_t) -> Option<ProcessSerialNumber> {
+    let mut psn = ProcessSerialNumber::default();
+    let status = unsafe { GetProcessForPID(pid, &mut psn) };
+    (status == 0).then_some(psn)
+}
+
+fn make_key_window(psn: &ProcessSerialNumber, wid: CGWindowID) {
+    let Some(post) = skylight().post_event_record_to else {
+        return;
+    };
+    let mut bytes = [0u8; 0xf8];
+    bytes[0x04] = 0xf8;
+    bytes[0x3a] = 0x10;
+    bytes[0x3c..0x40].copy_from_slice(&wid.to_ne_bytes());
+    let magic = [0x80u8, 0x84, 0x2e, 0xc1];
+    bytes[0x14..0x18].copy_from_slice(&magic);
+    bytes[0x1c..0x20].copy_from_slice(&magic);
+    bytes[0x24..0x28].copy_from_slice(&magic);
+    bytes[0x2c..0x30].copy_from_slice(&magic);
+
+    unsafe {
+        bytes[0x08] = 0x01;
+        post(psn, bytes.as_ptr());
+        bytes[0x08] = 0x02;
+        post(psn, bytes.as_ptr());
+    }
+}
+
+/// Focuses `window` (owned by `pid`, with `CGWindowID` `wid`).
+///
+/// When `raise` is true, also raises the window above siblings (`AXRaise` / SA focus).
+pub fn focus_window(
+    pid: pid_t,
+    wid: CGWindowID,
+    window: &AxElement,
+    raise: bool,
+    sa: Option<&ScriptingAddition>,
+) {
+    let sl = skylight();
+    if let (Some(psn), Some(set_front)) = (psn_for_pid(pid), sl.set_front_process_with_options) {
+        let prev = {
+            let guard = LAST_FOCUS.lock().unwrap();
+            (guard.psn, guard.wid)
+        };
+
+        // When focusing a different window of the same app without raising, synthesize
+        // deactivation/activation records as yabai does so the app updates its key window.
+        if !raise && prev.0 == psn && prev.1 != 0 && prev.1 != wid {
+            if let Some(post) = sl.post_event_record_to {
+                let mut bytes = [0u8; 0xf8];
+                bytes[0x04] = 0xf8;
+                bytes[0x08] = 0x0d;
+                bytes[0x8a] = 0x02;
+                bytes[0x3c..0x40].copy_from_slice(&prev.1.to_ne_bytes());
+                unsafe { post(&prev.0, bytes.as_ptr()) };
+
+                std::thread::sleep(Duration::from_millis(40));
+
+                bytes[0x8a] = 0x01;
+                bytes[0x3c..0x40].copy_from_slice(&wid.to_ne_bytes());
+                unsafe { post(&psn, bytes.as_ptr()) };
+            }
+        }
+
+        unsafe { set_front(&psn, wid, kCPSUserGenerated) };
+        make_key_window(&psn, wid);
+
+        if raise {
+            let raised_via_sa = sa.is_some_and(|s| s.focus_window(wid));
+            if !raised_via_sa {
+                window.perform("AXRaise");
+            }
+        }
+
+        let mut guard = LAST_FOCUS.lock().unwrap();
+        guard.psn = psn;
+        guard.wid = wid;
+        return;
+    }
+
+    // Fallback: public AppKit + AX APIs.
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        #[allow(deprecated)]
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
+    let _ = window.set_bool("AXMain", true);
+    if raise {
+        window.perform("AXRaise");
+    }
+}
+
+/// Warps the cursor to the given global CoreGraphics point.
+pub fn warp_mouse(x: f64, y: f64) {
+    unsafe {
+        CGWarpMouseCursorPosition(CGPoint { x, y });
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
+}
+
+/// Returns the current global cursor position in CoreGraphics coordinates.
+#[allow(dead_code)]
+pub fn mouse_location() -> Option<CGPoint> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return None;
+        }
+        let loc = CGEventGetLocation(ev);
+        core_foundation_sys::base::CFRelease(ev);
+        Some(loc)
+    }
+}

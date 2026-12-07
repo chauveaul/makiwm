@@ -53,6 +53,13 @@ niri-ipc = { path = "crates/niri-ipc", features = ["clap"] }
 niri_config = { package = "makiwm-config", path = "crates/makiwm-config" }
 makiwm-layout = { path = "crates/makiwm-layout" }
 libc = "0.2"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSNotification", "NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSRunLoop", "NSThread", "NSProcessInfo"] }
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication", "NSScreen", "NSApplication", "NSResponder", "NSGraphics"] }
+block2 = "0.6"
+directories = "6"
 
 [profile.release]
 debug = "line-tables-only"

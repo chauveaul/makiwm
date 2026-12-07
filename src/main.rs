@@ -1,3 +1,65 @@
-fn main() {
-    println!("makiwm: scaffolding");
+mod cli;
+mod config_loader;
+mod daemon;
+mod ipc;
+mod platform;
+
+use anyhow::Result;
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use crate::cli::{format_response, msg_to_request, Cli, Sub};
+use crate::config_loader::resolve_config_path;
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.subcommand {
+        Some(Sub::Validate { config }) => {
+            let path = resolve_config_path(config);
+            let res = path.load();
+            match res.config {
+                Ok(_) => {
+                    println!("makiwm: config is valid.");
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("{err:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Sub::DefaultConfig) => {
+            print!("{}", include_str!("../crates/resources/default-config.kdl"));
+            Ok(())
+        }
+        Some(Sub::Msg { socket, json, msg }) => {
+            let req = msg_to_request(msg)?;
+            let reply = ipc::send_request(socket.as_deref(), req)?;
+            match reply {
+                Ok(resp) => {
+                    println!("{}", format_response(&resp, json));
+                    Ok(())
+                }
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => {
+            if cli.dry_run {
+                daemon::run_dry_run(cli.config)
+            } else {
+                daemon::run_daemon(cli.config, cli.socket)
+            }
+        }
+    }
 }

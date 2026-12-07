@@ -1,0 +1,284 @@
+//! Safe-ish wrappers around AXUIElement.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use core_foundation::array::CFArray;
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::string::CFString;
+use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef};
+use core_foundation_sys::string::CFStringGetTypeID;
+
+use super::ffi::*;
+
+/// Owned, retained AXUIElementRef. Safe to send between threads: the AX API is thread-safe
+/// for distinct calls, and makiwm only mutates a given window from one mover thread at a time.
+pub struct AxElement(AXUIElementRef);
+
+unsafe impl Send for AxElement {}
+unsafe impl Sync for AxElement {}
+
+impl Clone for AxElement {
+    fn clone(&self) -> Self {
+        unsafe { CFRetain(self.0) };
+        Self(self.0)
+    }
+}
+
+impl Drop for AxElement {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+impl PartialEq for AxElement {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { core_foundation_sys::base::CFEqual(self.0, other.0) != 0 }
+    }
+}
+
+impl std::fmt::Debug for AxElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AxElement({:p})", self.0)
+    }
+}
+
+pub fn attr(name: &'static str) -> CFString {
+    CFString::from_static_string(name)
+}
+
+impl AxElement {
+    /// Takes ownership of a +1 reference.
+    #[allow(dead_code)]
+    pub unsafe fn from_create(ptr: AXUIElementRef) -> Option<Self> {
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+
+    /// Retains a +0 reference.
+    pub unsafe fn from_get(ptr: AXUIElementRef) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe { CFRetain(ptr) };
+        Some(Self(ptr))
+    }
+
+    pub fn application(pid: pid_t) -> Self {
+        let el = unsafe { Self(AXUIElementCreateApplication(pid)) };
+        el.set_timeout(0.5);
+        el
+    }
+
+    pub fn system_wide() -> Self {
+        unsafe { Self(AXUIElementCreateSystemWide()) }
+    }
+
+    pub fn as_ptr(&self) -> AXUIElementRef {
+        self.0
+    }
+
+    pub fn set_timeout(&self, seconds: f32) {
+        unsafe { AXUIElementSetMessagingTimeout(self.0, seconds) };
+    }
+
+    pub fn pid(&self) -> Option<pid_t> {
+        let mut pid = 0;
+        let err = unsafe { AXUIElementGetPid(self.0, &mut pid) };
+        (err == kAXErrorSuccess).then_some(pid)
+    }
+
+    pub fn window_id(&self) -> Option<CGWindowID> {
+        let mut wid = 0;
+        let err = unsafe { _AXUIElementGetWindow(self.0, &mut wid) };
+        (err == kAXErrorSuccess && wid != 0).then_some(wid)
+    }
+
+    pub fn copy_attr(&self, name: &'static str) -> Result<CFType, AXError> {
+        let mut value: CFTypeRef = ptr::null();
+        let key = attr(name);
+        let err =
+            unsafe { AXUIElementCopyAttributeValue(self.0, key.as_concrete_TypeRef(), &mut value) };
+        if err != kAXErrorSuccess || value.is_null() {
+            return Err(if err == kAXErrorSuccess { kAXErrorCannotComplete } else { err });
+        }
+        Ok(unsafe { CFType::wrap_under_create_rule(value) })
+    }
+
+    pub fn string(&self, name: &'static str) -> Option<String> {
+        let v = self.copy_attr(name).ok()?;
+        unsafe {
+            if CFGetTypeID(v.as_CFTypeRef()) != CFStringGetTypeID() {
+                return None;
+            }
+        }
+        v.downcast::<CFString>().map(|s| s.to_string())
+    }
+
+    pub fn bool(&self, name: &'static str) -> Option<bool> {
+        let v = self.copy_attr(name).ok()?;
+        v.downcast::<CFBoolean>().map(bool::from)
+    }
+
+    pub fn element(&self, name: &'static str) -> Option<AxElement> {
+        let v = self.copy_attr(name).ok()?;
+        unsafe { AxElement::from_get(v.as_CFTypeRef()) }
+    }
+
+    pub fn elements(&self, name: &'static str) -> Vec<AxElement> {
+        let Ok(v) = self.copy_attr(name) else {
+            return Vec::new();
+        };
+        let Some(arr) = v.downcast::<CFArray>() else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|item| unsafe { AxElement::from_get(*item as AXUIElementRef) })
+            .collect()
+    }
+
+    fn ax_value<T: Default>(&self, name: &'static str, ty: u32) -> Option<T> {
+        let v = self.copy_attr(name).ok()?;
+        let mut out = T::default();
+        let ok = unsafe {
+            AXValueGetValue(v.as_CFTypeRef(), ty, &mut out as *mut T as *mut c_void)
+        };
+        ok.then_some(out)
+    }
+
+    pub fn position(&self) -> Option<CGPoint> {
+        self.ax_value("AXPosition", kAXValueCGPointType)
+    }
+
+    pub fn size(&self) -> Option<CGSize> {
+        self.ax_value("AXSize", kAXValueCGSizeType)
+    }
+
+    pub fn frame(&self) -> Option<CGRect> {
+        Some(CGRect {
+            origin: self.position()?,
+            size: self.size()?,
+        })
+    }
+
+    pub fn set_position(&self, p: CGPoint) -> AXError {
+        unsafe {
+            let v = AXValueCreate(kAXValueCGPointType, &p as *const _ as *const c_void);
+            let key = attr("AXPosition");
+            let err = AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v);
+            CFRelease(v);
+            err
+        }
+    }
+
+    pub fn set_size(&self, s: CGSize) -> AXError {
+        unsafe {
+            let v = AXValueCreate(kAXValueCGSizeType, &s as *const _ as *const c_void);
+            let key = attr("AXSize");
+            let err = AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v);
+            CFRelease(v);
+            err
+        }
+    }
+
+    pub fn set_bool(&self, name: &'static str, value: bool) -> AXError {
+        let key = attr(name);
+        let v = CFBoolean::from(value);
+        unsafe {
+            AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v.as_CFTypeRef())
+        }
+    }
+
+    pub fn is_settable(&self, name: &'static str) -> bool {
+        let key = attr(name);
+        let mut out = 0u8;
+        let err = unsafe { AXUIElementIsAttributeSettable(self.0, key.as_concrete_TypeRef(), &mut out) };
+        err == kAXErrorSuccess && out != 0
+    }
+
+    pub fn perform(&self, action: &'static str) -> AXError {
+        let key = attr(action);
+        unsafe { AXUIElementPerformAction(self.0, key.as_concrete_TypeRef()) }
+    }
+
+    pub fn role(&self) -> Option<String> {
+        self.string("AXRole")
+    }
+
+    pub fn subrole(&self) -> Option<String> {
+        self.string("AXSubrole")
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.string("AXTitle")
+    }
+
+    pub fn windows(&self) -> Vec<AxElement> {
+        self.elements("AXWindows")
+    }
+
+    pub fn focused_window(&self) -> Option<AxElement> {
+        self.element("AXFocusedWindow")
+    }
+
+    pub fn is_minimized(&self) -> bool {
+        self.bool("AXMinimized").unwrap_or(false)
+    }
+
+    pub fn is_native_fullscreen(&self) -> bool {
+        self.bool("AXFullScreen").unwrap_or(false)
+    }
+
+    /// Closes the window like clicking its red traffic light.
+    pub fn close(&self) -> bool {
+        match self.element("AXCloseButton") {
+            Some(btn) => btn.perform("AXPress") == kAXErrorSuccess,
+            None => false,
+        }
+    }
+}
+
+/// Process-wide trust check; `prompt` shows the system dialog.
+pub fn is_trusted(prompt: bool) -> bool {
+    use core_foundation::dictionary::CFDictionary;
+    unsafe {
+        let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+        let dict = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::from(prompt))]);
+        AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef())
+    }
+}
+
+/// What kind of top-level window an AX element is, for deciding tiling vs floating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    /// A normal document/app window: tiled by default.
+    Standard,
+    /// Dialogs, sheets, panels, utility windows: floating by default (like niri's dialogs).
+    Dialog,
+    /// Not a manageable window at all (popovers, tooltips, menus...).
+    Ignore,
+}
+
+pub fn classify(window: &AxElement) -> WindowKind {
+    let role = window.role();
+    if role.as_deref() != Some("AXWindow") {
+        return WindowKind::Ignore;
+    }
+    match window.subrole().as_deref() {
+        Some("AXStandardWindow") => {
+            // Windows without a fullscreen/zoom button and non-resizable windows are usually
+            // fixed-size utility windows. niri floats dialogs with a parent; we approximate.
+            let resizable = window.is_settable("AXSize");
+            if resizable {
+                WindowKind::Standard
+            } else {
+                WindowKind::Dialog
+            }
+        }
+        Some("AXDialog") | Some("AXFloatingWindow") | Some("AXSystemDialog") => WindowKind::Dialog,
+        Some("AXUnknown") | None => WindowKind::Ignore,
+        Some(_) => WindowKind::Ignore,
+    }
+}

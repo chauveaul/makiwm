@@ -1,0 +1,186 @@
+//! Command-line interface for `makiwm`, mirroring `niri`'s CLI & `msg` subcommands.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use niri_ipc::{Action, Request, Response};
+
+#[derive(Parser)]
+#[command(
+    name = "makiwm",
+    author,
+    version,
+    about = "A niri-faithful scrollable-tiling window manager for macOS"
+)]
+#[command(args_conflicts_with_subcommands = true)]
+#[command(subcommand_value_name = "SUBCOMMAND")]
+#[command(subcommand_help_heading = "Subcommands")]
+pub struct Cli {
+    /// Path to config file (default: `$XDG_CONFIG_HOME/makiwm/config.kdl` or `~/.config/makiwm/config.kdl`).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Path to the IPC Unix socket (default: `$MAKIWM_SOCKET` or `/tmp/makiwm-<uid>.sock`).
+    #[arg(short, long)]
+    pub socket: Option<PathBuf>,
+
+    /// Enumerate real displays & windows, compute layout placements, and exit without moving any windows.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    #[command(subcommand)]
+    pub subcommand: Option<Sub>,
+}
+
+#[derive(Subcommand)]
+pub enum Sub {
+    /// Communicate with the running makiwm instance.
+    Msg {
+        /// Path to the IPC socket.
+        #[arg(short, long)]
+        socket: Option<PathBuf>,
+
+        /// Format output as JSON.
+        #[arg(short, long)]
+        json: bool,
+
+        #[command(subcommand)]
+        msg: Msg,
+    },
+
+    /// Validate the KDL config file.
+    Validate {
+        /// Path to config file.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+
+    /// Print the built-in macOS default config to stdout.
+    DefaultConfig,
+}
+
+#[derive(Subcommand)]
+pub enum Msg {
+    /// Print the version of the running makiwm instance.
+    Version,
+    /// List connected displays/outputs.
+    Outputs,
+    /// List workspaces.
+    Workspaces,
+    /// List managed windows.
+    Windows,
+    /// Print information about the focused output.
+    FocusedOutput,
+    /// Print information about the focused window.
+    FocusedWindow,
+    /// Print overview state.
+    OverviewState,
+    /// Perform a niri action.
+    Action {
+        #[command(subcommand)]
+        action: Action,
+    },
+    /// Send a raw JSON Request read from stdin.
+    RawRequest,
+}
+
+pub fn msg_to_request(msg: Msg) -> anyhow::Result<Request> {
+    Ok(match msg {
+        Msg::Version => Request::Version,
+        Msg::Outputs => Request::Outputs,
+        Msg::Workspaces => Request::Workspaces,
+        Msg::Windows => Request::Windows,
+        Msg::FocusedOutput => Request::FocusedOutput,
+        Msg::FocusedWindow => Request::FocusedWindow,
+        Msg::OverviewState => Request::OverviewState,
+        Msg::Action { action } => Request::Action(action),
+        Msg::RawRequest => {
+            use std::io::Read;
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            serde_json::from_str(&s)?
+        }
+    })
+}
+
+/// Formats an IPC `Response` for human-readable terminal output (or JSON when `json` is true).
+pub fn format_response(resp: &Response, json: bool) -> String {
+    if json {
+        return serde_json::to_string_pretty(resp).unwrap_or_else(|_| format!("{resp:?}"));
+    }
+
+    match resp {
+        Response::Handled => "ok".to_string(),
+        Response::Version(v) => format!("makiwm {v}"),
+        Response::Outputs(outputs) => {
+            let mut lines = Vec::new();
+            let mut names: Vec<_> = outputs.keys().collect();
+            names.sort();
+            for name in names {
+                let o = &outputs[name];
+                if let Some(l) = &o.logical {
+                    lines.push(format!(
+                        "Output {:?}: {}x{} at ({}, {}) scale {:.2}",
+                        o.name, l.width, l.height, l.x, l.y, l.scale
+                    ));
+                } else {
+                    lines.push(format!("Output {:?}", o.name));
+                }
+            }
+            lines.join("\n")
+        }
+        Response::Workspaces(ws) => {
+            let mut lines = Vec::new();
+            for w in ws {
+                let mark = if w.is_focused {
+                    "*"
+                } else if w.is_active {
+                    "+"
+                } else {
+                    " "
+                };
+                let name = w
+                    .name
+                    .as_deref()
+                    .map(|n| format!(" {n:?}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "{mark} [{}] idx={}{} output={} active_win={:?}",
+                    w.id,
+                    w.idx,
+                    name,
+                    w.output.as_deref().unwrap_or("-"),
+                    w.active_window_id
+                ));
+            }
+            lines.join("\n")
+        }
+        Response::Windows(wins) => {
+            let mut lines = Vec::new();
+            for w in wins {
+                let mark = if w.is_focused { "*" } else { " " };
+                let float_tag = if w.is_floating { " [floating]" } else { "" };
+                lines.push(format!(
+                    "{mark} id={} ws={:?} app={:?} title={:?}{}",
+                    w.id,
+                    w.workspace_id,
+                    w.app_id.as_deref().unwrap_or(""),
+                    w.title.as_deref().unwrap_or(""),
+                    float_tag
+                ));
+            }
+            lines.join("\n")
+        }
+        Response::FocusedWindow(Some(w)) => {
+            format!(
+                "Window id={}\n  app_id: {:?}\n  title: {:?}\n  pid: {:?}\n  workspace_id: {:?}\n  floating: {}",
+                w.id, w.app_id, w.title, w.pid, w.workspace_id, w.is_floating
+            )
+        }
+        Response::FocusedWindow(None) => "No focused window.".to_string(),
+        Response::FocusedOutput(Some(o)) => format!("Focused output: {:?}", o.name),
+        Response::FocusedOutput(None) => "No focused output.".to_string(),
+        Response::OverviewState(s) => format!("Overview open: {}", s.is_open),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| format!("{other:?}")),
+    }
+}

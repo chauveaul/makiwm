@@ -1,0 +1,300 @@
+//! Global `CGEventTap` for keybinds, mouse/wheel binds, and optional focus-follows-mouse.
+//!
+//! Runs on the main `CFRunLoop` (same thread as the daemon's event handling), so the callback
+//! invokes the bind matcher directly without lock contention and immediately swallows matched
+//! events (returning NULL) before they reach the focused app.
+
+#![allow(non_upper_case_globals)]
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
+
+use core_foundation_sys::base::CFRelease;
+use core_foundation_sys::mach_port::{CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef};
+use core_foundation_sys::runloop::{
+    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
+    CFRunLoopSourceRef,
+};
+use niri_config::binds::Trigger;
+
+use super::ffi::*;
+use super::keymap::{modifiers_from_cg_flags, translate_keycode, BindMatcher};
+
+/// Input events dispatched from the `CGEventTap` to the daemon.
+#[derive(Debug, Clone)]
+pub enum TapEvent {
+    BindTriggered(niri_config::Action),
+    MouseMoved(CGPoint),
+}
+
+struct TapContext {
+    tap: CFMachPortRef,
+    matcher: Rc<RefCell<BindMatcher>>,
+    on_event: Box<dyn FnMut(TapEvent)>,
+    focus_follows_mouse: bool,
+    listen_only: bool,
+    prev_mods: niri_config::binds::Modifiers,
+    /// Set to true if any non-modifier key/button was pressed while modifiers were held,
+    /// suppressing tap-release modifier-only binds (like bare `Mod` release).
+    other_input_while_mod_held: bool,
+}
+
+/// Active global `CGEventTap` attached to the current `CFRunLoop`.
+pub struct EventTap {
+    tap: CFMachPortRef,
+    source: CFRunLoopSourceRef,
+    ctx: *mut TapContext,
+}
+
+impl EventTap {
+    /// Installs a `CGEventTap` on the current thread's `CFRunLoop`.
+    ///
+    /// Returns `None` if Input Monitoring / Accessibility permission is missing.
+    pub fn install(
+        matcher: Rc<RefCell<BindMatcher>>,
+        focus_follows_mouse: bool,
+        listen_only: bool,
+        on_event: impl FnMut(TapEvent) + 'static,
+    ) -> Option<Self> {
+        let mut events = vec![
+            kCGEventKeyDown,
+            kCGEventKeyUp,
+            kCGEventFlagsChanged,
+            kCGEventScrollWheel,
+            kCGEventLeftMouseDown,
+            kCGEventLeftMouseUp,
+            kCGEventRightMouseDown,
+            kCGEventRightMouseUp,
+            kCGEventOtherMouseDown,
+            kCGEventOtherMouseUp,
+        ];
+        if focus_follows_mouse {
+            events.push(kCGEventMouseMoved);
+        }
+        let mask = event_mask(&events);
+
+        let ctx = Box::into_raw(Box::new(TapContext {
+            tap: std::ptr::null_mut(),
+            matcher,
+            on_event: Box::new(on_event),
+            focus_follows_mouse,
+            listen_only,
+            prev_mods: niri_config::binds::Modifiers::empty(),
+            other_input_while_mod_held: false,
+        }));
+
+        let options = if listen_only {
+            kCGEventTapOptionListenOnly
+        } else {
+            kCGEventTapOptionDefault
+        };
+
+        let tap = unsafe {
+            CGEventTapCreate(
+                kCGSessionEventTap,
+                kCGHeadInsertEventTap,
+                options,
+                mask,
+                tap_callback,
+                ctx as *mut c_void,
+            )
+        };
+        if tap.is_null() {
+            unsafe { drop(Box::from_raw(ctx)) };
+            tracing::warn!(
+                "CGEventTapCreate returned null — grant Accessibility & Input Monitoring permissions"
+            );
+            return None;
+        }
+
+        unsafe {
+            (*ctx).tap = tap;
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            Some(Self { tap, source, ctx })
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_focus_follows_mouse(&self, enabled: bool) {
+        unsafe {
+            (*self.ctx).focus_follows_mouse = enabled;
+        }
+    }
+}
+
+impl Drop for EventTap {
+    fn drop(&mut self) {
+        unsafe {
+            CGEventTapEnable(self.tap, false);
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), self.source, kCFRunLoopCommonModes);
+            CFMachPortInvalidate(self.tap);
+            CFRelease(self.source as *const c_void);
+            CFRelease(self.tap as *const c_void);
+            drop(Box::from_raw(self.ctx));
+        }
+    }
+}
+
+unsafe extern "C" fn tap_callback(
+    _proxy: CGEventTapProxy,
+    etype: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    if user_info.is_null() {
+        return event;
+    }
+    let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+
+    if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
+        tracing::warn!("CGEventTap disabled by macOS (type={etype:#x}); re-enabling");
+        if !ctx.tap.is_null() {
+            unsafe { CGEventTapEnable(ctx.tap, true) };
+        }
+        return event;
+    }
+
+    if etype == kCGEventMouseMoved {
+        if ctx.focus_follows_mouse {
+            let loc = unsafe { CGEventGetLocation(event) };
+            (ctx.on_event)(TapEvent::MouseMoved(loc));
+        }
+        return event;
+    }
+
+    let flags = unsafe { CGEventGetFlags(event) };
+    let mods = modifiers_from_cg_flags(flags);
+
+    let matched = match etype {
+        kCGEventFlagsChanged => {
+            let prev = ctx.prev_mods;
+            ctx.prev_mods = mods;
+            let added = mods.difference(prev);
+            let removed = prev.difference(mods);
+
+            if !added.is_empty() {
+                if prev.is_empty() {
+                    ctx.other_input_while_mod_held = false;
+                }
+                modifier_bit_to_mod_key(added).and_then(|mk| {
+                    ctx.matcher
+                        .borrow_mut()
+                        .match_trigger(Trigger::Modifier(mk), mods, true)
+                })
+            } else if !removed.is_empty() {
+                let suppressed = ctx.other_input_while_mod_held;
+                if mods.is_empty() {
+                    ctx.other_input_while_mod_held = false;
+                }
+                if suppressed {
+                    None
+                } else {
+                    modifier_bit_to_mod_key(removed).and_then(|mk| {
+                        ctx.matcher
+                            .borrow_mut()
+                            .match_trigger(Trigger::Modifier(mk), prev, false)
+                    })
+                }
+            } else {
+                None
+            }
+        }
+        kCGEventKeyDown | kCGEventKeyUp => {
+            if etype == kCGEventKeyDown {
+                ctx.other_input_while_mod_held = true;
+            }
+            let keycode = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+            let is_repeat =
+                unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) } != 0;
+            let (base, shifted) = translate_keycode(keycode);
+            ctx.matcher.borrow_mut().match_key(
+                base,
+                shifted,
+                mods,
+                etype == kCGEventKeyDown,
+                is_repeat,
+            )
+        }
+        kCGEventScrollWheel => {
+            // Only match scroll binds when at least one modifier is held so normal scrolling
+            // never gets intercepted unless explicitly bound.
+            let is_continuous =
+                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) } != 0;
+            let dy = unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) };
+            let dx = unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) };
+            let trigger = if dy.abs() >= dx.abs() && dy != 0 {
+                match (is_continuous, dy > 0) {
+                    (false, true) => Some(Trigger::WheelScrollUp),
+                    (false, false) => Some(Trigger::WheelScrollDown),
+                    (true, true) => Some(Trigger::TouchpadScrollUp),
+                    (true, false) => Some(Trigger::TouchpadScrollDown),
+                }
+            } else if dx != 0 {
+                match (is_continuous, dx > 0) {
+                    (false, true) => Some(Trigger::WheelScrollLeft),
+                    (false, false) => Some(Trigger::WheelScrollRight),
+                    (true, true) => Some(Trigger::TouchpadScrollLeft),
+                    (true, false) => Some(Trigger::TouchpadScrollRight),
+                }
+            } else {
+                None
+            };
+            trigger.and_then(|t| ctx.matcher.borrow_mut().match_trigger(t, mods, true))
+        }
+        kCGEventLeftMouseDown | kCGEventLeftMouseUp => ctx.matcher.borrow_mut().match_trigger(
+            Trigger::MouseLeft,
+            mods,
+            etype == kCGEventLeftMouseDown,
+        ),
+        kCGEventRightMouseDown | kCGEventRightMouseUp => ctx.matcher.borrow_mut().match_trigger(
+            Trigger::MouseRight,
+            mods,
+            etype == kCGEventRightMouseDown,
+        ),
+        kCGEventOtherMouseDown | kCGEventOtherMouseUp => {
+            let btn = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) };
+            let trigger = match btn {
+                2 => Some(Trigger::MouseMiddle),
+                3 => Some(Trigger::MouseBack),
+                4 => Some(Trigger::MouseForward),
+                _ => None,
+            };
+            trigger.and_then(|t| {
+                ctx.matcher
+                    .borrow_mut()
+                    .match_trigger(t, mods, etype == kCGEventOtherMouseDown)
+            })
+        }
+        _ => None,
+    };
+
+    if let Some(m) = matched {
+        (ctx.on_event)(TapEvent::BindTriggered(m.action));
+        if !ctx.listen_only && !m.pass_through {
+            return std::ptr::null();
+        }
+    }
+
+    event
+}
+
+fn modifier_bit_to_mod_key(
+    bit: niri_config::binds::Modifiers,
+) -> Option<niri_config::input::ModKey> {
+    use niri_config::binds::Modifiers;
+    use niri_config::input::ModKey;
+    if bit == Modifiers::CTRL {
+        Some(ModKey::Ctrl)
+    } else if bit == Modifiers::SHIFT {
+        Some(ModKey::Shift)
+    } else if bit == Modifiers::ALT {
+        Some(ModKey::Alt)
+    } else if bit == Modifiers::SUPER {
+        Some(ModKey::Super)
+    } else {
+        None
+    }
+}
