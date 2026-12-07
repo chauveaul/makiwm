@@ -368,6 +368,8 @@ struct DaemonState {
     native_fullscreen_focused: bool,
     /// Suppress external focus-changed notifications briefly after our own focus switch.
     ignore_focus_until: Instant,
+    /// A focus change arrived during `ignore_focus_until`; follow macOS's focus once it ends.
+    focus_recheck_pending: bool,
     /// Last config mtime poll timestamp.
     last_config_poll: Instant,
     /// Last SA reprobe timestamp (when SA is enabled in config but not yet loaded).
@@ -476,6 +478,7 @@ impl DaemonState {
             last_focused_wid: None,
             native_fullscreen_focused: false,
             ignore_focus_until: Instant::now(),
+            focus_recheck_pending: false,
             last_config_poll: Instant::now(),
             last_sa_poll: Instant::now(),
             last_vanished_check: Instant::now(),
@@ -1018,6 +1021,7 @@ impl DaemonState {
             WindowEvent::AppActivated(pid) => {
                 self.refresh_native_fullscreen_focus();
                 if Instant::now() < self.ignore_focus_until {
+                    self.focus_recheck_pending = true;
                     return;
                 }
                 // Check if the activated app has a focused window we manage.
@@ -1097,6 +1101,7 @@ impl DaemonState {
             WindowEvent::FocusedWindowChanged { pid, element } => {
                 self.refresh_native_fullscreen_focus();
                 if Instant::now() < self.ignore_focus_until {
+                    self.focus_recheck_pending = true;
                     return;
                 }
                 if let Some(wid) = element.window_id() {
@@ -1758,6 +1763,11 @@ impl DaemonState {
             }
         }
 
+        if self.focus_recheck_pending && Instant::now() >= self.ignore_focus_until {
+            self.focus_recheck_pending = false;
+            self.follow_system_focus();
+        }
+
         if self.ax_ready && self.last_vanished_check.elapsed() >= Duration::from_secs(2) {
             self.last_vanished_check = Instant::now();
             self.remove_vanished_windows();
@@ -1770,6 +1780,23 @@ impl DaemonState {
         }
 
         if self.wm.layout.are_animations_ongoing(None) {
+            self.commit_and_sync(false);
+        }
+    }
+
+    /// Focus changes that arrive while our own focus change settles are skipped, since they're
+    /// usually its echo. But a quick Cmd-Tab can land in that window too, and skipping it left
+    /// makiwm focused on a different window than macOS (binds then acted on the wrong window).
+    /// Once the window ends, follow whatever macOS actually has focused.
+    fn follow_system_focus(&mut self) {
+        let Some((_, wid)) = windows::system_focused_window() else {
+            return;
+        };
+        let id = wid as u64;
+        if self.wm.layout.has_window(&id) && self.wm.layout.focus_window_id() != Some(&id) {
+            tracing::debug!("following macOS focus to window {id} after the focus cooldown");
+            self.wm.layout.activate_window(&id);
+            self.last_focused_wid = Some(id);
             self.commit_and_sync(false);
         }
     }

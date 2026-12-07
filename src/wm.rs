@@ -890,7 +890,10 @@ mod tests {
         fn new(extra_kdl: &str, outputs: &[&str]) -> Self {
             let kdl = format!("animations {{ off; }}\n{extra_kdl}");
             let config = Config::parse_mem(&kdl).expect("test config parses");
-            let mut wm = Wm::new(Clock::with_time(Duration::ZERO), &config);
+            // Animations are off, so let them finish at once (the daemon does the same).
+            let mut clock = Clock::with_time(Duration::ZERO);
+            clock.set_complete_instantly(true);
+            let mut wm = Wm::new(clock, &config);
             for (i, name) in outputs.iter().enumerate() {
                 let geo = Rectangle::new((i as i32 * 1000, 0).into(), (1000, 800).into());
                 wm.add_output(Output::new(*name, geo, 1.0), None);
@@ -933,6 +936,7 @@ mod tests {
         }
 
         fn settle(&mut self) {
+            self.wm.layout.advance_animations();
             self.wm.layout.refresh(true);
             self.wm.track_focus(&self.config, self.now);
             self.now += Duration::from_secs(1);
@@ -1213,5 +1217,81 @@ mod tests {
         assert!(!h.wm.hotkey_overlay_open);
         assert_eq!(h.run(Action::ShowHotkeyOverlay), None);
         assert!(h.wm.hotkey_overlay_open);
+    }
+
+    /// Two half-width columns on the first workspace and one window on the second, with the
+    /// right column focused when leaving.
+    fn two_columns_and_a_second_workspace() -> Harness {
+        let mut h = Harness::new(
+            "layout {\n    center-focused-column \"never\"\n    gaps 0\n    default-column-width { proportion 0.5; }\n}",
+            &["A"],
+        );
+        h.open(1, "left");
+        h.open(2, "right");
+        h.run(Action::FocusWorkspaceDown);
+        h.open(9, "other");
+        h.run(Action::FocusWorkspaceUp);
+        h
+    }
+
+    /// Where windows 1 and 2 are drawn, and whether they're visible.
+    fn first_workspace_view(h: &Harness) -> Vec<(u64, i64, bool)> {
+        let mut view: Vec<_> =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .filter(|p| p.id != 9)
+                .map(|p| (p.id, p.rect.loc.x.round() as i64, p.visible))
+                .collect();
+        view.sort();
+        view
+    }
+
+    #[test]
+    fn returning_to_a_workspace_by_keybind_keeps_its_view() {
+        let mut h = two_columns_and_a_second_workspace();
+        let before = first_workspace_view(&h);
+        assert!(before.iter().all(|&(_, _, visible)| visible));
+
+        h.run(Action::FocusWorkspaceDown);
+        assert_eq!(h.focused(), Some(9));
+        h.run(Action::FocusWorkspaceUp);
+        assert_eq!(h.focused(), Some(2));
+        assert_eq!(first_workspace_view(&h), before);
+    }
+
+    #[test]
+    fn returning_to_a_workspace_by_activating_a_window_keeps_its_view() {
+        for (leave_on, come_back_to) in [(2, 2), (1, 2), (2, 1)] {
+            let mut h = two_columns_and_a_second_workspace();
+            h.wm.layout.activate_window(&leave_on);
+            h.settle();
+            let before = first_workspace_view(&h);
+
+            // Cmd-Tab away and back: the daemon activates the app's focused window.
+            h.wm.layout.activate_window(&9);
+            h.settle();
+            h.wm.layout.activate_window(&come_back_to);
+            h.settle();
+            assert_eq!(h.focused(), Some(come_back_to));
+            assert_eq!(
+                first_workspace_view(&h),
+                before,
+                "left on {leave_on}, came back to {come_back_to}"
+            );
+        }
+    }
+
+    #[test]
+    fn returning_to_a_workspace_through_the_switcher_keeps_its_view() {
+        let mut h = two_columns_and_a_second_workspace();
+        let before = first_workspace_view(&h);
+        h.wm.layout.activate_window(&9);
+        h.settle();
+
+        h.run(advance());
+        h.run(Action::MruConfirm);
+        assert_eq!(h.focused(), Some(2));
+        assert_eq!(first_workspace_view(&h), before);
     }
 }
