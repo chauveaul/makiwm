@@ -39,7 +39,7 @@ use crate::platform::windows::{
 };
 use crate::platform::{RunLoopSource, RunLoopTimer};
 use crate::session::{self, LayoutSnapshot};
-use crate::wm::{hit_placement, Wm};
+use crate::wm::{hit_placement, ExternalFocusAction, FocusSyncTracker, FocusTarget, Wm};
 
 enum PendingPick {
     Window(std::sync::mpsc::Sender<Reply>),
@@ -60,8 +60,7 @@ struct DaemonState {
     dry_run: bool,
     last_focused_wid: Option<u64>,
     native_fullscreen_focused: bool,
-    ignore_focus_until: Instant,
-    focus_recheck_pending: bool,
+    focus_tracker: FocusSyncTracker,
     last_config_poll: Instant,
     last_sa_poll: Instant,
     last_vanished_check: Instant,
@@ -119,8 +118,7 @@ impl DaemonState {
             dry_run,
             last_focused_wid: None,
             native_fullscreen_focused: false,
-            ignore_focus_until: Instant::now(),
-            focus_recheck_pending: false,
+            focus_tracker: FocusSyncTracker::default(),
             last_config_poll: Instant::now(),
             last_sa_poll: Instant::now(),
             last_vanished_check: Instant::now(),
@@ -471,11 +469,31 @@ impl DaemonState {
         }
     }
 
+    fn focus_target_for_window(&self, id: u64, fallback_pid: pid_t) -> FocusTarget {
+        let mut found_pid = fallback_pid;
+        let mut ws_id = None;
+        let mut output_name = None;
+        self.wm.layout.with_windows(|w, out, ws, _| {
+            if w.id == id {
+                found_pid = w.pid;
+                ws_id = ws.map(|id| id.get());
+                output_name = out.map(|o| o.name());
+            }
+        });
+        FocusTarget {
+            window_id: id,
+            pid: found_pid,
+            workspace_id: ws_id,
+            output_name,
+        }
+    }
+
     fn sync_focus_to_macos(&mut self) {
         let focused_id = self.wm.layout.focus_window_id().copied();
         if focused_id == self.last_focused_wid {
             return;
         }
+        let prev_id = self.last_focused_wid;
         self.last_focused_wid = focused_id;
 
         let Some(id) = focused_id else { return };
@@ -486,7 +504,9 @@ impl DaemonState {
         let pid = win.pid;
         let wid = win.wid;
         let el = win.element.clone();
-        self.ignore_focus_until = Instant::now() + Duration::from_millis(200);
+        let target = self.focus_target_for_window(id, pid);
+        self.focus_tracker
+            .record_request(Instant::now(), target, prev_id);
         focus::focus_window(pid, wid, &el, true, Some(&self.sa));
 
         if let Some(warp) = self.config.input.warp_mouse_to_focus {
@@ -504,6 +524,13 @@ impl DaemonState {
         }
     }
 
+    fn reassert_window_focus(&self, id: u64) {
+        if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
+            tracing::debug!("re-asserting makiwm focus on window {id} (pid={})", win.pid);
+            focus::focus_window(win.pid, win.wid, &win.element, true, Some(&self.sa));
+        }
+    }
+
     fn remove_windows_for_pid(&mut self, pid: pid_t) {
         let mut to_remove = Vec::new();
         self.wm.layout.with_windows(|w, _, _, _| {
@@ -517,7 +544,7 @@ impl DaemonState {
         }
     }
 
-    fn focus_external_window(&mut self, pid: pid_t, element: AxElement) {
+    fn focus_external_window(&mut self, source: &'static str, pid: pid_t, element: AxElement) {
         let Some(wid) = element.window_id() else {
             return;
         };
@@ -530,10 +557,28 @@ impl DaemonState {
                 }
             }
         }
-        if self.wm.layout.has_window(&id) {
-            self.wm.layout.activate_window(&id);
-            self.last_focused_wid = Some(id);
-            self.commit_and_sync(false);
+        if !self.wm.layout.has_window(&id) {
+            return;
+        }
+        let incoming = self.focus_target_for_window(id, pid);
+        let decision = self
+            .focus_tracker
+            .on_external_focus(Instant::now(), &incoming);
+        tracing::debug!(
+            "external focus ({source}): wid={id} pid={pid} ws={:?} out={:?} -> {decision:?}",
+            incoming.workspace_id,
+            incoming.output_name
+        );
+        match decision {
+            ExternalFocusAction::Confirmed | ExternalFocusAction::Ignore => {}
+            ExternalFocusAction::Reassert(target_id) => self.reassert_window_focus(target_id),
+            ExternalFocusAction::Follow => {
+                if self.wm.layout.focus_window_id() != Some(&id) {
+                    self.wm.layout.activate_window(&id);
+                    self.last_focused_wid = Some(id);
+                    self.commit_and_sync(false);
+                }
+            }
         }
     }
 
@@ -555,12 +600,8 @@ impl DaemonState {
             }
             WindowEvent::AppActivated(pid) => {
                 self.refresh_native_fullscreen_focus();
-                if Instant::now() < self.ignore_focus_until {
-                    self.focus_recheck_pending = true;
-                    return;
-                }
                 if let Some(win_el) = AxElement::application(pid).focused_window() {
-                    self.focus_external_window(pid, win_el);
+                    self.focus_external_window("AppActivated", pid, win_el);
                 }
             }
             WindowEvent::AppHidden(pid) => {
@@ -598,11 +639,7 @@ impl DaemonState {
             }
             WindowEvent::FocusedWindowChanged { pid, element } => {
                 self.refresh_native_fullscreen_focus();
-                if Instant::now() < self.ignore_focus_until {
-                    self.focus_recheck_pending = true;
-                    return;
-                }
-                self.focus_external_window(pid, element);
+                self.focus_external_window("FocusedWindowChanged", pid, element);
             }
             WindowEvent::TitleChanged { element, .. } => {
                 if let Some(wid) = element.window_id() {
@@ -1196,11 +1233,6 @@ impl DaemonState {
             }
         }
 
-        if self.focus_recheck_pending && Instant::now() >= self.ignore_focus_until {
-            self.focus_recheck_pending = false;
-            self.follow_system_focus();
-        }
-
         if self
             .topology_restore_at
             .is_some_and(|at| Instant::now() >= at)
@@ -1357,19 +1389,6 @@ impl DaemonState {
                 tracing::warn!("couldn't save the layout to {}: {err}", path.display());
                 self.saved_layout = Some(snapshot);
             }
-        }
-    }
-
-    fn follow_system_focus(&mut self) {
-        let Some((_, wid)) = windows::system_focused_window() else {
-            return;
-        };
-        let id = wid as u64;
-        if self.wm.layout.has_window(&id) && self.wm.layout.focus_window_id() != Some(&id) {
-            tracing::debug!("following macOS focus to window {id} after the focus cooldown");
-            self.wm.layout.activate_window(&id);
-            self.last_focused_wid = Some(id);
-            self.commit_and_sync(false);
         }
     }
 

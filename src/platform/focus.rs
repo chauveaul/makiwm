@@ -91,6 +91,7 @@ pub fn focus_window(
 
         unsafe { set_front(&psn, wid, kCPSUserGenerated) };
         make_key_window(&psn, wid);
+        let _ = window.set_bool("AXMain", true);
 
         if raise {
             let raised_via_sa = sa.is_some_and(|s| s.focus_window(wid));
@@ -105,14 +106,15 @@ pub fn focus_window(
         return;
     }
 
-    // Fallback: public AppKit + AX APIs.
-    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        #[allow(deprecated)]
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
-    }
+    // Fallback: public AX + AppKit APIs. Promote the exact AXWindow to main/front *before*
+    // activating the app so macOS doesn't raise a previously used window on another workspace.
     let _ = window.set_bool("AXMain", true);
     if raise {
         window.perform("AXRaise");
+    }
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        #[allow(deprecated)]
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     }
 }
 

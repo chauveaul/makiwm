@@ -104,6 +104,141 @@ pub enum ActiveDrag {
     },
 }
 
+/// Snapshot of a window's identity and placement used by [`FocusSyncTracker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusTarget {
+    pub window_id: u64,
+    pub pid: i32,
+    pub workspace_id: Option<u64>,
+    pub output_name: Option<String>,
+}
+
+/// How the daemon should react to a macOS `AppActivated` / `FocusedWindowChanged` notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalFocusAction {
+    /// macOS confirmed the window makiwm asked for; clear pending request without touching layout.
+    Confirmed,
+    /// Stale or repeated echo; drop without changing layout or re-focusing.
+    Ignore,
+    /// Echo from another window of the same app or another workspace while makiwm's focus change
+    /// is settling; keep the layout untouched and re-assert this window once.
+    Reassert(u64),
+    /// Genuine external focus change (Cmd-Tab, Dock click, notification, click on another window).
+    Follow,
+}
+
+#[derive(Debug, Clone)]
+struct PendingFocus {
+    target: FocusTarget,
+    prev_window_id: Option<u64>,
+    requested_at: Instant,
+    reasserted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RecentFocus {
+    target: FocusTarget,
+    requested_at: Instant,
+    reasserted: bool,
+}
+
+/// Tracks makiwm's own macOS focus requests so late or wrong-window echoes from multi-window and
+/// slow (Electron) apps never yank the layout to another column or workspace.
+#[derive(Debug, Default)]
+pub struct FocusSyncTracker {
+    pending: Option<PendingFocus>,
+    recent: Option<RecentFocus>,
+}
+
+impl FocusSyncTracker {
+    /// How long a makiwm focus request stays authoritative while waiting for macOS confirmation.
+    pub const PENDING_TIMEOUT: Duration = Duration::from_millis(750);
+    /// Guard window after a makiwm focus switch during which a same-app bounce to another
+    /// workspace or monitor is treated as an echo rather than a user action.
+    pub const ECHO_GUARD: Duration = Duration::from_millis(750);
+
+    /// Records that makiwm just asked macOS to focus `target` (replacing `prev_window_id`).
+    pub fn record_request(
+        &mut self,
+        now: Instant,
+        target: FocusTarget,
+        prev_window_id: Option<u64>,
+    ) {
+        self.pending = Some(PendingFocus {
+            target: target.clone(),
+            prev_window_id,
+            requested_at: now,
+            reasserted: false,
+        });
+        self.recent = Some(RecentFocus {
+            target,
+            requested_at: now,
+            reasserted: false,
+        });
+    }
+
+    /// Evaluates an incoming macOS focus notification against makiwm's authoritative focus state.
+    pub fn on_external_focus(
+        &mut self,
+        now: Instant,
+        incoming: &FocusTarget,
+    ) -> ExternalFocusAction {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| now.saturating_duration_since(p.requested_at) >= Self::PENDING_TIMEOUT)
+        {
+            self.pending = None;
+        }
+
+        if let Some(ref mut pending) = self.pending {
+            if incoming.window_id == pending.target.window_id {
+                self.pending = None;
+                return ExternalFocusAction::Confirmed;
+            }
+            if pending.prev_window_id == Some(incoming.window_id) {
+                return ExternalFocusAction::Ignore;
+            }
+            let same_app = incoming.pid == pending.target.pid;
+            let crosses_workspace_or_output = incoming.workspace_id != pending.target.workspace_id
+                || incoming.output_name != pending.target.output_name;
+            if same_app || crosses_workspace_or_output {
+                if !pending.reasserted {
+                    pending.reasserted = true;
+                    return ExternalFocusAction::Reassert(pending.target.window_id);
+                }
+                return ExternalFocusAction::Ignore;
+            }
+            // Different app on the same workspace & monitor (e.g. clicking a sibling column).
+            self.pending = None;
+            return ExternalFocusAction::Follow;
+        }
+
+        if let Some(ref mut recent) = self.recent {
+            if now.saturating_duration_since(recent.requested_at) < Self::ECHO_GUARD {
+                let same_app = incoming.pid == recent.target.pid;
+                let crosses_workspace_or_output = incoming.workspace_id
+                    != recent.target.workspace_id
+                    || incoming.output_name != recent.target.output_name;
+                if same_app
+                    && incoming.window_id != recent.target.window_id
+                    && crosses_workspace_or_output
+                {
+                    if !recent.reasserted {
+                        recent.reasserted = true;
+                        return ExternalFocusAction::Reassert(recent.target.window_id);
+                    }
+                    return ExternalFocusAction::Ignore;
+                }
+            } else {
+                self.recent = None;
+            }
+        }
+
+        ExternalFocusAction::Follow
+    }
+}
+
 /// Whether `focus-follows-mouse` may focus a window whose activation scrolls the view by
 /// `scroll_amount` (a fraction of the view width), given `max-scroll-amount`. As in niri.
 pub fn focus_follows_mouse_allows(
@@ -2250,5 +2385,123 @@ pub(crate) mod tests {
         assert!(to_third > 0.0, "{to_third}");
         assert!(focus_follows_mouse_allows(&none, 0.0));
         assert!(!focus_follows_mouse_allows(&none, to_third));
+    }
+
+    #[test]
+    fn focus_tracker_blocks_same_app_and_cross_workspace_echoes_and_allows_cmd_tab() {
+        let mut tracker = FocusSyncTracker::default();
+        let t0 = Instant::now();
+        let target = FocusTarget {
+            window_id: 20,
+            pid: 100,
+            workspace_id: Some(1),
+            output_name: Some("A".into()),
+        };
+        tracker.record_request(t0, target.clone(), Some(10));
+
+        // 1. Stale notification from the window we just left is ignored.
+        let prev_win = FocusTarget {
+            window_id: 10,
+            pid: 200,
+            workspace_id: Some(1),
+            output_name: Some("A".into()),
+        };
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(20), &prev_win),
+            ExternalFocusAction::Ignore
+        );
+
+        // 2. Same app activates its *other* window on workspace 2 while our request is in flight:
+        //    re-assert our window once, then ignore repeats.
+        let same_app_other_ws = FocusTarget {
+            window_id: 21,
+            pid: 100,
+            workspace_id: Some(2),
+            output_name: Some("A".into()),
+        };
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(80), &same_app_other_ws),
+            ExternalFocusAction::Reassert(20)
+        );
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(120), &same_app_other_ws),
+            ExternalFocusAction::Ignore
+        );
+
+        // 3. macOS confirms our target window (even after >200ms, e.g. slow Electron app).
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(350), &target),
+            ExternalFocusAction::Confirmed
+        );
+
+        // 4. Late same-app bounce to another workspace within ECHO_GUARD still re-asserts once.
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(500), &same_app_other_ws),
+            ExternalFocusAction::Reassert(20)
+        );
+
+        // 5. Genuine Cmd-Tab to a *different* app on workspace 2 after confirmation follows.
+        let cmd_tab_app = FocusTarget {
+            window_id: 99,
+            pid: 300,
+            workspace_id: Some(2),
+            output_name: Some("A".into()),
+        };
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(520), &cmd_tab_app),
+            ExternalFocusAction::Follow
+        );
+
+        // 6. After ECHO_GUARD expires, even another window of the same app is followed.
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(900), &same_app_other_ws),
+            ExternalFocusAction::Follow
+        );
+    }
+
+    #[test]
+    fn h_l_only_move_horizontally_and_j_k_only_move_within_column() {
+        let mut h = Harness::new("", &["A", "B"]);
+        h.open(1, "left");
+        h.open(2, "right-top");
+        h.open(3, "right-bot");
+        // Put window 3 below window 2 in the second column.
+        h.run(Action::ConsumeOrExpelWindowLeft);
+        // Add a window on workspace 2 and on monitor B to ensure H/L/J/K never cross them.
+        h.run(Action::FocusWorkspaceDown);
+        h.open(9, "ws2");
+        h.run(Action::FocusWorkspaceUp);
+        h.run(Action::FocusMonitorRight);
+        h.open(10, "monB");
+        h.run(Action::FocusMonitorLeft);
+
+        // Start on column 1 (single window 1).
+        h.run(Action::FocusColumnFirst);
+        assert_eq!(h.focused(), Some(1));
+        // H at first column is a no-op (never changes workspace or monitor).
+        h.run(Action::FocusColumnLeft);
+        assert_eq!(h.focused(), Some(1));
+        // J and K in a single-window column are no-ops (never change column or workspace).
+        h.run(Action::FocusWindowDown);
+        assert_eq!(h.focused(), Some(1));
+        h.run(Action::FocusWindowUp);
+        assert_eq!(h.focused(), Some(1));
+
+        // L moves to column 2; L again at last column is a no-op (never crosses to monitor B).
+        h.run(Action::FocusColumnRight);
+        let col2_initial = h.focused().unwrap();
+        assert!(col2_initial == 2 || col2_initial == 3);
+        h.run(Action::FocusColumnRight);
+        assert_eq!(h.focused(), Some(col2_initial));
+
+        // J/K move strictly between windows 2 and 3 inside column 2.
+        h.run(Action::FocusWindowUp);
+        assert_eq!(h.focused(), Some(2));
+        h.run(Action::FocusWindowUp);
+        assert_eq!(h.focused(), Some(2));
+        h.run(Action::FocusWindowDown);
+        assert_eq!(h.focused(), Some(3));
+        h.run(Action::FocusWindowDown);
+        assert_eq!(h.focused(), Some(3));
     }
 }
