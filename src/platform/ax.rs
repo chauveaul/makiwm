@@ -231,12 +231,35 @@ impl AxElement {
         self.bool("AXFullScreen").unwrap_or(false)
     }
 
-    /// Closes the window like clicking its red traffic light.
-    pub fn close(&self) -> bool {
-        match self.element("AXCloseButton") {
-            Some(btn) => btn.perform("AXPress") == kAXErrorSuccess,
-            None => false,
+    /// Closes the window like clicking its red traffic light, falling back to posting `Cmd+W`
+    /// to the owning PID for borderless/titlebar-less windows (e.g. kitty with hidden titlebar).
+    pub fn close(&self, pid: pid_t) -> bool {
+        if let Some(btn) = self.element("AXCloseButton") {
+            if btn.perform("AXPress") == kAXErrorSuccess {
+                return true;
+            }
         }
+        // Fallback: synthesize Cmd+W (kVK_ANSI_W = 0x0D) directly to the app's PID.
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(ptr::null(), 0x0D, true);
+            let up = CGEventCreateKeyboardEvent(ptr::null(), 0x0D, false);
+            if !down.is_null() && !up.is_null() {
+                CGEventSetFlags(down, kCGEventFlagMaskCommand);
+                CGEventSetFlags(up, kCGEventFlagMaskCommand);
+                CGEventPostToPid(pid, down);
+                CGEventPostToPid(pid, up);
+                CFRelease(down);
+                CFRelease(up);
+                return true;
+            }
+            if !down.is_null() {
+                CFRelease(down);
+            }
+            if !up.is_null() {
+                CFRelease(up);
+            }
+        }
+        false
     }
 }
 
@@ -266,11 +289,31 @@ pub fn classify(window: &AxElement) -> WindowKind {
     if role.as_deref() != Some("AXWindow") {
         return WindowKind::Ignore;
     }
+    // Check window level via SkyLight when available: non-standard levels (floating HUDs,
+    // popovers, menubar extras, overlays like our own focus ring) should not be tiled.
+    if let Some(wid) = window.window_id() {
+        let sl = skylight();
+        if let (Some(conn_fn), Some(level_fn)) = (sl.main_connection_id, sl.get_window_level) {
+            let mut level: i32 = 0;
+            let err = unsafe { level_fn(conn_fn(), wid, &mut level) };
+            if err == 0 && level != 0 {
+                return WindowKind::Ignore;
+            }
+        }
+    }
+
     match window.subrole().as_deref() {
         Some("AXStandardWindow") => {
-            // Windows without a fullscreen/zoom button and non-resizable windows are usually
-            // fixed-size utility windows. niri floats dialogs with a parent; we approximate.
-            let resizable = window.is_settable("AXSize");
+            if !window.is_settable("AXPosition") {
+                return WindowKind::Ignore;
+            }
+            // Gecko/Firefox/Zen Browser and some Electron/SwiftUI apps can report `AXSize`
+            // non-settable even for normal resizable windows. Mirror yabai's heuristic: treat
+            // any standard window with settable AXSize OR a zoom/fullscreen button as tiled;
+            // only fixed-size utility panels without zoom/fullscreen buttons float as dialogs.
+            let resizable = window.is_settable("AXSize")
+                || window.element("AXFullScreenButton").is_some()
+                || window.element("AXZoomButton").is_some();
             if resizable {
                 WindowKind::Standard
             } else {

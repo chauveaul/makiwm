@@ -21,10 +21,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-    NSWorkspaceDidUnhideApplicationNotification,
+    NSRunningApplication, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 
@@ -61,11 +61,13 @@ pub enum WindowEvent {
     MovedOrResized { #[allow(dead_code)] pid: pid_t, element: AxElement },
     Minimized { pid: pid_t, element: AxElement, minimized: bool },
     DisplaysChanged,
+    SpaceChanged,
 }
 
 /// Enumerates all manageable windows across all regular running applications.
 /// Read-only: does not mutate any window.
 pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
+    let my_pid = std::process::id() as pid_t;
     let ws = NSWorkspace::sharedWorkspace();
     let apps = ws.runningApplications();
     let mut out = Vec::new();
@@ -74,7 +76,7 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
             continue;
         }
         let pid = app.processIdentifier();
-        if pid <= 0 {
+        if pid <= 0 || pid == my_pid {
             continue;
         }
         let app_id = app
@@ -109,13 +111,16 @@ pub fn inspect_window(
     app_name: &str,
     element: AxElement,
 ) -> Option<DiscoveredWindow> {
+    if pid == std::process::id() as pid_t {
+        return None;
+    }
     let kind = ax::classify(&element);
     if kind == WindowKind::Ignore {
         return None;
     }
     let wid = element.window_id()?;
     let frame = element.frame()?;
-    if frame.size.width < 10.0 || frame.size.height < 10.0 {
+    if frame.size.width < 50.0 || frame.size.height < 50.0 {
         return None;
     }
     let title = element.title().unwrap_or_default();
@@ -276,6 +281,18 @@ impl WindowWatcher {
                 self.ws_tokens.push(token);
             }
 
+            let space_sender = Rc::clone(&self.sender);
+            let space_block = RcBlock::new(move |_notif: std::ptr::NonNull<NSNotification>| {
+                space_sender(WindowEvent::SpaceChanged);
+            });
+            let space_token = ws_center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                None,
+                None,
+                &space_block,
+            );
+            self.ws_tokens.push(space_token);
+
             let default_center = NSNotificationCenter::defaultCenter();
             let sender = Rc::clone(&self.sender);
             let screen_block = RcBlock::new(move |_notif: std::ptr::NonNull<NSNotification>| {
@@ -304,7 +321,7 @@ impl WindowWatcher {
     }
 
     pub fn watch_app(&mut self, pid: pid_t) {
-        if self.app_observers.contains_key(&pid) || pid <= 0 {
+        if self.app_observers.contains_key(&pid) || pid <= 0 || pid == std::process::id() as pid_t {
             return;
         }
         let mut observer: AXObserverRef = ptr::null();

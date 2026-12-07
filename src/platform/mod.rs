@@ -5,10 +5,22 @@ pub mod displays;
 pub mod event_tap;
 pub mod ffi;
 pub mod focus;
+pub mod focus_ring;
 pub mod keymap;
 pub mod mover;
+pub mod overview;
 pub mod sa;
 pub mod windows;
+
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+/// Initializes AppKit as a background accessory app (no Dock icon, no menu bar) so transparent
+/// overlay windows (focus ring, overview) and SkyLight window capture work cleanly.
+pub fn init_app(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+}
 
 use std::ffi::c_void;
 use std::sync::Arc;

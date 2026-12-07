@@ -57,9 +57,15 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSNotification", "NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSRunLoop", "NSThread", "NSProcessInfo"] }
-objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication", "NSScreen", "NSApplication", "NSResponder", "NSGraphics"] }
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication", "NSScreen", "NSApplication", "NSResponder", "NSGraphics", "NSWindow", "NSView", "NSColor", "NSImage", "NSImageView", "NSTextField", "NSFont", "NSControl", "objc2-quartz-core", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CATransaction", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", features = ["CGColor", "CGImage"] }
+objc2-core-foundation = "0.3"
 block2 = "0.6"
 directories = "6"
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 debug = "line-tables-only"

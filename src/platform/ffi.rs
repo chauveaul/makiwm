@@ -212,6 +212,13 @@ unsafe extern "C" {
     pub fn CGEventGetFlags(event: CGEventRef) -> u64;
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     pub fn CGEventCreate(source: *const c_void) -> CGEventRef;
+    pub fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CGEventRef;
+    pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    pub fn CGEventPostToPid(pid: pid_t, event: CGEventRef);
 
     pub fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     pub fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
@@ -229,6 +236,7 @@ unsafe extern "C" {
 
     pub fn CGPreflightListenEventAccess() -> bool;
     pub fn CGRequestListenEventAccess() -> bool;
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -265,10 +273,15 @@ pub struct SkyLight {
         Option<unsafe extern "C" fn(*const ProcessSerialNumber, u32, u32) -> i32>,
     pub post_event_record_to: Option<unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32>,
     pub get_window_bounds: Option<unsafe extern "C" fn(i32, u32, *mut CGRect) -> i32>,
+    pub get_window_level: Option<unsafe extern "C" fn(i32, u32, *mut i32) -> i32>,
     pub get_active_space: Option<unsafe extern "C" fn(i32) -> u64>,
     pub copy_managed_display_for_window: Option<unsafe extern "C" fn(i32, u32) -> CFStringRef>,
     pub disable_update: Option<unsafe extern "C" fn(i32) -> i32>,
     pub reenable_update: Option<unsafe extern "C" fn(i32) -> i32>,
+    /// Captures live `CGImageRef` thumbnails for a list of `CGWindowID`s synchronously.
+    /// Flags: `0x200` = nominal resolution, `0x800` = ignore global clip shape.
+    pub hw_capture_window_list:
+        Option<unsafe extern "C" fn(i32, *const CGWindowID, isize, u32) -> CFArrayRef>,
 }
 
 unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -297,10 +310,12 @@ pub fn skylight() -> &'static SkyLight {
             set_front_process_with_options: sym(handle, c"_SLPSSetFrontProcessWithOptions"),
             post_event_record_to: sym(handle, c"SLPSPostEventRecordTo"),
             get_window_bounds: sym(handle, c"SLSGetWindowBounds"),
+            get_window_level: sym(handle, c"SLSGetWindowLevel"),
             get_active_space: sym(handle, c"SLSGetActiveSpace"),
             copy_managed_display_for_window: sym(handle, c"SLSCopyManagedDisplayForWindow"),
             disable_update: sym(handle, c"SLSDisableUpdate"),
             reenable_update: sym(handle, c"SLSReenableUpdate"),
+            hw_capture_window_list: sym(handle, c"SLSHWCaptureWindowList"),
         }
     })
 }

@@ -53,7 +53,9 @@ impl ScriptingAddition {
             available: AtomicBool::new(false),
         };
         if enabled {
-            sa.probe();
+            if sa.probe().is_none() {
+                sa.try_auto_load();
+            }
         }
         sa
     }
@@ -61,14 +63,63 @@ impl ScriptingAddition {
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
         if enabled {
-            self.probe();
+            if self.probe().is_none() {
+                self.try_auto_load();
+            }
         } else {
             self.available.store(false, Ordering::Relaxed);
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
     pub fn is_active(&self) -> bool {
         self.enabled.load(Ordering::Relaxed) && self.available.load(Ordering::Relaxed)
+    }
+
+    /// Re-probes the scripting addition socket if enabled but not yet connected (e.g., if the
+    /// user ran `sudo yabai --load-sa` while makiwm was already running).
+    pub fn reprobe_if_needed(&self) -> bool {
+        if !self.is_enabled() || self.is_active() {
+            return false;
+        }
+        self.probe().is_some()
+    }
+
+    /// Attempts a non-interactive `sudo -n yabai --load-sa` if passwordless sudoers is set up.
+    /// Never blocks for a password prompt; logs setup guidance if unavailable.
+    pub fn try_auto_load(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        if self.probe().is_some() {
+            return true;
+        }
+        let Some(yabai_bin) = find_yabai_binary() else {
+            tracing::info!(
+                "scripting-addition enabled in config, but no yabai binary found; falling back to AX"
+            );
+            return false;
+        };
+        let status = std::process::Command::new("/usr/bin/sudo")
+            .args(["-n", &yabai_bin, "--load-sa"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            std::thread::sleep(Duration::from_millis(250));
+            if self.probe().is_some() {
+                return true;
+            }
+        } else {
+            tracing::info!(
+                "scripting-addition not loaded yet (passwordless sudo unavailable); run `sudo {yabai_bin} --load-sa` or `makiwm sa-status` for setup — makiwm will attach automatically once loaded"
+            );
+        }
+        false
     }
 
     pub fn socket_path(&self) -> &PathBuf {
@@ -215,6 +266,57 @@ impl ScriptingAddition {
         payload[4..8].copy_from_slice(&order.to_ne_bytes());
         payload[8..12].copy_from_slice(&b.to_ne_bytes());
         self.send(SA_OPCODE_WINDOW_ORDER, &payload)
+    }
+}
+
+fn find_yabai_binary() -> Option<String> {
+    for candidate in ["/opt/homebrew/bin/yabai", "/usr/local/bin/yabai"] {
+        if std::path::Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Prints a diagnostic report for SIP and the Dock scripting addition.
+pub fn print_status_report() {
+    let sa = ScriptingAddition::new(false);
+    println!("makiwm Dock Scripting Addition status");
+    println!("  Socket path: {}", sa.socket_path().display());
+    println!("  Socket exists: {}", sa.socket_path().exists());
+
+    if let Some(info) = sa.handshake() {
+        println!(
+            "  Handshake:   CONNECTED (v{}, capabilities=0x{:x})",
+            info.version, info.capabilities
+        );
+    } else {
+        println!("  Handshake:   NOT LOADED");
+    }
+
+    if let Ok(out) = std::process::Command::new("/usr/bin/csrutil")
+        .arg("status")
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if let Some(first) = txt.lines().next() {
+            println!("  SIP:         {first}");
+        }
+    }
+
+    if let Some(yabai) = find_yabai_binary() {
+        println!("  yabai bin:   {yabai}");
+        if sa.handshake().is_none() {
+            println!("\nTo load the scripting addition now:");
+            println!("  sudo {yabai} --load-sa");
+            println!("\nTo update passwordless sudoers (so makiwm auto-loads it without a prompt):");
+            println!(
+                "  echo \"$(whoami) ALL=(root) NOPASSWD: sha256:$(shasum -a 256 {yabai} | cut -d ' ' -f 1) {yabai} --load-sa\" | sudo tee /private/etc/sudoers.d/yabai"
+            );
+            println!("\nThen enable `scripting-addition` inside `macos {{ }}` in ~/.config/makiwm/config.kdl.");
+        }
+    } else {
+        println!("  yabai bin:   not found (install via `brew install koekeishiya/formulae/yabai`)");
     }
 }
 

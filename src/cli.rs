@@ -57,6 +57,9 @@ pub enum Sub {
 
     /// Print the built-in macOS default config to stdout.
     DefaultConfig,
+
+    /// Show SIP and Dock scripting-addition status & setup instructions.
+    SaStatus,
 }
 
 #[derive(Subcommand)]

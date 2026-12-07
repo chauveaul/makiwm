@@ -207,6 +207,7 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
             target.origin.x.round() as i32,
             target.origin.y.round() as i32,
         ) {
+            let _ = sa.set_opacity(req.wid, if req.off_screen { 0.0 } else { 1.0 }, 0.0);
             return;
         }
     }
@@ -232,7 +233,9 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
     }
 
     let moved_via_sa = sa.is_active() && sa.move_window(req.wid, pos.x as i32, pos.y as i32);
-    if !moved_via_sa {
+    if moved_via_sa {
+        let _ = sa.set_opacity(req.wid, if req.off_screen { 0.0 } else { 1.0 }, 0.0);
+    } else {
         req.element.set_position(pos);
     }
 

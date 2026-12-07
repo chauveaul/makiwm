@@ -6,7 +6,7 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -26,6 +26,8 @@ use super::keymap::{modifiers_from_cg_flags, translate_keycode, BindMatcher};
 pub enum TapEvent {
     BindTriggered(niri_config::Action),
     MouseMoved(CGPoint),
+    OverviewClick(CGPoint),
+    OverviewClose,
 }
 
 struct TapContext {
@@ -34,6 +36,7 @@ struct TapContext {
     on_event: Box<dyn FnMut(TapEvent)>,
     focus_follows_mouse: bool,
     listen_only: bool,
+    overview_open: Rc<Cell<bool>>,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
     /// suppressing tap-release modifier-only binds (like bare `Mod` release).
@@ -53,6 +56,7 @@ impl EventTap {
     /// Returns `None` if Input Monitoring / Accessibility permission is missing.
     pub fn install(
         matcher: Rc<RefCell<BindMatcher>>,
+        overview_open: Rc<Cell<bool>>,
         focus_follows_mouse: bool,
         listen_only: bool,
         on_event: impl FnMut(TapEvent) + 'static,
@@ -80,6 +84,7 @@ impl EventTap {
             on_event: Box::new(on_event),
             focus_follows_mouse,
             listen_only,
+            overview_open,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
         }));
@@ -167,6 +172,28 @@ unsafe extern "C" fn tap_callback(
 
     let flags = unsafe { CGEventGetFlags(event) };
     let mods = modifiers_from_cg_flags(flags);
+
+    // While Overview is open, intercept plain left clicks (to pick a window) and bare
+    // Escape / Return (to close Overview and focus the selected window).
+    if ctx.overview_open.get() {
+        if etype == kCGEventLeftMouseDown && mods.is_empty() {
+            let loc = unsafe { CGEventGetLocation(event) };
+            (ctx.on_event)(TapEvent::OverviewClick(loc));
+            if !ctx.listen_only {
+                return std::ptr::null();
+            }
+        } else if etype == kCGEventKeyDown && mods.is_empty() {
+            let keycode =
+                unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+            // 0x35 = Escape, 0x24 = Return
+            if keycode == 0x35 || keycode == 0x24 {
+                (ctx.on_event)(TapEvent::OverviewClose);
+                if !ctx.listen_only {
+                    return std::ptr::null();
+                }
+            }
+        }
+    }
 
     let matched = match etype {
         kCGEventFlagsChanged => {

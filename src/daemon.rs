@@ -34,8 +34,10 @@ use crate::platform::displays::{self, Display};
 use crate::platform::event_tap::{EventTap, TapEvent};
 use crate::platform::ffi::{pid_t, CGRect, CGWindowID};
 use crate::platform::focus;
+use crate::platform::focus_ring::FocusRingOverlay;
 use crate::platform::keymap::BindMatcher;
 use crate::platform::mover::WindowMover;
+use crate::platform::overview::OverviewOverlay;
 use crate::platform::sa::ScriptingAddition;
 use crate::platform::windows::{self, DiscoveredWindow, WindowEvent, WindowWatcher};
 use crate::platform::{RunLoopSource, RunLoopTimer};
@@ -319,10 +321,18 @@ struct DaemonState {
     ignore_focus_until: Instant,
     /// Last config mtime poll timestamp.
     last_config_poll: Instant,
+    /// Last SA reprobe timestamp (when SA is enabled in config but not yet loaded).
+    last_sa_poll: Instant,
     /// Pending IPC server (None in dry-run).
     ipc_server: Option<IpcServer>,
     /// Window watcher (for watching newly launched apps).
     watcher: Option<WindowWatcher>,
+    /// Visual focus ring overlay (None in dry-run).
+    focus_ring: Option<FocusRingOverlay>,
+    /// Interactive live Overview overlay (None in dry-run).
+    overview: Option<OverviewOverlay>,
+    /// Shared flag read by `CGEventTap` so clicks & Esc/Return are intercepted during Overview.
+    overview_open_flag: Rc<Cell<bool>>,
     /// Cached placements for hit-testing (focus-follows-mouse).
     last_placements: Vec<WindowPlacement<u64>>,
 }
@@ -345,6 +355,32 @@ impl DaemonState {
             compositor_mod,
         )));
 
+        let corner_radius = resolve_corner_radius(&config);
+        let (focus_ring, overview) = if dry_run {
+            (None, None)
+        } else {
+            let ring_color = config
+                .layout
+                .focus_ring
+                .active_gradient
+                .map(|g| g.from)
+                .unwrap_or(config.layout.focus_ring.active_color);
+            (
+                Some(FocusRingOverlay::new(
+                    mtm,
+                    &config.layout.focus_ring,
+                    corner_radius,
+                )),
+                Some(OverviewOverlay::new(
+                    mtm,
+                    config.overview.backdrop_color,
+                    ring_color,
+                    config.layout.focus_ring.width,
+                    corner_radius,
+                )),
+            )
+        };
+
         let mut state = Self {
             config,
             config_watcher,
@@ -360,8 +396,12 @@ impl DaemonState {
             prev_focused_wid: None,
             ignore_focus_until: Instant::now(),
             last_config_poll: Instant::now(),
+            last_sa_poll: Instant::now(),
             ipc_server: None,
             watcher: None,
+            focus_ring,
+            overview,
+            overview_open_flag: Rc::new(Cell::new(false)),
             last_placements: Vec::new(),
         };
 
@@ -609,11 +649,59 @@ impl DaemonState {
             return;
         }
 
-        self.apply_placements(&placements);
+        let overview_open = self.layout.is_overview_open();
+        self.overview_open_flag.set(overview_open);
 
-        if sync_os_focus {
+        if overview_open {
+            if let Some(ref mut fr) = self.focus_ring {
+                fr.hide();
+            }
+            let displays: Vec<Display> = self.outputs.values().map(|(d, _)| d.clone()).collect();
+            let was_open = self.overview.as_ref().is_some_and(|o| o.is_open());
+            if !was_open {
+                let mut ids = Vec::new();
+                self.layout.with_windows(|w, _, _, _| ids.push(w.id));
+                if let Some(ref mut ov) = self.overview {
+                    ov.open(&displays, &ids);
+                }
+            }
+            if let Some(ref mut ov) = self.overview {
+                ov.sync(&displays, &placements);
+            }
+            return;
+        }
+
+        let just_closed_overview = self.overview.as_ref().is_some_and(|o| o.is_open());
+        if just_closed_overview {
+            if let Some(ref mut ov) = self.overview {
+                ov.close();
+            }
+        }
+
+        self.apply_placements(&placements);
+        self.update_focus_ring(&placements);
+
+        if sync_os_focus || just_closed_overview {
             self.sync_focus_to_macos();
         }
+    }
+
+    fn update_focus_ring(&mut self, placements: &[WindowPlacement<u64>]) {
+        let Some(ref mut fr) = self.focus_ring else {
+            return;
+        };
+        let active_rect = placements
+            .iter()
+            .find(|p| p.is_active && p.visible && !p.is_fullscreen)
+            .map(|p| {
+                CGRect::new(
+                    p.rect.loc.x,
+                    p.rect.loc.y,
+                    p.rect.size.w.max(1.0),
+                    p.rect.size.h.max(1.0),
+                )
+            });
+        fr.update(active_rect);
     }
 
     fn apply_placements(&mut self, placements: &[WindowPlacement<u64>]) {
@@ -879,10 +967,18 @@ impl DaemonState {
             }
             WindowEvent::MovedOrResized { element, .. } => {
                 let Some(wid) = element.window_id() else { return };
+                let id = wid as u64;
+                if element.is_native_fullscreen() {
+                    if self.layout.has_window(&id) {
+                        self.mover.forget_window(wid);
+                        self.layout.remove_window(&id, Transaction::new());
+                        self.commit_and_sync(false);
+                    }
+                    return;
+                }
                 if self.mover.is_recent_self_move(wid) {
                     return;
                 }
-                let id = wid as u64;
                 if let Some(frame) = element.frame() {
                     let new_sz = Size::from((
                         frame.size.width.round().max(1.0) as i32,
@@ -924,6 +1020,23 @@ impl DaemonState {
                 self.sync_displays(mtm);
                 self.commit_and_sync(false);
             }
+            WindowEvent::SpaceChanged => {
+                // Discover any windows visible on the newly active macOS Space.
+                let discovered = windows::enumerate_all_windows();
+                let mut added = false;
+                for w in discovered {
+                    if w.is_minimized || w.is_native_fullscreen {
+                        continue;
+                    }
+                    if !self.layout.has_window(&(w.wid as u64)) {
+                        self.add_discovered_window(w, false);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.commit_and_sync(false);
+                }
+            }
         }
     }
 
@@ -931,6 +1044,20 @@ impl DaemonState {
         match ev {
             TapEvent::BindTriggered(action) => {
                 self.dispatch_action(action);
+            }
+            TapEvent::OverviewClick(pt) => {
+                let hit = self.overview.as_ref().and_then(|ov| ov.hit_test(pt));
+                if let Some(id) = hit {
+                    if self.layout.has_window(&id) {
+                        self.layout.activate_window(&id);
+                    }
+                }
+                self.layout.close_overview();
+                self.commit_and_sync(true);
+            }
+            TapEvent::OverviewClose => {
+                self.layout.close_overview();
+                self.commit_and_sync(true);
             }
             TapEvent::MouseMoved(pt) => {
                 if self.config.input.focus_follows_mouse.is_none() {
@@ -1408,7 +1535,7 @@ impl DaemonState {
 
     fn close_window_by_id(&mut self, id: u64) {
         if let Some((win, _)) = self.layout.find_window_and_output(&id) {
-            win.element.close();
+            win.element.close(win.pid);
         }
     }
 
@@ -1490,6 +1617,24 @@ impl DaemonState {
         let compositor_mod = cfg.input.mod_key.unwrap_or(ModKey::Alt);
         *self.bind_matcher.borrow_mut() = BindMatcher::from_config(&cfg.binds, compositor_mod);
         self.layout.update_config(&cfg);
+        let corner_radius = resolve_corner_radius(&cfg);
+        if let Some(ref mut fr) = self.focus_ring {
+            fr.update_config(&cfg.layout.focus_ring, corner_radius);
+        }
+        if let Some(ref mut ov) = self.overview {
+            let ring_color = cfg
+                .layout
+                .focus_ring
+                .active_gradient
+                .map(|g| g.from)
+                .unwrap_or(cfg.layout.focus_ring.active_color);
+            ov.update_style(
+                cfg.overview.backdrop_color,
+                ring_color,
+                cfg.layout.focus_ring.width,
+                corner_radius,
+            );
+        }
         self.config = cfg;
         self.ensure_named_workspaces();
         let cfg_ref = &self.config;
@@ -1607,6 +1752,15 @@ impl DaemonState {
             }
         }
 
+        // Periodically check if the Dock scripting addition socket appeared (e.g. after the user
+        // ran `sudo yabai --load-sa` in a terminal while makiwm was already running).
+        if self.last_sa_poll.elapsed() >= Duration::from_secs(5) {
+            self.last_sa_poll = Instant::now();
+            if self.sa.reprobe_if_needed() {
+                self.commit_and_sync(false);
+            }
+        }
+
         if self.layout.are_animations_ongoing(None) {
             self.commit_and_sync(false);
         }
@@ -1635,6 +1789,18 @@ impl DaemonState {
             }
         }
     }
+}
+
+fn resolve_corner_radius(config: &Config) -> f64 {
+    let mut radius = 10.0;
+    for rule in &config.window_rules {
+        if rule.matches.is_empty() && rule.excludes.is_empty() {
+            if let Some(cr) = rule.geometry_corner_radius {
+                radius = cr.top_left as f64;
+            }
+        }
+    }
+    radius
 }
 
 fn cg_rect_to_logical(r: CGRect) -> Rectangle<i32, Logical> {
@@ -1746,6 +1912,7 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
 /// Runs the live `makiwm` daemon on the main `CFRunLoop`.
 pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>) -> Result<()> {
     let mtm = MainThreadMarker::new().expect("makiwm must run on the main thread");
+    crate::platform::init_app(mtm);
 
     if !ax::is_trusted(true) {
         tracing::warn!(
@@ -1786,8 +1953,9 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
 
     // 3. Install global CGEventTap for niri keybinds & mouse/wheel binds.
     let matcher = Rc::clone(&state.borrow().bind_matcher);
+    let overview_open_flag = Rc::clone(&state.borrow().overview_open_flag);
     let state_tap = Rc::clone(&state);
-    let _event_tap = EventTap::install(matcher, ffm, false, move |ev| {
+    let _event_tap = EventTap::install(matcher, overview_open_flag, ffm, false, move |ev| {
         if let Ok(mut st) = state_tap.try_borrow_mut() {
             st.handle_tap_event(ev);
         }

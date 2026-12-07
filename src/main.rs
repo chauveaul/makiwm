@@ -40,6 +40,10 @@ fn main() -> Result<()> {
             print!("{}", include_str!("../crates/resources/default-config.kdl"));
             Ok(())
         }
+        Some(Sub::SaStatus) => {
+            platform::sa::print_status_report();
+            Ok(())
+        }
         Some(Sub::Msg { socket, json, msg }) => {
             let req = msg_to_request(msg)?;
             let reply = ipc::send_request(socket.as_deref(), req)?;
