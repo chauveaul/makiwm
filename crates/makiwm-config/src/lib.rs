@@ -3028,6 +3028,7 @@ mod tests {
             },
             macos: Macos {
                 scripting_addition: false,
+                dock_plugin: true,
                 hide_corner: Below,
                 off_screen_peek: 1,
                 animation_fps: 120,

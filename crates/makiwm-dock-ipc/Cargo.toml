@@ -1,0 +1,15 @@
+[package]
+name = "makiwm-dock-ipc"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Wire protocol between makiwm and its Dock plug-in."
+
+# No dependencies on purpose: the Dock plug-in links this crate, and everything it pulls in ends
+# up inside Dock.app.
+[dependencies]
+
+[lints]
+workspace = true

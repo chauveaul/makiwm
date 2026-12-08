@@ -626,6 +626,7 @@ dependencies = [
  "directories",
  "libc",
  "makiwm-config",
+ "makiwm-dock-ipc",
  "makiwm-layout",
  "niri-ipc",
  "objc2",
@@ -657,6 +658,10 @@ dependencies = [
  "tracy-client",
  "xkeysym",
 ]
+
+[[package]]
+name = "makiwm-dock-ipc"
+version = "0.4.5"
 
 [[package]]
 name = "makiwm-layout"

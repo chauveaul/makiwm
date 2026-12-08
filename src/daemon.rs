@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -25,6 +26,7 @@ use crate::overlays::{OverlayFlags, Overlays};
 use crate::platform::ax::{self, AxElement, WindowKind};
 use crate::platform::banner::BannerKind;
 use crate::platform::displays::{self, Display};
+use crate::platform::dock_plugin::{DirectMoves, DockPlugin};
 use crate::platform::event_tap::{EventTap, TapEvent};
 use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
@@ -54,6 +56,10 @@ struct DaemonState {
     displays: HashMap<String, Display>,
     bind_matcher: Rc<RefCell<BindMatcher>>,
     mover: WindowMover,
+    /// makiwm's own Dock plug-in (MAKI-65): direct window moves when it's loaded.
+    dock_plugin: Arc<DockPlugin>,
+    /// Whether the last placement pass ran with direct moves; a change re-places every window.
+    direct_moves_active: bool,
     socket_path: PathBuf,
     dry_run: bool,
     last_focused_wid: Option<u64>,
@@ -102,7 +108,9 @@ impl DaemonState {
         let clock = Clock::default();
         let mut wm = Wm::new(clock.clone(), &config);
         wm.apply_config(&config, false);
-        let mover = WindowMover::new();
+        let dock_plugin = Arc::new(DockPlugin::new(config.macos.dock_plugin && !dry_run));
+        let mover =
+            WindowMover::with_direct_moves(Arc::clone(&dock_plugin) as Arc<dyn DirectMoves>);
         let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
         let overlay_flags = OverlayFlags::new();
         let overlays = (!dry_run).then(|| Overlays::new(mtm, &config, overlay_flags.clone()));
@@ -115,6 +123,8 @@ impl DaemonState {
             displays: HashMap::new(),
             bind_matcher,
             mover,
+            dock_plugin,
+            direct_moves_active: false,
             socket_path,
             dry_run,
             last_focused_wid: None,
@@ -502,6 +512,7 @@ impl DaemonState {
                     peek,
                     hide_corner,
                     at_rest: !is_animating,
+                    direct_moves: self.direct_moves_active,
                 },
             );
             let priority = if on_active_ws && !off_screen && p.is_active {
@@ -1310,7 +1321,9 @@ impl DaemonState {
             overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg);
         }
         *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
-        self.wm.apply_config(&cfg, false);
+        self.dock_plugin
+            .set_enabled(cfg.macos.dock_plugin && !self.dry_run);
+        self.wm.apply_config(&cfg, self.direct_moves_active);
         if let Some(ref g) = self.gestures {
             g.set_natural_scroll(cfg.input.touchpad.natural_scroll);
         }
@@ -1472,6 +1485,15 @@ impl DaemonState {
         if self.last_config_poll.elapsed() >= Duration::from_secs(1) {
             self.last_config_poll = Instant::now();
             self.poll_permissions_and_config(self_rc);
+        }
+
+        self.dock_plugin.reprobe_if_due();
+        let direct = self.dock_plugin.is_active();
+        if direct != self.direct_moves_active {
+            self.direct_moves_active = direct;
+            self.wm.apply_config(&self.config, direct);
+            self.mover.invalidate_all();
+            self.commit_and_sync(false);
         }
 
         if self.space_rescan_at.is_some_and(|at| Instant::now() >= at) {

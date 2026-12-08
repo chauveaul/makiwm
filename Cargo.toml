@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/niri-ipc", "crates/makiwm-config", "crates/makiwm-layout"]
+members = ["crates/niri-ipc", "crates/makiwm-config", "crates/makiwm-layout", "crates/makiwm-dock-ipc"]
 resolver = "2"
 
 [workspace.package]
@@ -52,6 +52,7 @@ tracing-subscriber.workspace = true
 niri-ipc = { path = "crates/niri-ipc", features = ["clap"] }
 niri_config = { package = "makiwm-config", path = "crates/makiwm-config" }
 makiwm-layout = { path = "crates/makiwm-layout" }
+makiwm-dock-ipc = { path = "crates/makiwm-dock-ipc" }
 libc = "0.2"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"

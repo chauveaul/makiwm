@@ -87,6 +87,7 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | `makiwm` | Run the window manager daemon |
 | `makiwm setup` | Interactive first-run permission check, System Settings prompts, and default config creation (supports `--sign`, `--autostart`, `--no-autostart`) |
 | `makiwm doctor` | Print a single diagnostic report (version, signing, permissions, config, live daemon, logs) |
+| `makiwm plugin status` | Check whether this Mac can load makiwm's Dock plug-in and whether it's connected |
 | `makiwm --dry-run` | Enumerate real displays & windows and print computed placements without moving anything |
 | `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) and list any binds makiwm will ignore on macOS |
 | `makiwm default-config` | Print the built-in macOS default KDL config to stdout |
@@ -131,6 +132,12 @@ binds {
 makiwm moves every window through macOS Accessibility (a synchronous round trip into each app's main thread). macOS's WindowServer keeps part of a window on screen, so makiwm tucks scrolled columns on their left/right edge, and parks inactive workspaces straight below the screen while they slide, then in `hide-corner` at rest. Window opacity and shadow rules (`window-rule { opacity ... }`, `shadow { off; }`, `toggle-window-rule-opacity`) can't take effect: macOS only lets the Dock change another app's windows that way.
 
 makiwm needs no other window manager, plug-in or SIP change. A `scripting-addition` line left in an older config is ignored with a warning.
+
+### makiwm's own Dock plug-in (in progress)
+
+Only the Dock can move other apps' windows without those limits. makiwm is getting its own optional Dock plug-in (no yabai): with it loaded, hidden windows park fully off screen, workspace switches slide all the way up and down, and moves skip the round trip into each app. It will need SIP partly disabled (debugging restrictions off) and, on Apple Silicon, the `-arm64e_preview_abi` boot argument.
+
+The plug-in itself isn't built yet. makiwm already looks for it on `~/Library/Application Support/makiwm/dock.sock` and falls back to Accessibility whenever it's missing. `makiwm plugin status` shows whether your Mac meets the requirements; `macos { dock-plugin false; }` stops makiwm from ever contacting it.
 
 ## Troubleshooting
 

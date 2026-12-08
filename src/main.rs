@@ -9,6 +9,7 @@ mod mac_window;
 mod mru;
 mod overlays;
 mod platform;
+mod plugin_cmd;
 mod rescue;
 mod session;
 mod setup;
@@ -48,6 +49,7 @@ fn main() -> Result<()> {
             config, no_wait, ..
         }) => setup::run_setup(config, no_wait),
         Some(Sub::Doctor { config, socket }) => setup::run_doctor(config, socket),
+        Some(Sub::Plugin { action }) => plugin_cmd::run(action),
         Some(Sub::Validate { config }) => {
             let path = resolve_config_path(config);
             let res = path.load();

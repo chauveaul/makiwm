@@ -3,6 +3,7 @@
 pub mod ax;
 pub mod banner;
 pub mod displays;
+pub mod dock_plugin;
 pub mod event_tap;
 pub mod ffi;
 pub mod focus;

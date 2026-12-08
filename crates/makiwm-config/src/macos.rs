@@ -68,6 +68,9 @@ pub struct Macos {
     /// Removed: makiwm no longer uses yabai's Dock scripting addition. Still parsed so older
     /// configs load; setting it only produces a warning.
     pub scripting_addition: bool,
+    /// Use makiwm's own Dock plug-in for window moves when it's loaded. `false` never contacts
+    /// it (kill switch); makiwm then always uses Accessibility.
+    pub dock_plugin: bool,
     pub hide_corner: HideCorner,
     /// Pixels of a parked window that remain visible on screen.
     pub off_screen_peek: u32,
@@ -86,6 +89,7 @@ impl Default for Macos {
     fn default() -> Self {
         Self {
             scripting_addition: false,
+            dock_plugin: true,
             hide_corner: HideCorner::Below,
             off_screen_peek: 1,
             animation_fps: 120,
@@ -102,6 +106,8 @@ impl Default for Macos {
 pub struct MacosPart {
     #[knuffel(child)]
     pub scripting_addition: Option<Flag>,
+    #[knuffel(child, unwrap(argument))]
+    pub dock_plugin: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub hide_corner: Option<HideCorner>,
     #[knuffel(child, unwrap(argument))]
@@ -125,6 +131,7 @@ impl MergeWith<MacosPart> for Macos {
         merge!((self, part), scripting_addition);
         merge_clone!(
             (self, part),
+            dock_plugin,
             hide_corner,
             off_screen_peek,
             animation_fps,
@@ -149,6 +156,7 @@ mod tests {
         let config = Config::parse_mem("").unwrap();
         assert_eq!(config.macos, Macos::default());
         assert!(!config.macos.scripting_addition);
+        assert!(config.macos.dock_plugin);
         assert_eq!(config.macos.hide_corner, HideCorner::Below);
         assert_eq!(config.macos.off_screen_peek, 1);
         assert_eq!(config.macos.animation_fps, 120);
@@ -172,6 +180,7 @@ mod tests {
             r#"
             macos {
                 scripting-addition
+                dock-plugin false
                 hide-corner "bottom-left"
                 off-screen-peek 3
                 animation-fps 60
@@ -188,6 +197,7 @@ mod tests {
             config.macos,
             Macos {
                 scripting_addition: true,
+                dock_plugin: false,
                 hide_corner: HideCorner::BottomLeft,
                 off_screen_peek: 3,
                 animation_fps: 60,

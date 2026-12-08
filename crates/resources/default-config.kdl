@@ -78,6 +78,10 @@ macos {
 
     // Target frame rate for layout and scroll animations.
     animation-fps 120
+
+    // Use makiwm's own Dock plug-in for window moves when it's loaded (it isn't built yet;
+    // see `makiwm plugin status`). false never contacts it.
+    dock-plugin true
 }
 
 // You can configure outputs by their name.

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use niri_config::macos::HideCorner;
 
 use super::ax::AxElement;
+use super::dock_plugin::{DirectMoves, NoDirectMoves};
 use super::ffi::{pid_t, CGPoint, CGRect, CGSize, CGWindowID};
 
 /// Context describing the display and parking mode for [`placement_target_rect`].
@@ -37,6 +38,10 @@ pub struct PlacementContext {
     /// parking is only used while windows slide; at rest they tuck into the bottom-right corner
     /// where at most a sliver shows.
     pub at_rest: bool,
+    /// True when windows can be moved directly (makiwm's Dock plug-in is loaded): no Accessibility
+    /// clamping, so hidden windows park fully off screen and visible ones go exactly where the
+    /// layout puts them.
+    pub direct_moves: bool,
 }
 
 /// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
@@ -56,6 +61,10 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
     let min_x = out_left - w + ctx.peek;
     let max_x = out_right - ctx.peek;
     let max_y = out_bottom - ctx.peek;
+
+    if ctx.direct_moves {
+        return park_directly(rect, visible, ctx);
+    }
 
     if visible {
         let mut r = CGRect::new(rect.origin.x, rect.origin.y, w, h);
@@ -92,6 +101,46 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
         };
         (CGRect::new(x, max_y, w, h), true)
     }
+}
+
+/// Margin beyond the screen edge for windows parked with direct moves.
+const DIRECT_PARK_MARGIN: f64 = 200.0;
+
+/// With direct moves there's no clamp: visible windows go exactly where the layout puts them, and
+/// hidden ones park fully off screen in their natural direction: scrolled-away columns to the
+/// side at their own y, other workspaces and hidden tabs above or below at their own x, so every
+/// slide stays straight.
+fn park_directly(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect, bool) {
+    let w = rect.size.width.max(1.0);
+    let h = rect.size.height.max(1.0);
+    let out = ctx.output_rect;
+    let (left, right) = (out.origin.x, out.origin.x + out.size.width);
+    let (top, bottom) = (out.origin.y, out.origin.y + out.size.height);
+    let on_screen = rect.origin.x < right
+        && rect.origin.x + w > left
+        && rect.origin.y < bottom
+        && rect.origin.y + h > top;
+    if visible {
+        return (CGRect::new(rect.origin.x, rect.origin.y, w, h), !on_screen);
+    }
+    if ctx.on_active_ws && rect.origin.x + w <= left + 0.5 {
+        return (
+            CGRect::new(left - w - DIRECT_PARK_MARGIN, rect.origin.y, w, h),
+            true,
+        );
+    }
+    if ctx.on_active_ws && rect.origin.x >= right - 0.5 {
+        return (
+            CGRect::new(right + DIRECT_PARK_MARGIN, rect.origin.y, w, h),
+            true,
+        );
+    }
+    let y = if rect.origin.y + h <= top + 0.5 {
+        top - h - DIRECT_PARK_MARGIN
+    } else {
+        bottom + DIRECT_PARK_MARGIN
+    };
+    (CGRect::new(rect.origin.x, y, w, h), true)
 }
 
 /// Scheduling priority for queued window moves within a single application's worker thread.
@@ -236,6 +285,7 @@ struct AppWorker {
 impl AppWorker {
     fn spawn(
         pid: pid_t,
+        direct: Arc<dyn DirectMoves>,
         last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
         switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
     ) -> Self {
@@ -245,7 +295,7 @@ impl AppWorker {
         let handle = thread::Builder::new()
             .name(format!("makiwm-mover-{pid}"))
             .spawn(move || {
-                worker_loop(pid, state_bg, last_applied, switch_trace);
+                worker_loop(pid, state_bg, direct, last_applied, switch_trace);
             })
             .ok();
 
@@ -312,8 +362,9 @@ struct SubmittedState {
 }
 
 /// Manages per-PID mover threads and tracks recently applied rects to ignore echo notifications.
-#[derive(Default)]
 pub struct WindowMover {
+    /// Moves windows without Accessibility when makiwm's Dock plug-in is loaded.
+    direct: Arc<dyn DirectMoves>,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
@@ -322,15 +373,35 @@ pub struct WindowMover {
     last_submitted: HashMap<CGWindowID, SubmittedState>,
 }
 
+impl Default for WindowMover {
+    fn default() -> Self {
+        Self::with_direct_moves(Arc::new(NoDirectMoves))
+    }
+}
+
 impl WindowMover {
-    pub fn new() -> Self {
-        Self::default()
+    /// Tries `direct` first for every move, falling back to Accessibility.
+    pub fn with_direct_moves(direct: Arc<dyn DirectMoves>) -> Self {
+        Self {
+            direct,
+            workers: HashMap::new(),
+            last_applied: Arc::default(),
+            switch_trace: Arc::default(),
+            last_submitted: HashMap::new(),
+        }
+    }
+
+    /// Forgets every submitted frame so the next placement pass re-sends all of them (when
+    /// direct moves become available or go away, windows must be re-parked).
+    pub fn invalidate_all(&mut self) {
+        self.last_submitted.clear();
     }
 
     fn worker_for(&mut self, pid: pid_t) -> &AppWorker {
         self.workers.entry(pid).or_insert_with(|| {
             AppWorker::spawn(
                 pid,
+                Arc::clone(&self.direct),
                 Arc::clone(&self.last_applied),
                 Arc::clone(&self.switch_trace),
             )
@@ -557,6 +628,7 @@ struct MoveOutcome {
 fn worker_loop(
     pid: pid_t,
     state: Arc<(Mutex<WorkerState>, Condvar)>,
+    direct: Arc<dyn DirectMoves>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
 ) {
@@ -597,7 +669,7 @@ fn worker_loop(
         match job {
             WorkerJob::Action(action) => apply_focus_action(pid, action),
             WorkerJob::Move(req) => {
-                let outcome = apply_move(pid, &app_el, &req, ema_ax_ms);
+                let outcome = apply_move(pid, &app_el, direct.as_ref(), &req, ema_ax_ms);
                 if outcome.used_ax {
                     last_ax_ms = outcome.elapsed_ms;
                     ema_ax_ms = if ema_ax_ms == 0.0 {
@@ -646,7 +718,13 @@ fn apply_focus_action(pid: pid_t, action: FocusAction) {
     }
 }
 
-fn apply_move(pid: pid_t, app_el: &AxElement, req: &MoveRequest, ema_ax_ms: f64) -> MoveOutcome {
+fn apply_move(
+    pid: pid_t,
+    app_el: &AxElement,
+    direct: &dyn DirectMoves,
+    req: &MoveRequest,
+    ema_ax_ms: f64,
+) -> MoveOutcome {
     let t0 = Instant::now();
     let target = req.target;
 
@@ -654,6 +732,27 @@ fn apply_move(pid: pid_t, app_el: &AxElement, req: &MoveRequest, ema_ax_ms: f64)
         return MoveOutcome {
             used_ax: false,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
+    // Position-only moves go straight through the Dock plug-in when it's loaded: no round trip
+    // into the app, and no clamping to the screen.
+    if !req.size_changed
+        && direct.move_window(
+            req.wid,
+            target.origin.x.round() as i32,
+            target.origin.y.round() as i32,
+        )
+    {
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(
+            "direct move pid={pid} wid={} total={elapsed_ms:.2}ms anim={}",
+            req.wid,
+            req.is_animating
+        );
+        return MoveOutcome {
+            used_ax: false,
+            elapsed_ms,
         };
     }
 
@@ -688,7 +787,9 @@ fn apply_move(pid: pid_t, app_el: &AxElement, req: &MoveRequest, ema_ax_ms: f64)
     }
 
     let t_pos = Instant::now();
-    req.element.set_position(pos);
+    if !direct.move_window(req.wid, pos.x as i32, pos.y as i32) {
+        req.element.set_position(pos);
+    }
     let pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
 
     if req.size_changed {
@@ -739,7 +840,81 @@ mod tests {
             peek: 1.0,
             hide_corner,
             at_rest: false,
+            direct_moves: false,
         }
+    }
+
+    #[test]
+    fn direct_moves_park_fully_off_screen_in_the_slide_direction() {
+        let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
+        let mut c = ctx(out, false, HideCorner::Below);
+        c.direct_moves = true;
+        c.at_rest = true;
+
+        // Another workspace below / above: straight down / up at its own x, fully hidden.
+        let (r, off) = placement_target_rect(CGRect::new(100.0, 950.0, 400.0, 800.0), false, c);
+        assert!(off);
+        assert_eq!(
+            (r.origin.x, r.origin.y),
+            (100.0, 900.0 + DIRECT_PARK_MARGIN)
+        );
+        let (r, off) = placement_target_rect(CGRect::new(100.0, -850.0, 400.0, 800.0), false, c);
+        assert!(off);
+        assert_eq!(r.origin.x, 100.0);
+        assert!(r.origin.y + r.size.height < 0.0);
+
+        // Scrolled-away columns on the shown workspace: to the side at their own y.
+        c.on_active_ws = true;
+        let (r, _) = placement_target_rect(CGRect::new(-500.0, 40.0, 400.0, 800.0), false, c);
+        assert_eq!(
+            (r.origin.x, r.origin.y),
+            (-400.0 - DIRECT_PARK_MARGIN, 40.0)
+        );
+        let (r, _) = placement_target_rect(CGRect::new(1600.0, 40.0, 400.0, 800.0), false, c);
+        assert_eq!(
+            (r.origin.x, r.origin.y),
+            (1440.0 + DIRECT_PARK_MARGIN, 40.0)
+        );
+
+        // Visible windows aren't clamped: one sliding past the menu bar keeps its y.
+        let (r, off) = placement_target_rect(CGRect::new(100.0, -300.0, 400.0, 800.0), true, c);
+        assert!(!off);
+        assert_eq!(r.origin.y, -300.0);
+        let (_, off) = placement_target_rect(CGRect::new(100.0, -900.0, 400.0, 800.0), true, c);
+        assert!(off);
+    }
+
+    /// Records direct moves; succeeds only while `active`.
+    struct FakeDirect {
+        active: bool,
+        moves: Mutex<Vec<(CGWindowID, i32, i32)>>,
+    }
+
+    impl DirectMoves for FakeDirect {
+        fn is_active(&self) -> bool {
+            self.active
+        }
+
+        fn move_window(&self, wid: CGWindowID, x: i32, y: i32) -> bool {
+            if self.active {
+                self.moves.lock().unwrap().push((wid, x, y));
+            }
+            self.active
+        }
+    }
+
+    #[test]
+    fn position_only_moves_use_direct_moves_and_skip_accessibility() {
+        let direct = FakeDirect {
+            active: true,
+            moves: Mutex::new(Vec::new()),
+        };
+        let mut req = dummy_req(7, MovePriority::Visible, false, false, 1);
+        req.target = CGRect::new(-1767.4, 54.6, 800.0, 600.0);
+        let app = AxElement::system_wide();
+        let outcome = apply_move(1, &app, &direct, &req, 0.0);
+        assert!(!outcome.used_ax);
+        assert_eq!(*direct.moves.lock().unwrap(), vec![(7, -1767, 55)]);
     }
 
     #[test]
@@ -937,7 +1112,7 @@ mod tests {
 
     #[test]
     fn sync_external_frame_suppresses_echo_move_and_preserves_drag_detection() {
-        let mut mover = WindowMover::new();
+        let mut mover = WindowMover::default();
         let dragged = CGRect::new(240.0, 160.0, 500.0, 400.0);
 
         // Syncing an external drag updates `last_submitted` without spawning a worker or stamping

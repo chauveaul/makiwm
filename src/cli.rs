@@ -64,7 +64,7 @@ pub enum Sub {
         app: Option<PathBuf>,
     },
 
-    /// Print a single diagnostic report (version, signing, permissions, SA, config, daemon, logs).
+    /// Print a single diagnostic report (version, signing, permissions, config, daemon, logs).
     Doctor {
         /// Path to config file.
         #[arg(short, long)]
@@ -87,6 +87,13 @@ pub enum Sub {
 
         #[command(subcommand)]
         msg: Msg,
+    },
+
+    /// Manage makiwm's own Dock plug-in, which moves windows directly (optional; needs SIP partly
+    /// disabled).
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
     },
 
     /// Validate the KDL config file.
@@ -303,4 +310,14 @@ mod tests {
             "No window picked."
         );
     }
+}
+
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginAction {
+    /// Show whether the plug-in can be loaded and whether it's connected.
+    Status,
+    /// Load the plug-in into the Dock (needs sudo).
+    Load,
+    /// Unload the plug-in from the Dock.
+    Unload,
 }

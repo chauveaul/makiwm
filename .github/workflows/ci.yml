@@ -29,7 +29,7 @@ jobs:
 
       # crates/makiwm-layout is vendored from niri and kept close to upstream, so it isn't formatted.
       - name: Check formatting
-        run: cargo fmt -p makiwm -p makiwm-config -p niri-ipc -- --check
+        run: cargo fmt -p makiwm -p makiwm-config -p niri-ipc -p makiwm-dock-ipc -- --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
