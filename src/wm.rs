@@ -151,6 +151,10 @@ struct RecentFocus {
 pub struct FocusSyncTracker {
     pending: Option<PendingFocus>,
     recent: Option<RecentFocus>,
+    /// Set when makiwm switches to an empty workspace so focus echoes from the previously focused
+    /// window (which remains macOS's frontmost window while parked off-screen) don't yank the
+    /// layout straight back to the previous workspace.
+    empty_guard: Option<(u64, Instant)>,
 }
 
 impl FocusSyncTracker {
@@ -167,6 +171,7 @@ impl FocusSyncTracker {
         target: FocusTarget,
         prev_window_id: Option<u64>,
     ) {
+        self.empty_guard = None;
         self.pending = Some(PendingFocus {
             target: target.clone(),
             prev_window_id,
@@ -180,12 +185,30 @@ impl FocusSyncTracker {
         });
     }
 
+    /// Records that makiwm switched to an empty workspace (no target window), leaving
+    /// `prev_window_id` focused in macOS. Ignore echoes from `prev_window_id` briefly so they
+    /// don't snap the layout back to the previous workspace mid-switch.
+    pub fn record_empty_focus(&mut self, now: Instant, prev_window_id: Option<u64>) {
+        self.pending = None;
+        self.recent = None;
+        self.empty_guard = prev_window_id.map(|id| (id, now));
+    }
+
     /// Evaluates an incoming macOS focus notification against makiwm's authoritative focus state.
     pub fn on_external_focus(
         &mut self,
         now: Instant,
         incoming: &FocusTarget,
     ) -> ExternalFocusAction {
+        if let Some((prev_id, at)) = self.empty_guard {
+            if now.saturating_duration_since(at) < Self::PENDING_TIMEOUT {
+                if incoming.window_id == prev_id {
+                    return ExternalFocusAction::Ignore;
+                }
+            } else {
+                self.empty_guard = None;
+            }
+        }
         if self
             .pending
             .as_ref()
@@ -2199,7 +2222,7 @@ pub(crate) mod tests {
         // (mode, direct window moves, switch animated)
         let cases = [
             ("auto", false, false),
-            ("auto", true, true),
+            ("auto", true, false),
             ("animated", false, true),
             ("instant", true, false),
         ];
@@ -2600,6 +2623,43 @@ pub(crate) mod tests {
         assert!(to_third > 0.0, "{to_third}");
         assert!(focus_follows_mouse_allows(&none, 0.0));
         assert!(!focus_follows_mouse_allows(&none, to_third));
+    }
+
+    #[test]
+    fn empty_workspace_focus_ignores_echoes_from_previous_window() {
+        let mut tracker = FocusSyncTracker::default();
+        let t0 = Instant::now();
+        tracker.record_empty_focus(t0, Some(10));
+
+        let prev_win = FocusTarget {
+            window_id: 10,
+            pid: 200,
+            workspace_id: Some(1),
+            output_name: Some("A".into()),
+        };
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(50), &prev_win),
+            ExternalFocusAction::Ignore
+        );
+        // A different window (e.g. user Cmd-Tabs to another app) is still followed immediately.
+        let other_win = FocusTarget {
+            window_id: 30,
+            pid: 300,
+            workspace_id: Some(1),
+            output_name: Some("A".into()),
+        };
+        assert_eq!(
+            tracker.on_external_focus(t0 + Duration::from_millis(60), &other_win),
+            ExternalFocusAction::Follow
+        );
+        // After PENDING_TIMEOUT, returning to the previous window is allowed again.
+        assert_eq!(
+            tracker.on_external_focus(
+                t0 + FocusSyncTracker::PENDING_TIMEOUT + Duration::from_millis(1),
+                &prev_win
+            ),
+            ExternalFocusAction::Follow
+        );
     }
 
     #[test]

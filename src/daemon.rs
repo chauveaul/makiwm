@@ -297,6 +297,21 @@ impl DaemonState {
     }
 
     fn discover_initial_windows(&mut self) {
+        self.dock_plugin.reprobe_if_due();
+        let direct = self.dock_plugin.is_active();
+        if direct != self.direct_moves_active {
+            self.direct_moves_active = direct;
+            self.wm.apply_config(&self.config, direct);
+        }
+        // When the Dock plug-in can move windows between Spaces (MAKI-69), gather windows from
+        // other regular desktops onto the shown desktop *before* the initial scan so they join
+        // the layout and restore to their saved workspaces immediately.
+        if self.dock_plugin.can_move_to_space() && windows::shown_spaces_are_desktops() {
+            if let Some(target_space) = windows::active_desktop_space_id() {
+                self.pull_other_desktop_windows_only(target_space);
+            }
+        }
+
         let discovered = self.scan_windows();
         let sys_focused = windows::system_focused_window().map(|(_, wid)| wid as u64);
 
@@ -322,7 +337,7 @@ impl DaemonState {
         self.layout_ready = true;
         self.check_other_spaces(true);
         let desktops = windows::max_desktops_per_display();
-        if desktops > 1 {
+        if desktops > 1 && !self.dock_plugin.can_move_to_space() {
             tracing::warn!(
                 "{desktops} desktops on one display: makiwm only tiles the shown one; remove the \
                  others in Mission Control so every window lands on it"
@@ -346,11 +361,20 @@ impl DaemonState {
         if self.wm.layout.has_window(&id) {
             return;
         }
-        // A makiwm workspace lives on the shown desktop only: a window macOS keeps on another
-        // desktop would make focus jump desktops, so it waits until it's on this one.
+        // A makiwm workspace lives on the shown desktop only: pull a window from another desktop
+        // onto this one when the Dock plug-in supports MoveWindowToSpace (MAKI-69), otherwise set
+        // it aside until the user brings it here.
         if windows::shown_spaces_are_desktops() && windows::is_window_on_other_space(w.wid) {
-            self.set_aside.insert(id, w.pid);
-            return;
+            let pulled = self
+                .dock_plugin
+                .can_move_to_space()
+                .then(windows::active_desktop_space_id)
+                .flatten()
+                .is_some_and(|space| self.dock_plugin.move_window_to_space(w.wid, space));
+            if !pulled {
+                self.set_aside.insert(id, w.pid);
+                return;
+            }
         }
         // Windows can arrive through app activation for processes we never saw launch (agents
         // don't post NSWorkspace launch notifications). `watch_app` is a no-op if already watched.
@@ -537,6 +561,7 @@ impl DaemonState {
                     priority,
                     is_animating,
                     off_screen,
+                    visible_rect: Some(visible_rect),
                 },
             ));
         }
@@ -657,7 +682,11 @@ impl DaemonState {
         let prev_id = self.last_focused_wid;
         self.last_focused_wid = focused_id;
 
-        let Some(id) = focused_id else { return };
+        let Some(id) = focused_id else {
+            self.focus_tracker
+                .record_empty_focus(Instant::now(), prev_id);
+            return;
+        };
         let Some((win, _)) = self.wm.layout.find_window_and_output(&id) else {
             return;
         };
@@ -670,6 +699,14 @@ impl DaemonState {
             .record_request(Instant::now(), target, prev_id);
         self.dispatch_focus(pid, wid, el, true);
         self.wm.set_focus_outside_layout(false);
+        // Returning from a native fullscreen app via a makiwm bind focuses a managed desktop
+        // window directly; clear any stale `native_fullscreen_focused` flag so borders reappear
+        // immediately even if the target app doesn't emit a fresh AX focus event.
+        if self.set_native_fullscreen_focused(false) {
+            if let Some(ref overlays) = self.overlays {
+                overlays.reassert_decorations_order();
+            }
+        }
 
         if let Some(warp) = self.config.input.warp_mouse_to_focus {
             let rect = self
@@ -800,10 +837,31 @@ impl DaemonState {
                 self.commit_and_sync(true);
             }
             WindowEvent::AppActivated(pid) => {
-                self.refresh_native_fullscreen_focus();
-                match AxElement::application(pid).focused_window() {
-                    Some(win_el) => self.focus_external_window("AppActivated", pid, win_el),
-                    None => self.note_focus_outside_layout("AppActivated", pid, None),
+                // Query the activated app once (with a short timeout if it's known unresponsive)
+                // instead of doing a separate system-wide `AXFocusedApplication` lookup first —
+                // two back-to-back 500 ms AX timeouts stalled the main thread for >1 s and tripped
+                // `CGEventTap` timeout disconnects.
+                let app_el = AxElement::application(pid);
+                if self
+                    .watcher
+                    .as_ref()
+                    .is_some_and(|w| w.is_unresponsive(pid))
+                {
+                    app_el.set_timeout(0.05);
+                }
+                match app_el.focused_window() {
+                    Some(win_el) => {
+                        let is_fs = win_el.is_native_fullscreen();
+                        self.set_native_fullscreen_focused(is_fs);
+                        self.focus_external_window("AppActivated", pid, win_el);
+                    }
+                    None => {
+                        self.set_native_fullscreen_focused(false);
+                        self.note_focus_outside_layout("AppActivated", pid, None);
+                    }
+                }
+                if let Some(ref overlays) = self.overlays {
+                    overlays.reassert_decorations_order();
                 }
             }
             WindowEvent::AppHidden(pid) => {
@@ -831,24 +889,37 @@ impl DaemonState {
                     found
                 });
                 if let Some(id) = id {
-                    // `AXUIElementDestroyed` is observed on the app, so it also arrives for
-                    // elements inside a window, and those can resolve to the window's id. Say
-                    // whether the window itself still answers: if it does, the app reported
-                    // one of its elements going away rather than the window closing.
-                    let reason = match (wid, self.wm.layout.find_window_and_output(&id)) {
-                        (Some(_), Some((win, _))) if win.element.role().is_some() => {
-                            "an element resolving to it was destroyed, but the window still answers"
+                    // `AXUIElementDestroyed` is observed on the app, so it also arrives for child
+                    // elements inside a window (popovers, tabs, tooltips) whose `window_id()`
+                    // resolves to the parent window. If the window element itself still answers,
+                    // ignore the spurious notification instead of dropping the live window (which
+                    // made its border vanish).
+                    if let (Some(_), Some((win, _))) =
+                        (wid, self.wm.layout.find_window_and_output(&id))
+                    {
+                        if element != win.element && win.element.role().is_some() {
+                            tracing::debug!(
+                                "ignoring child-element AXUIElementDestroyed for live window {id}"
+                            );
+                            return;
                         }
-                        (Some(_), _) => "closed",
-                        (None, _) => "closed (matched by its element)",
+                    }
+                    let reason = if wid.is_some() {
+                        "closed"
+                    } else {
+                        "closed (matched by its element)"
                     };
                     self.drop_window(id, reason);
                     self.commit_and_sync(true);
                 }
             }
             WindowEvent::FocusedWindowChanged { pid, element } => {
-                self.refresh_native_fullscreen_focus();
+                let is_fs = element.is_native_fullscreen();
+                self.set_native_fullscreen_focused(is_fs);
                 self.focus_external_window("FocusedWindowChanged", pid, element);
+                if let Some(ref overlays) = self.overlays {
+                    overlays.reassert_decorations_order();
+                }
             }
             WindowEvent::TitleChanged { element, .. } => {
                 if let Some(wid) = element.window_id() {
@@ -891,10 +962,13 @@ impl DaemonState {
             WindowEvent::SpaceChanged => {
                 let fullscreen_changed = self.refresh_native_fullscreen_focus();
                 // Cheap (no app is asked), and stops makiwm from moving windows macOS now has
-                // on another desktop.
+                // on another desktop (or pulls them in when MoveWindowToSpace is active).
                 let moved = self.check_other_spaces(false);
                 if fullscreen_changed || moved {
                     self.commit_and_sync(false);
+                }
+                if let Some(ref overlays) = self.overlays {
+                    overlays.reassert_decorations_order();
                 }
                 // Asking every app for the new desktop's windows waits until the Space
                 // changes settle (see tick).
@@ -1020,8 +1094,7 @@ impl DaemonState {
         }
     }
 
-    fn refresh_native_fullscreen_focus(&mut self) -> bool {
-        let now = windows::system_focused_window_is_native_fullscreen();
+    fn set_native_fullscreen_focused(&mut self, now: bool) -> bool {
         if now == self.native_fullscreen_focused {
             return false;
         }
@@ -1039,6 +1112,11 @@ impl DaemonState {
             }
         }
         true
+    }
+
+    fn refresh_native_fullscreen_focus(&mut self) -> bool {
+        let now = windows::system_focused_window_is_native_fullscreen();
+        self.set_native_fullscreen_focused(now)
     }
 
     fn handle_tap_event(&mut self, ev: TapEvent) {
@@ -1203,6 +1281,9 @@ impl DaemonState {
 
     fn dispatch_action(&mut self, action: Action) {
         tracing::debug!("action: {action:?}");
+        // Refresh the layout clock *before* dispatching so animations created by this action
+        // (such as workspace switches) stamp `start_time = now` instead of a stale cached time.
+        self.clock.clear();
 
         let Some(action) = self.wm.dispatch(action, &self.config, Instant::now()) else {
             self.commit_and_sync(true);
@@ -1505,6 +1586,9 @@ impl DaemonState {
             self.direct_moves_active = direct;
             self.wm.apply_config(&self.config, direct);
             self.mover.invalidate_all();
+            if direct {
+                self.check_other_spaces(false);
+            }
             self.commit_and_sync(false);
         }
 
@@ -1611,11 +1695,80 @@ impl DaemonState {
         )
     }
 
-    /// Takes windows macOS moved to another desktop out of the layout, so H/L never jump
-    /// desktops, and puts back the ones that are on the shown desktop again.
+    /// Pulls every non-fullscreen window on another regular user desktop onto `target_space`
+    /// using the Dock plug-in (MAKI-69). Returns the deduped PIDs whose windows were moved.
+    fn pull_other_desktop_windows_only(&self, target_space: u64) -> Vec<pid_t> {
+        let candidates: Vec<_> = windows::windows_on_other_spaces()
+            .into_iter()
+            .filter(|w| w.on_user_desktop)
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut pulled_names: Vec<String> = Vec::new();
+        let mut pulled_pids: Vec<pid_t> = Vec::new();
+        for w in candidates {
+            if self.dock_plugin.move_window_to_space(w.wid, target_space) {
+                pulled_names.push(w.app_name);
+                pulled_pids.push(w.pid);
+            }
+        }
+        if !pulled_names.is_empty() {
+            let count = pulled_names.len();
+            pulled_names.sort();
+            pulled_names.dedup();
+            tracing::info!(
+                "pulled {count} window(s) from other desktops onto desktop space {target_space}: {}",
+                pulled_names.join(", ")
+            );
+        }
+        pulled_pids.sort_unstable();
+        pulled_pids.dedup();
+        pulled_pids
+    }
+
+    /// Takes windows macOS moved to another desktop out of the layout (or pulls them onto the
+    /// shown desktop when the Dock plug-in supports `MoveWindowToSpace`, MAKI-69), and puts back
+    /// the ones that are on the shown desktop again.
     fn check_other_spaces(&mut self, at_startup: bool) -> bool {
+        let mut changed = false;
+
+        // With MoveWindowToSpace active on a regular desktop, pull windows from other user
+        // desktops onto the current desktop instead of dropping them from the layout.
+        if self.dock_plugin.can_move_to_space() && windows::shown_spaces_are_desktops() {
+            if let Some(target_space) = windows::active_desktop_space_id() {
+                let pulled_pids = self.pull_other_desktop_windows_only(target_space);
+                for pid in pulled_pids {
+                    if self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|w| w.is_unresponsive(pid))
+                    {
+                        continue;
+                    }
+                    let (app_id, app_name) = windows::app_info_for_pid(pid);
+                    let Some(found) = windows::enumerate_app_windows(pid, &app_id, &app_name)
+                    else {
+                        if let Some(watcher) = self.watcher.as_mut() {
+                            watcher.mark_unresponsive(pid);
+                        }
+                        continue;
+                    };
+                    for w in found {
+                        if !w.is_minimized
+                            && !w.is_native_fullscreen
+                            && !self.wm.layout.has_window(&(w.wid as u64))
+                        {
+                            self.add_discovered_window(w, false);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let layout = &self.wm.layout;
-        let mut changed = self
+        changed |= self
             .other_spaces
             .refresh(|id| layout.has_window(&id), at_startup);
 
@@ -2019,6 +2172,7 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     }
     crate::platform::run_loop();
 
+    state.borrow().mover.restore_all_visuals();
     crate::rescue::mark_clean_exit();
     Ok(())
 }

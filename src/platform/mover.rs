@@ -19,7 +19,7 @@ use niri_config::macos::HideCorner;
 
 use super::ax::AxElement;
 use super::dock_plugin::{DirectMoves, NoDirectMoves};
-use super::ffi::{pid_t, CGPoint, CGRect, CGSize, CGWindowID};
+use super::ffi::{kAXErrorSuccess, pid_t, CGPoint, CGRect, CGSize, CGWindowID};
 
 /// Context describing the display and parking mode for [`placement_target_rect`].
 #[derive(Debug, Clone, Copy)]
@@ -46,11 +46,20 @@ pub struct PlacementContext {
 
 /// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
 ///
-/// macOS clamps Accessibility positions to keep part of a window on-screen and below the menu
-/// bar, so scrolled columns tuck at the left/right edges and inactive workspaces / tabs park
-/// straight below the bottom edge at their own `x` while sliding (`HideCorner::Below`, the
-/// default) and in the bottom-right corner at rest.
+/// When `ctx.direct_moves` is true (makiwm's Dock plug-in is loaded):
+/// - Hidden windows (`!visible`) park at the 1 px bottom-right corner (`out_right - 1,
+///   out_bottom - 1`) where AppKit/Electron never snaps them back into view, and are hidden with
+///   `SLSSetWindowAlpha(0.0)` so zero pixels show on screen.
+/// - Visible windows go directly to their exact layout coordinates (clamped only to `y >= vis_top`
+///   so AppKit doesn't snap windows above the menu bar back into view).
 pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect, bool) {
+    if ctx.direct_moves {
+        return park_directly(rect, visible, ctx);
+    }
+    placement_target_rect_ax(rect, visible, ctx)
+}
+
+fn placement_target_rect_ax(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect, bool) {
     let w = rect.size.width.max(1.0);
     let h = rect.size.height.max(1.0);
     let out_left = ctx.output_rect.origin.x;
@@ -61,10 +70,6 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
     let min_x = out_left - w + ctx.peek;
     let max_x = out_right - ctx.peek;
     let max_y = out_bottom - ctx.peek;
-
-    if ctx.direct_moves {
-        return park_directly(rect, visible, ctx);
-    }
 
     if visible {
         let mut r = CGRect::new(rect.origin.x, rect.origin.y, w, h);
@@ -103,44 +108,29 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
     }
 }
 
-/// Margin beyond the screen edge for windows parked with direct moves.
-const DIRECT_PARK_MARGIN: f64 = 200.0;
-
-/// With direct moves there's no clamp: visible windows go exactly where the layout puts them, and
-/// hidden ones park fully off screen in their natural direction: scrolled-away columns to the
-/// side at their own y, other workspaces and hidden tabs above or below at their own x, so every
-/// slide stays straight.
 fn park_directly(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect, bool) {
     let w = rect.size.width.max(1.0);
     let h = rect.size.height.max(1.0);
     let out = ctx.output_rect;
     let (left, right) = (out.origin.x, out.origin.x + out.size.width);
     let (top, bottom) = (out.origin.y, out.origin.y + out.size.height);
+    let vis_top = ctx.visible_rect.origin.y.max(top);
+
     let on_screen = rect.origin.x < right
         && rect.origin.x + w > left
         && rect.origin.y < bottom
         && rect.origin.y + h > top;
-    if visible {
-        return (CGRect::new(rect.origin.x, rect.origin.y, w, h), !on_screen);
+
+    if !visible || !on_screen {
+        // Park at the 1 px bottom-right corner (where AppKit/Electron never snaps the window
+        // back onto the screen) and let the mover hide it with `SLSSetWindowAlpha(0.0)`.
+        let corner_x = right - ctx.peek.max(1.0);
+        let corner_y = bottom - ctx.peek.max(1.0);
+        return (CGRect::new(corner_x, corner_y, w, h), true);
     }
-    if ctx.on_active_ws && rect.origin.x + w <= left + 0.5 {
-        return (
-            CGRect::new(left - w - DIRECT_PARK_MARGIN, rect.origin.y, w, h),
-            true,
-        );
-    }
-    if ctx.on_active_ws && rect.origin.x >= right - 0.5 {
-        return (
-            CGRect::new(right + DIRECT_PARK_MARGIN, rect.origin.y, w, h),
-            true,
-        );
-    }
-    let y = if rect.origin.y + h <= top + 0.5 {
-        top - h - DIRECT_PARK_MARGIN
-    } else {
-        bottom + DIRECT_PARK_MARGIN
-    };
-    (CGRect::new(rect.origin.x, y, w, h), true)
+
+    let y = rect.origin.y.max(vis_top);
+    (CGRect::new(rect.origin.x, y, w, h), false)
 }
 
 /// Scheduling priority for queued window moves within a single application's worker thread.
@@ -163,6 +153,9 @@ pub struct MoveOptions {
     pub is_animating: bool,
     /// True when the physical target rect is parked off-screen/hidden.
     pub off_screen: bool,
+    /// Display visible frame (below menu bar / above Dock), used as a safe on-screen origin when
+    /// resizing a window via Accessibility before placing it at a partially off-screen scroll X.
+    pub visible_rect: Option<CGRect>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,8 +163,10 @@ pub struct MoveRequest {
     pub wid: CGWindowID,
     pub element: AxElement,
     pub target: CGRect,
+    pub visible_rect: Option<CGRect>,
     pub frame_changed: bool,
     pub size_changed: bool,
+    pub off_screen_changed: bool,
     pub priority: MovePriority,
     pub is_animating: bool,
     pub off_screen: bool,
@@ -307,12 +302,14 @@ impl AppWorker {
         let mut guard = lock.lock().unwrap();
         guard.next_seq = guard.next_seq.wrapping_add(1);
         req.seq = guard.next_seq;
-        // Preserve `newly_visible` and `size_changed` if a previous unapplied request for the same
-        // window had them set, so coalescing never drops a resize or a first-visible wake-up.
+        // Preserve `newly_visible`, `size_changed`, `frame_changed`, and `off_screen_changed` if
+        // a previous unapplied request for the same window had them set, so coalescing never drops
+        // a resize or an alpha 0 <-> 1 visibility transition during 120 fps scrolls.
         if let Some(prev) = guard.pending.get(&req.wid) {
             req.newly_visible |= prev.newly_visible && !req.off_screen;
             req.size_changed |= prev.size_changed;
             req.frame_changed |= prev.frame_changed;
+            req.off_screen_changed |= prev.off_screen_changed;
         }
         guard.pending.insert(req.wid, req);
         cvar.notify_one();
@@ -359,6 +356,9 @@ struct SubmittedState {
     rect: CGRect,
     is_animating: bool,
     off_screen: bool,
+    /// True when a size change was skipped because the window was off-screen; forces
+    /// `size_changed = true` as soon as the window becomes visible.
+    pending_resize: bool,
 }
 
 /// Manages per-PID mover threads and tracks recently applied rects to ignore echo notifications.
@@ -395,6 +395,17 @@ impl WindowMover {
     /// direct moves become available or go away, windows must be re-parked).
     pub fn invalidate_all(&mut self) {
         self.last_submitted.clear();
+    }
+
+    /// Restores opacity (1.0) on every window tracked by the mover (called on clean daemon exit
+    /// so no window is ever left invisible).
+    pub fn restore_all_visuals(&self) {
+        if !self.direct.can_set_opacity() {
+            return;
+        }
+        for &wid in self.last_submitted.keys() {
+            self.direct.set_opacity(wid, 1.0);
+        }
     }
 
     fn worker_for(&mut self, pid: pid_t) -> &AppWorker {
@@ -448,42 +459,56 @@ impl WindowMover {
         target: CGRect,
         options: MoveOptions,
     ) {
-        let (frame_changed, size_changed, newly_visible) = match self.last_submitted.get_mut(&wid) {
-            Some(prev) => {
-                let frame_changed = !rects_close(prev.rect, target);
-                let newly_visible = prev.off_screen && !options.off_screen;
-                if !frame_changed {
-                    let settled_now = prev.is_animating && !options.is_animating;
-                    prev.is_animating = options.is_animating;
-                    prev.off_screen = options.off_screen;
-                    if settled_now {
-                        let still_pending = self
-                            .workers
-                            .get(&pid)
-                            .is_some_and(|w| w.promote_settled(wid));
-                        if !still_pending {
-                            record_switch_progress(
-                                &self.switch_trace,
-                                wid,
-                                options.off_screen,
-                                true,
-                            );
+        let (frame_changed, size_changed, off_screen_changed, newly_visible, pending_resize) =
+            match self.last_submitted.get_mut(&wid) {
+                Some(prev) => {
+                    let frame_changed = !rects_close(prev.rect, target);
+                    let off_screen_changed = prev.off_screen != options.off_screen;
+                    let newly_visible = prev.off_screen && !options.off_screen;
+                    let size_diff = (prev.rect.size.width - target.size.width).abs() > 0.5
+                        || (prev.rect.size.height - target.size.height).abs() > 0.5;
+                    let size_changed = size_diff || (!options.off_screen && prev.pending_resize);
+                    if !frame_changed && !off_screen_changed && !size_changed {
+                        let settled_now = prev.is_animating && !options.is_animating;
+                        prev.is_animating = options.is_animating;
+                        if settled_now {
+                            let still_pending = self
+                                .workers
+                                .get(&pid)
+                                .is_some_and(|w| w.promote_settled(wid));
+                            if !still_pending {
+                                record_switch_progress(
+                                    &self.switch_trace,
+                                    wid,
+                                    options.off_screen,
+                                    true,
+                                );
+                            }
                         }
+                        return;
                     }
-                    return;
+                    let pending_resize = if options.off_screen {
+                        prev.pending_resize || size_diff
+                    } else {
+                        false
+                    };
+                    (
+                        frame_changed,
+                        size_changed,
+                        off_screen_changed,
+                        newly_visible,
+                        pending_resize,
+                    )
                 }
-                let size_changed = (prev.rect.size.width - target.size.width).abs() > 0.5
-                    || (prev.rect.size.height - target.size.height).abs() > 0.5;
-                (frame_changed, size_changed, newly_visible)
-            }
-            None => (true, true, !options.off_screen),
-        };
+                None => (true, true, true, !options.off_screen, options.off_screen),
+            };
         self.last_submitted.insert(
             wid,
             SubmittedState {
                 rect: target,
                 is_animating: options.is_animating,
                 off_screen: options.off_screen,
+                pending_resize,
             },
         );
 
@@ -491,8 +516,10 @@ impl WindowMover {
             wid,
             element,
             target,
+            visible_rect: options.visible_rect,
             frame_changed,
             size_changed,
+            off_screen_changed,
             priority: options.priority,
             is_animating: options.is_animating,
             off_screen: options.off_screen,
@@ -511,6 +538,7 @@ impl WindowMover {
             prev.rect = rect;
             prev.is_animating = false;
             prev.off_screen = false;
+            prev.pending_resize = false;
         } else {
             self.last_submitted.insert(
                 wid,
@@ -518,6 +546,7 @@ impl WindowMover {
                     rect,
                     is_animating: false,
                     off_screen: false,
+                    pending_resize: false,
                 },
             );
         }
@@ -564,6 +593,24 @@ impl WindowMover {
         map.get(&wid).is_some_and(|&(applied, ts)| {
             ts.elapsed() < Duration::from_millis(250) && rects_close(applied, current_frame)
         })
+    }
+}
+
+fn sizes_close(a: CGSize, b: CGSize) -> bool {
+    (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
+}
+
+fn safe_ax_resize_origin(pos: CGPoint, size: CGSize, visible_rect: Option<CGRect>) -> CGPoint {
+    let Some(vis) = visible_rect else {
+        return pos;
+    };
+    let min_x = vis.origin.x;
+    let max_x = (vis.origin.x + vis.size.width - size.width).max(min_x);
+    let min_y = vis.origin.y;
+    let max_y = (vis.origin.y + vis.size.height - size.height).max(min_y);
+    CGPoint {
+        x: pos.x.clamp(min_x, max_x).round(),
+        y: pos.y.clamp(min_y, max_y).round(),
     }
 }
 
@@ -637,6 +684,13 @@ fn worker_loop(
     let mut ema_ax_ms: f64 = 0.0;
     let mut last_ax_ms: f64 = 0.0;
     let mut last_ax_at: Option<Instant> = None;
+    // Tracks the actual last hidden-alpha state applied on the Dock plug-in per window so a
+    // visible window can never remain stuck at alpha 0.0 even across coalesced moves or retries.
+    let mut applied_hidden: HashMap<CGWindowID, bool> = HashMap::new();
+    // Tracks the actual last size applied via Accessibility per window. Off-screen windows skip
+    // AX resizes while parked in the corner, so when they become visible we always resize them
+    // if their applied size doesn't match `target.size`.
+    let mut applied_size: HashMap<CGWindowID, CGSize> = HashMap::new();
 
     loop {
         let job = {
@@ -669,7 +723,23 @@ fn worker_loop(
         match job {
             WorkerJob::Action(action) => apply_focus_action(pid, action),
             WorkerJob::Move(req) => {
-                let outcome = apply_move(pid, &app_el, direct.as_ref(), &req, ema_ax_ms);
+                // Stamp `last_applied` *before* moving so an `AXMoved` notification delivered by
+                // WindowServer while `apply_move` is still waiting on the socket reply is never
+                // misread as a manual drag (which would call `invalidate_window`, force
+                // `size_changed = true`, and let `AXSize` clamp an off-screen window back under
+                // the menu bar).
+                if let Ok(mut map) = last_applied.lock() {
+                    map.insert(req.wid, (req.target, Instant::now()));
+                }
+                let outcome = apply_move(
+                    pid,
+                    &app_el,
+                    direct.as_ref(),
+                    &req,
+                    ema_ax_ms,
+                    &mut applied_hidden,
+                    &mut applied_size,
+                );
                 if outcome.used_ax {
                     last_ax_ms = outcome.elapsed_ms;
                     ema_ax_ms = if ema_ax_ms == 0.0 {
@@ -724,42 +794,89 @@ fn apply_move(
     direct: &dyn DirectMoves,
     req: &MoveRequest,
     ema_ax_ms: f64,
+    applied_hidden: &mut HashMap<CGWindowID, bool>,
+    applied_size: &mut HashMap<CGWindowID, CGSize>,
 ) -> MoveOutcome {
     let t0 = Instant::now();
     let target = req.target;
+    let target_size = CGSize {
+        width: target.size.width.round().max(1.0),
+        height: target.size.height.round().max(1.0),
+    };
+    let need_alpha =
+        req.off_screen_changed || applied_hidden.get(&req.wid).copied() != Some(req.off_screen);
+    let need_size = !req.off_screen
+        && (req.size_changed
+            || applied_size
+                .get(&req.wid)
+                .is_none_or(|&prev| !sizes_close(prev, target_size)));
 
-    if !req.frame_changed {
+    if !req.frame_changed && !need_alpha && !need_size {
         return MoveOutcome {
             used_ax: false,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         };
     }
 
-    // Position-only moves go straight through the Dock plug-in when it's loaded: no round trip
-    // into the app, and no clamping to the screen.
-    if !req.size_changed
-        && direct.move_window(
-            req.wid,
-            target.origin.x.round() as i32,
-            target.origin.y.round() as i32,
-        )
-    {
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        tracing::debug!(
-            "direct move pid={pid} wid={} total={elapsed_ms:.2}ms anim={}",
-            req.wid,
-            req.is_animating
-        );
-        return MoveOutcome {
-            used_ax: false,
-            elapsed_ms,
-        };
+    // Hiding a window: fade to alpha 0.0 *first*, then park its backing frame in the 1 px
+    // bottom-right corner — zero flash, zero Slack edge sliver, zero AppKit snap-back.
+    if req.off_screen {
+        if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 0.0) {
+            applied_hidden.insert(req.wid, true);
+        }
+        if req.frame_changed
+            && direct.move_window(
+                req.wid,
+                target.origin.x.round() as i32,
+                target.origin.y.round() as i32,
+            )
+        {
+            return MoveOutcome {
+                used_ax: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+        if !req.frame_changed {
+            return MoveOutcome {
+                used_ax: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+    }
+
+    // Visible position-only move: skip Accessibility completely, then restore alpha = 1.0 if
+    // the window was previously hidden (or alpha wasn't confirmed yet).
+    if !need_size && direct.is_active() {
+        let mut ok = true;
+        if req.frame_changed {
+            ok = direct.move_window(
+                req.wid,
+                target.origin.x.round() as i32,
+                target.origin.y.round() as i32,
+            );
+        }
+        if ok {
+            if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 1.0) {
+                applied_hidden.insert(req.wid, false);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            tracing::debug!(
+                "direct move pid={pid} wid={} total={elapsed_ms:.2}ms anim={} off_screen={}",
+                req.wid,
+                req.is_animating,
+                req.off_screen
+            );
+            return MoveOutcome {
+                used_ax: false,
+                elapsed_ms,
+            };
+        }
     }
 
     // Electron / Chromium / Firefox animate AX resizes slowly when AXEnhancedUserInterface is on.
     // Only read/toggle it for resizes; skipping it on position-only moves removes 1–3 synchronous
     // AX round trips per window per animation frame.
-    let (had_enhanced_ui, eui_disable_ms) = if req.size_changed {
+    let (had_enhanced_ui, eui_disable_ms) = if need_size {
         let t_eui = Instant::now();
         let had = app_el.bool("AXEnhancedUserInterface").unwrap_or(false);
         if had {
@@ -774,29 +891,49 @@ fn apply_move(
         x: target.origin.x.round(),
         y: target.origin.y.round(),
     };
-    let size = CGSize {
-        width: target.size.width.round().max(1.0),
-        height: target.size.height.round().max(1.0),
+
+    // Move AppKit synchronously to a safe origin inside `visible_rect` before calling `AXSize`
+    // so windows waking from the 1 px corner or sliding in across a screen edge aren't clamped
+    // by AppKit/Electron/Firefox against their stale position or the display boundary.
+    let ax_pos = if need_size && direct.is_active() {
+        safe_ax_resize_origin(pos, target_size, req.visible_rect)
+    } else {
+        pos
     };
 
     let mut size_ms = 0.0;
-    if req.size_changed {
+    let mut size_ok = !need_size;
+    if need_size {
         let t_sz = Instant::now();
-        req.element.set_size(size);
+        req.element.set_position(ax_pos);
+        let err = req.element.set_size(target_size);
+        size_ok = err == kAXErrorSuccess;
         size_ms += t_sz.elapsed().as_secs_f64() * 1000.0;
     }
 
     let t_pos = Instant::now();
-    if !direct.move_window(req.wid, pos.x as i32, pos.y as i32) {
+    let direct_used = direct.move_window(req.wid, pos.x as i32, pos.y as i32);
+    if !direct_used {
         req.element.set_position(pos);
     }
     let pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
 
-    if req.size_changed {
-        // Second set_size pass handles macOS clamping size to the previous display before move.
+    if need_size && !direct_used {
+        // AX-only fallback: second set_size pass handles macOS clamping size to the previous
+        // display before move.
         let t_sz2 = Instant::now();
-        req.element.set_size(size);
+        let err2 = req.element.set_size(target_size);
+        size_ok = size_ok || err2 == kAXErrorSuccess;
         size_ms += t_sz2.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    if need_size && size_ok {
+        applied_size.insert(req.wid, target_size);
+    }
+
+    if !req.off_screen && need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 1.0)
+    {
+        applied_hidden.insert(req.wid, false);
     }
 
     let mut eui_ms = eui_disable_ms;
@@ -808,12 +945,13 @@ fn apply_move(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     tracing::debug!(
-        "ax move pid={pid} wid={} prio={:?} anim={} size_changed={} total={elapsed_ms:.2}ms \
+        "ax move pid={pid} wid={} prio={:?} anim={} size_changed={} need_size={} total={elapsed_ms:.2}ms \
          pos={pos_ms:.2}ms size={size_ms:.2}ms eui={eui_ms:.2}ms ema={ema_ax_ms:.2}ms",
         req.wid,
         req.priority,
         req.is_animating,
-        req.size_changed
+        req.size_changed,
+        need_size
     );
 
     MoveOutcome {
@@ -845,49 +983,53 @@ mod tests {
     }
 
     #[test]
-    fn direct_moves_park_fully_off_screen_in_the_slide_direction() {
+    fn direct_moves_park_hidden_in_corner_and_place_visible_exactly() {
         let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
         let mut c = ctx(out, false, HideCorner::Below);
         c.direct_moves = true;
         c.at_rest = true;
 
-        // Another workspace below / above: straight down / up at its own x, fully hidden.
-        let (r, off) = placement_target_rect(CGRect::new(100.0, 950.0, 400.0, 800.0), false, c);
-        assert!(off);
-        assert_eq!(
-            (r.origin.x, r.origin.y),
-            (100.0, 900.0 + DIRECT_PARK_MARGIN)
-        );
-        let (r, off) = placement_target_rect(CGRect::new(100.0, -850.0, 400.0, 800.0), false, c);
-        assert!(off);
-        assert_eq!(r.origin.x, 100.0);
-        assert!(r.origin.y + r.size.height < 0.0);
+        // Hidden windows (other workspaces or scrolled-away columns) park at the 1 px corner
+        // (where AppKit never snaps them back); alpha=0 hides them completely.
+        for rect in [
+            CGRect::new(100.0, 950.0, 400.0, 800.0),
+            CGRect::new(100.0, -850.0, 400.0, 800.0),
+            CGRect::new(-500.0, 40.0, 400.0, 800.0),
+            CGRect::new(1600.0, 40.0, 400.0, 800.0),
+        ] {
+            let (r, off) = placement_target_rect(rect, false, c);
+            assert!(off);
+            assert_eq!((r.origin.x, r.origin.y), (1439.0, 899.0));
+        }
 
-        // Scrolled-away columns on the shown workspace: to the side at their own y.
-        c.on_active_ws = true;
-        let (r, _) = placement_target_rect(CGRect::new(-500.0, 40.0, 400.0, 800.0), false, c);
-        assert_eq!(
-            (r.origin.x, r.origin.y),
-            (-400.0 - DIRECT_PARK_MARGIN, 40.0)
-        );
-        let (r, _) = placement_target_rect(CGRect::new(1600.0, 40.0, 400.0, 800.0), false, c);
-        assert_eq!(
-            (r.origin.x, r.origin.y),
-            (1440.0 + DIRECT_PARK_MARGIN, 40.0)
-        );
+        // Visible windows go to their exact layout X and clamp Y only at vis_top (38).
+        let (r, off) = placement_target_rect(CGRect::new(100.0, 54.0, 400.0, 800.0), true, c);
+        assert!(!off);
+        assert_eq!((r.origin.x, r.origin.y), (100.0, 54.0));
 
-        // Visible windows aren't clamped: one sliding past the menu bar keeps its y.
         let (r, off) = placement_target_rect(CGRect::new(100.0, -300.0, 400.0, 800.0), true, c);
         assert!(!off);
-        assert_eq!(r.origin.y, -300.0);
+        assert_eq!((r.origin.x, r.origin.y), (100.0, 38.0));
+
         let (_, off) = placement_target_rect(CGRect::new(100.0, -900.0, 400.0, 800.0), true, c);
         assert!(off);
     }
 
-    /// Records direct moves; succeeds only while `active`.
+    /// Records direct moves and opacity changes; succeeds only while `active`.
     struct FakeDirect {
         active: bool,
         moves: Mutex<Vec<(CGWindowID, i32, i32)>>,
+        opacities: Mutex<Vec<(CGWindowID, f32)>>,
+    }
+
+    impl FakeDirect {
+        fn new(active: bool) -> Self {
+            Self {
+                active,
+                moves: Mutex::new(Vec::new()),
+                opacities: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl DirectMoves for FakeDirect {
@@ -901,20 +1043,207 @@ mod tests {
             }
             self.active
         }
+
+        fn can_set_opacity(&self) -> bool {
+            self.active
+        }
+
+        fn set_opacity(&self, wid: CGWindowID, opacity: f32) -> bool {
+            if self.active {
+                self.opacities.lock().unwrap().push((wid, opacity));
+            }
+            self.active
+        }
     }
 
     #[test]
     fn position_only_moves_use_direct_moves_and_skip_accessibility() {
-        let direct = FakeDirect {
-            active: true,
-            moves: Mutex::new(Vec::new()),
-        };
+        let direct = FakeDirect::new(true);
+        let mut applied_hidden = HashMap::new();
+        let mut applied_size = HashMap::from([(
+            7,
+            CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        )]);
         let mut req = dummy_req(7, MovePriority::Visible, false, false, 1);
         req.target = CGRect::new(-1767.4, 54.6, 800.0, 600.0);
         let app = AxElement::system_wide();
-        let outcome = apply_move(1, &app, &direct, &req, 0.0);
+        let outcome = apply_move(
+            1,
+            &app,
+            &direct,
+            &req,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
         assert!(!outcome.used_ax);
         assert_eq!(*direct.moves.lock().unwrap(), vec![(7, -1767, 55)]);
+    }
+
+    #[test]
+    fn off_screen_moves_use_direct_moves_even_when_size_changed() {
+        let direct = FakeDirect::new(true);
+        let mut applied_hidden = HashMap::new();
+        let mut applied_size = HashMap::new();
+        let mut req = dummy_req(9, MovePriority::Hidden, false, false, 1);
+        req.size_changed = true;
+        req.off_screen = true;
+        req.target = CGRect::new(16.0, -1299.0, 1768.0, 1099.0);
+        let app = AxElement::system_wide();
+        let outcome = apply_move(
+            1,
+            &app,
+            &direct,
+            &req,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
+        assert!(!outcome.used_ax);
+        assert!(!applied_size.contains_key(&9));
+        assert_eq!(*direct.moves.lock().unwrap(), vec![(9, 16, -1299)]);
+        assert_eq!(*direct.opacities.lock().unwrap(), vec![(9, 0.0)]);
+    }
+
+    #[test]
+    fn window_discovered_off_screen_still_resizes_when_it_becomes_visible() {
+        let direct = FakeDirect::new(true);
+        let mut applied_hidden = HashMap::new();
+        let mut applied_size = HashMap::new();
+        let app = AxElement::system_wide();
+
+        // First move: parked off-screen with desired size 876x1099 -> direct move only, no AX resize.
+        let mut hide = dummy_req(12, MovePriority::Hidden, false, false, 1);
+        hide.size_changed = true;
+        hide.off_screen = true;
+        hide.off_screen_changed = true;
+        hide.target = CGRect::new(1799.0, 1168.0, 876.0, 1099.0);
+        let out_hide = apply_move(
+            1,
+            &app,
+            &direct,
+            &hide,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
+        assert!(!out_hide.used_ax);
+        assert!(!applied_size.contains_key(&12));
+
+        // Later scroll brings window 12 on-screen with the same target size (even if `size_changed`
+        // were false): `applied_size` never recorded 876x1099, so it MUST run the AX resize path.
+        let mut show = dummy_req(12, MovePriority::Visible, true, true, 2);
+        show.size_changed = false;
+        show.off_screen = false;
+        show.off_screen_changed = true;
+        show.target = CGRect::new(16.0, 54.0, 876.0, 1099.0);
+        let out_show = apply_move(
+            1,
+            &app,
+            &direct,
+            &show,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
+        assert!(out_show.used_ax);
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(12, 0.0), (12, 1.0)]
+        );
+    }
+
+    #[test]
+    fn safe_ax_resize_origin_clamps_partially_off_screen_windows_inside_visible_rect() {
+        let vis = CGRect::new(0.0, 38.0, 1800.0, 1131.0);
+        let full = CGSize {
+            width: 1768.0,
+            height: 1099.0,
+        };
+        // Window entering from the right edge at x=1750 gets a safe origin (32, 54) so AXSize
+        // isn't clamped by AppKit against the right display boundary.
+        let p = safe_ax_resize_origin(CGPoint { x: 1750.0, y: 54.0 }, full, Some(vis));
+        assert_eq!((p.x, p.y), (32.0, 54.0));
+
+        // Window already inside bounds keeps its exact origin.
+        let p_in = safe_ax_resize_origin(CGPoint { x: 16.0, y: 54.0 }, full, Some(vis));
+        assert_eq!((p_in.x, p_in.y), (16.0, 54.0));
+
+        // Window entering from the left edge at x=-400 clamps to vis.origin.x (0).
+        let p_left = safe_ax_resize_origin(
+            CGPoint { x: -400.0, y: 54.0 },
+            CGSize {
+                width: 876.0,
+                height: 1099.0,
+            },
+            Some(vis),
+        );
+        assert_eq!((p_left.x, p_left.y), (0.0, 54.0));
+    }
+
+    #[test]
+    fn visibility_transition_always_restores_opacity_even_if_flag_was_coalesced() {
+        let direct = FakeDirect::new(true);
+        let mut applied_hidden = HashMap::new();
+        let mut applied_size = HashMap::from([(
+            5,
+            CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        )]);
+        let app = AxElement::system_wide();
+
+        // Hide window 5.
+        let mut hide = dummy_req(5, MovePriority::Hidden, false, false, 1);
+        hide.off_screen = true;
+        hide.off_screen_changed = true;
+        hide.target = CGRect::new(1799.0, 1168.0, 800.0, 600.0);
+        apply_move(
+            1,
+            &app,
+            &direct,
+            &hide,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
+
+        // Next applied move is visible with `off_screen_changed = false` (as if frame 1 was
+        // overwritten by frame 2 during a 120 fps scroll): opacity 1.0 MUST still be restored.
+        let mut show = dummy_req(5, MovePriority::Visible, true, false, 2);
+        show.off_screen = false;
+        show.off_screen_changed = false;
+        show.target = CGRect::new(16.0, 54.0, 800.0, 600.0);
+        apply_move(
+            1,
+            &app,
+            &direct,
+            &show,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
+
+        // Steady visible frame sends no redundant opacity call.
+        let mut steady = dummy_req(5, MovePriority::Visible, true, false, 3);
+        steady.off_screen = false;
+        steady.off_screen_changed = false;
+        steady.target = CGRect::new(20.0, 54.0, 800.0, 600.0);
+        apply_move(
+            1,
+            &app,
+            &direct,
+            &steady,
+            0.0,
+            &mut applied_hidden,
+            &mut applied_size,
+        );
+
+        assert_eq!(*direct.opacities.lock().unwrap(), vec![(5, 0.0), (5, 1.0)]);
     }
 
     #[test]
@@ -1030,8 +1359,10 @@ mod tests {
             wid,
             element: AxElement::system_wide(),
             target: CGRect::new(0.0, 0.0, 800.0, 600.0),
+            visible_rect: None,
             frame_changed: true,
             size_changed: false,
+            off_screen_changed: false,
             priority,
             is_animating,
             off_screen: priority == MovePriority::Hidden,
@@ -1131,6 +1462,7 @@ mod tests {
                 priority: MovePriority::FocusedVisible,
                 is_animating: false,
                 off_screen: false,
+                visible_rect: None,
             },
         );
         assert!(mover.workers.is_empty());

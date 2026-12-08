@@ -14,6 +14,7 @@
 //! didn't start.
 
 use std::ffi::CString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,6 +23,7 @@ use anyhow::{Context, Result};
 use objc2::MainThreadMarker;
 
 use crate::platform::displays::{self, Display};
+use crate::platform::dock_plugin::{DirectMoves, DockPlugin};
 use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGSize};
 use crate::platform::windows;
 
@@ -132,7 +134,10 @@ pub fn run(after_exit: Option<u32>, restart: Option<PathBuf>) -> Result<()> {
     }
     let mtm = MainThreadMarker::new().context("rescue must run on the main thread")?;
     let moved = restore_windows(mtm);
-    println!("makiwm: moved {moved} window(s) back on screen.");
+    let _ = writeln!(
+        std::io::stdout(),
+        "makiwm: moved {moved} window(s) back on screen."
+    );
     if let (true, Some(bundle)) = (crashed, restart) {
         restart_after_crash(&bundle);
     }
@@ -207,7 +212,8 @@ fn process_alive(pid: pid_t) -> bool {
     res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Moves every mostly off-screen window onto the main display. Returns how many moved.
+/// Moves every mostly off-screen window onto the main display and restores opacity/transform on
+/// all windows if the Dock plug-in is loaded. Returns how many moved.
 pub fn restore_windows(mtm: MainThreadMarker) -> usize {
     let displays = displays::displays(mtm);
     let Some(main) = displays.iter().find(|d| d.is_main).or(displays.first()) else {
@@ -216,10 +222,16 @@ pub fn restore_windows(mtm: MainThreadMarker) -> usize {
     let screens: Vec<CGRect> = displays.iter().map(|d: &Display| d.frame).collect();
     let safe = main.visible_frame;
 
+    let plugin = DockPlugin::new(true);
+    let _ = plugin.probe();
+
     let mut moved = 0;
     for w in windows::enumerate_all_windows() {
         if w.is_minimized || w.is_native_fullscreen {
             continue;
+        }
+        if plugin.can_set_opacity() {
+            plugin.set_opacity(w.wid, 1.0);
         }
         let Some(target) = rescue_target(w.frame, &screens, safe, moved) else {
             continue;

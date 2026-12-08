@@ -29,11 +29,12 @@ pub enum WorkspaceSwitchMode {
 }
 
 impl WorkspaceSwitchMode {
-    /// Whether switches should be animated, given whether makiwm can move windows without
-    /// Accessibility (it can't yet: always `false` today).
-    pub fn animated(self, direct_moves: bool) -> bool {
+    /// Whether switches should be animated. Even with direct Dock moves, macOS AppKit/Electron
+    /// snaps windows moving above the menu bar back down to `y = vis_top`, so `Auto` defaults to
+    /// instant (`false`) for reliable, flicker-free workspace switches.
+    pub fn animated(self, _direct_moves: bool) -> bool {
         match self {
-            Self::Auto => direct_moves,
+            Self::Auto => false,
             Self::Animated => true,
             Self::Instant => false,
         }
@@ -169,7 +170,7 @@ mod tests {
     #[test]
     fn workspace_switch_mode() {
         assert!(!WorkspaceSwitchMode::Auto.animated(false));
-        assert!(WorkspaceSwitchMode::Auto.animated(true));
+        assert!(!WorkspaceSwitchMode::Auto.animated(true));
         assert!(WorkspaceSwitchMode::Animated.animated(false));
         assert!(!WorkspaceSwitchMode::Instant.animated(true));
     }

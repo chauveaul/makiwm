@@ -35,6 +35,27 @@ pub trait DirectMoves: Send + Sync {
     /// Moves window `wid`'s top-left corner to `(x, y)`, fully off screen if asked. Returns
     /// `false` when it wasn't done, so the caller falls back to Accessibility.
     fn move_window(&self, wid: CGWindowID, x: i32, y: i32) -> bool;
+
+    /// Whether the loaded plug-in can move windows between macOS Spaces (MAKI-69).
+    fn can_move_to_space(&self) -> bool {
+        false
+    }
+
+    /// Moves window `wid` to managed desktop Space `space_id`. Returns `false` if unavailable or
+    /// the plug-in rejected the request.
+    fn move_window_to_space(&self, _wid: CGWindowID, _space: u64) -> bool {
+        false
+    }
+
+    /// Whether the loaded plug-in can change window opacity (`SLSSetWindowAlpha`).
+    fn can_set_opacity(&self) -> bool {
+        false
+    }
+
+    /// Sets window `wid`'s opacity (`0.0..=1.0`). Returns `false` if unavailable or rejected.
+    fn set_opacity(&self, _wid: CGWindowID, _opacity: f32) -> bool {
+        false
+    }
 }
 
 /// No direct moves: Accessibility only.
@@ -108,6 +129,8 @@ pub struct DockPlugin {
     path: PathBuf,
     enabled: AtomicBool,
     active: AtomicBool,
+    can_move_to_space: AtomicBool,
+    can_set_opacity: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -126,6 +149,8 @@ impl DockPlugin {
             path,
             enabled: AtomicBool::new(enabled),
             active: AtomicBool::new(false),
+            can_move_to_space: AtomicBool::new(false),
+            can_set_opacity: AtomicBool::new(false),
             state: Mutex::new(State {
                 conn: None,
                 info: None,
@@ -254,6 +279,14 @@ impl DockPlugin {
             state.conn = Some(conn);
             state.info = Some(info);
         }
+        self.can_move_to_space.store(
+            info.capabilities.contains(Capabilities::MOVE_TO_SPACE),
+            Ordering::Relaxed,
+        );
+        self.can_set_opacity.store(
+            info.capabilities.contains(Capabilities::OPACITY),
+            Ordering::Relaxed,
+        );
         self.active.store(true, Ordering::Relaxed);
         Ok(info)
     }
@@ -277,6 +310,8 @@ impl DockPlugin {
 
     fn disconnect(&self, why: &str) {
         let was_active = self.active.swap(false, Ordering::Relaxed);
+        self.can_move_to_space.store(false, Ordering::Relaxed);
+        self.can_set_opacity.store(false, Ordering::Relaxed);
         if let Ok(mut state) = self.state.lock() {
             state.conn = None;
             state.info = None;
@@ -295,6 +330,34 @@ impl DirectMoves for DockPlugin {
     fn move_window(&self, wid: CGWindowID, x: i32, y: i32) -> bool {
         matches!(
             self.request(&Request::MoveWindow { wid, x, y }),
+            Some(Response::Ok)
+        )
+    }
+
+    fn can_move_to_space(&self) -> bool {
+        self.is_active() && self.can_move_to_space.load(Ordering::Relaxed)
+    }
+
+    fn move_window_to_space(&self, wid: CGWindowID, space: u64) -> bool {
+        if !self.can_move_to_space() {
+            return false;
+        }
+        matches!(
+            self.request(&Request::MoveWindowToSpace { wid, space }),
+            Some(Response::Ok)
+        )
+    }
+
+    fn can_set_opacity(&self) -> bool {
+        self.is_active() && self.can_set_opacity.load(Ordering::Relaxed)
+    }
+
+    fn set_opacity(&self, wid: CGWindowID, opacity: f32) -> bool {
+        if !self.can_set_opacity() {
+            return false;
+        }
+        matches!(
+            self.request(&Request::SetOpacity { wid, opacity }),
             Some(Response::Ok)
         )
     }
@@ -517,6 +580,40 @@ mod tests {
         plugin.request_immediate_probe();
         assert!(!plugin.reprobe_if_due());
         assert!(!plugin.is_active());
+    }
+
+    #[test]
+    fn move_window_to_space_requires_capability_and_sends_request() {
+        let (dir, server) = fake_plugin(
+            Response::Handshake {
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: Capabilities::MOVE.union(Capabilities::MOVE_TO_SPACE),
+            },
+            |_| Response::Ok,
+        );
+        let plugin = DockPlugin::with_socket(dir.path().join("dock.sock"), true);
+        plugin.probe().unwrap();
+        assert!(plugin.can_move_to_space());
+        assert!(plugin.move_window_to_space(121, 7));
+        plugin.set_enabled(false);
+        assert!(!plugin.can_move_to_space());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                Request::Handshake {
+                    protocol_version: PROTOCOL_VERSION
+                },
+                Request::MoveWindowToSpace { wid: 121, space: 7 },
+            ]
+        );
+
+        let (dir, server) = fake_plugin(good_handshake(), |_| Response::Ok);
+        let plugin = DockPlugin::with_socket(dir.path().join("dock.sock"), true);
+        plugin.probe().unwrap();
+        assert!(!plugin.can_move_to_space());
+        assert!(!plugin.move_window_to_space(121, 7));
+        plugin.set_enabled(false);
+        server.join().unwrap();
     }
 
     /// A temporary folder removed on drop (no extra dependency).

@@ -153,8 +153,9 @@ const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Timeout of the single call that checks whether an app answers again before retrying it,
-/// so a still-hung app costs the main thread at most this long per retry.
-const PROBE_TIMEOUT: f32 = 0.1;
+/// so a still-hung app costs the main thread at most this long per retry (well below the 100 ms
+/// slow-handler threshold).
+const PROBE_TIMEOUT: f32 = 0.04;
 
 /// Enumerates manageable windows for a single application PID. `None` if the app didn't
 /// answer in time (busy, hung or napping), so its windows are unknown rather than absent.
@@ -265,11 +266,16 @@ pub fn window_bounds(wid: CGWindowID) -> Option<CGRect> {
 }
 
 /// A window of a regular app that sits on another macOS Space (desktop): no display shows it,
-/// and makiwm can't place it.
+/// and makiwm can't place it without moving it onto the shown desktop first.
 #[derive(Debug, Clone)]
 pub struct OtherSpaceWindow {
     pub wid: CGWindowID,
+    pub pid: pid_t,
     pub app_name: String,
+    /// True when the window sits on another regular user desktop (Space type 0), as opposed to a
+    /// native macOS full-screen Space. Only user-desktop windows are pulled onto the current
+    /// desktop when the Dock plug-in supports `MoveWindowToSpace` (MAKI-69).
+    pub on_user_desktop: bool,
 }
 
 /// Finds normal-level windows of regular, visible apps whose Spaces are all ones no display
@@ -284,6 +290,7 @@ pub fn windows_on_other_spaces() -> Vec<OtherSpaceWindow> {
     let Some(current) = current_spaces() else {
         return Vec::new();
     };
+    let user_desktops = user_desktop_space_ids();
     let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID) };
     if raw.is_null() {
         return Vec::new();
@@ -326,9 +333,11 @@ pub fn windows_on_other_spaces() -> Vec<OtherSpaceWindow> {
         if !big_enough {
             continue;
         }
-        if !is_on_other_space(&window_spaces(wid), &current) {
+        let spaces = window_spaces(wid);
+        if !is_on_other_space(&spaces, &current) {
             continue;
         }
+        let on_user_desktop = spaces.iter().any(|s| user_desktops.contains(s));
         let app_name = apps.entry(pid).or_insert_with(|| {
             let app = running_app_for_pid(pid)?;
             (app.activationPolicy() == NSApplicationActivationPolicy::Regular && !app.isHidden())
@@ -341,7 +350,9 @@ pub fn windows_on_other_spaces() -> Vec<OtherSpaceWindow> {
         if let Some(app_name) = app_name {
             out.push(OtherSpaceWindow {
                 wid,
+                pid,
                 app_name: app_name.clone(),
+                on_user_desktop,
             });
         }
     }
@@ -456,6 +467,88 @@ pub fn notify_multiple_desktops_once(count: usize) {
     let _ = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .spawn();
+}
+
+/// Managed Space ID of the currently shown regular desktop (type 0) on the primary display.
+/// Returns `None` if SkyLight isn't available or the shown Space is a full-screen app.
+pub fn active_desktop_space_id() -> Option<u64> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let sl = skylight();
+    let (conn, copy) = (sl.main_connection_id?, sl.copy_managed_display_spaces?);
+    let raw = unsafe { copy(conn()) };
+    if raw.is_null() {
+        return None;
+    }
+    let displays: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let current_key = CFString::from_static_string("Current Space");
+    let id_key = CFString::from_static_string("ManagedSpaceID");
+    let type_key = CFString::from_static_string("type");
+    displays.iter().find_map(|d| {
+        let cur = d.find(&current_key)?.downcast::<CFDictionary>()?;
+        let cur: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(cur.as_concrete_TypeRef()) };
+        if cur.find(&type_key)?.downcast::<CFNumber>()?.to_i64() != Some(0) {
+            return None;
+        }
+        cur.find(&id_key)?
+            .downcast::<CFNumber>()?
+            .to_i64()
+            .map(|id| id as u64)
+    })
+}
+
+/// All regular user desktop Space IDs (type 0) across all displays, excluding native full-screen
+/// Spaces (type 4).
+fn user_desktop_space_ids() -> HashSet<u64> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let sl = skylight();
+    let (Some(conn), Some(copy)) = (sl.main_connection_id, sl.copy_managed_display_spaces) else {
+        return HashSet::new();
+    };
+    let raw = unsafe { copy(conn()) };
+    if raw.is_null() {
+        return HashSet::new();
+    }
+    let displays: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let spaces_key = CFString::from_static_string("Spaces");
+    let id_key = CFString::from_static_string("ManagedSpaceID");
+    let type_key = CFString::from_static_string("type");
+    let mut ids = HashSet::new();
+    for d in displays.iter() {
+        let Some(spaces) = d.find(&spaces_key).and_then(|s| s.downcast::<CFArray>()) else {
+            continue;
+        };
+        let spaces: CFArray<CFDictionary<CFString, CFType>> =
+            unsafe { CFArray::wrap_under_get_rule(spaces.as_concrete_TypeRef()) };
+        for s in spaces.iter() {
+            let is_user_desktop = s
+                .find(&type_key)
+                .and_then(|t| t.downcast::<CFNumber>())
+                .and_then(|t| t.to_i64())
+                == Some(0);
+            if !is_user_desktop {
+                continue;
+            }
+            if let Some(id) = s
+                .find(&id_key)
+                .and_then(|n| n.downcast::<CFNumber>())
+                .and_then(|n| n.to_i64())
+            {
+                ids.insert(id as u64);
+            }
+        }
+    }
+    ids
 }
 
 /// The Spaces the displays currently show.
@@ -946,11 +1039,14 @@ impl WindowWatcher {
     /// so their windows can be adopted.
     pub fn retry_unresponsive(&mut self) -> Vec<pid_t> {
         let now = Instant::now();
+        // Probe at most one unresponsive app per tick so several hung apps never stack up on
+        // the main thread.
         let due: Vec<pid_t> = self
             .unresponsive
             .iter()
             .filter(|(_, &(at, _))| at <= now)
             .map(|(&pid, _)| pid)
+            .take(1)
             .collect();
         let mut ready = Vec::new();
         for pid in due {

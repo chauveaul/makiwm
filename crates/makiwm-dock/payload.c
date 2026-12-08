@@ -33,9 +33,13 @@
 #define MAX_CLIENTS 8
 #define FRAME_BUF_SIZE (4 + MAX_BODY_LEN)
 #define CAP_MOVE (1u << 0)
+#define CAP_MOVE_TO_SPACE (1u << 1)
+#define CAP_OPACITY (1u << 2)
 
 #define OP_HANDSHAKE 0x01
 #define OP_MOVE_WINDOW 0x10
+#define OP_MOVE_WINDOW_TO_SPACE 0x11
+#define OP_SET_OPACITY 0x12
 
 // RESP_* names (not R_*) avoid clashing with the POSIX R_OK macro from <unistd.h>.
 #define RESP_HANDSHAKE 0x81
@@ -53,25 +57,90 @@ typedef struct {
     double y;
 } mk_point;
 
+typedef struct {
+    double a, b, c, d, tx, ty;
+} mk_affine;
+
 #ifndef MAKIWM_DOCK_STANDALONE
+#include <CoreFoundation/CoreFoundation.h>
+#include <math.h>
+
 extern int SLSMainConnectionID(void);
 extern int SLSMoveWindow(int cid, uint32_t wid, mk_point *point);
 extern int SLSMoveWindowWithGroup(int cid, uint32_t wid, mk_point *point);
+extern void SLSMoveWindowsToManagedSpace(int cid, CFArrayRef window_list, uint64_t sid);
+extern int SLSSetWindowAlpha(int cid, uint32_t wid, float alpha);
+extern int SLSGetWindowTransform(int cid, uint32_t wid, mk_affine *out);
+extern int SLSSetWindowTransform(int cid, uint32_t wid, mk_affine transform);
 
 // Moves another app's window with no on-screen/menu-bar clamping, using the Dock's connection.
+// Also ensures WindowServer's transform stays in sync with (-x, -y) in case a prior transform
+// left the visual surface detached from the window's bounds.
 static int move_window(uint32_t wid, int32_t x, int32_t y) {
     mk_point p = {(double)x, (double)y};
     int cid = SLSMainConnectionID();
-    if (SLSMoveWindowWithGroup(cid, wid, &p) == 0) {
-        return 1;
+    int ok = (SLSMoveWindowWithGroup(cid, wid, &p) == 0) || (SLSMoveWindow(cid, wid, &p) == 0);
+    if (ok) {
+        mk_affine cur;
+        if (SLSGetWindowTransform(cid, wid, &cur) == 0) {
+            double want_tx = -(double)x;
+            double want_ty = -(double)y;
+            if (cur.a != 1.0 || cur.b != 0.0 || cur.c != 0.0 || cur.d != 1.0 ||
+                fabs(cur.tx - want_tx) > 1.0 || fabs(cur.ty - want_ty) > 1.0) {
+                mk_affine fix = {1.0, 0.0, 0.0, 1.0, want_tx, want_ty};
+                SLSSetWindowTransform(cid, wid, fix);
+            }
+        }
     }
-    return SLSMoveWindow(cid, wid, &p) == 0;
+    return ok;
+}
+
+// Moves another app's window to the target managed desktop Space using the Dock's connection.
+static int move_window_to_space(uint32_t wid, uint64_t space_id) {
+    if (wid == 0 || space_id == 0) {
+        return 0;
+    }
+    int32_t wid_i32 = (int32_t)wid;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &wid_i32);
+    if (!num) {
+        return 0;
+    }
+    const void *values[1] = {num};
+    CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, values, 1, &kCFTypeArrayCallBacks);
+    if (!arr) {
+        CFRelease(num);
+        return 0;
+    }
+    SLSMoveWindowsToManagedSpace(SLSMainConnectionID(), arr, space_id);
+    CFRelease(arr);
+    CFRelease(num);
+    return 1;
+}
+
+// Sets another app's window alpha (0.0 = invisible, 1.0 = opaque) via the Dock's connection.
+static int set_opacity(uint32_t wid, float opacity) {
+    if (wid == 0) {
+        return 0;
+    }
+    return SLSSetWindowAlpha(SLSMainConnectionID(), wid, opacity) == 0;
 }
 #else
-// Self-test build: record the move instead of calling SkyLight.
+// Self-test build: record the calls instead of calling SkyLight.
 #include <stdio.h>
 static int move_window(uint32_t wid, int32_t x, int32_t y) {
     printf("STUB move wid=%u x=%d y=%d\n", wid, x, y);
+    fflush(stdout);
+    return 1;
+}
+
+static int move_window_to_space(uint32_t wid, uint64_t space_id) {
+    printf("STUB move_to_space wid=%u space=%llu\n", wid, (unsigned long long)space_id);
+    fflush(stdout);
+    return 1;
+}
+
+static int set_opacity(uint32_t wid, float opacity) {
+    printf("STUB opacity wid=%u alpha=%.3f\n", wid, opacity);
     fflush(stdout);
     return 1;
 }
@@ -82,6 +151,15 @@ static uint32_t rd_u32(const uint8_t *b) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 static int32_t rd_i32(const uint8_t *b) { return (int32_t)rd_u32(b); }
+static uint64_t rd_u64(const uint8_t *b) {
+    return (uint64_t)rd_u32(b) | ((uint64_t)rd_u32(b + 4) << 32);
+}
+static float rd_f32(const uint8_t *b) {
+    uint32_t bits = rd_u32(b);
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
 static void wr_u16(uint8_t *b, uint16_t v) {
     b[0] = (uint8_t)v;
@@ -135,7 +213,7 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
         case OP_HANDSHAKE:
             resp[0] = RESP_HANDSHAKE;
             wr_u16(resp + 1, PROTOCOL_VERSION);
-            wr_u32(resp + 3, CAP_MOVE);
+            wr_u32(resp + 3, CAP_MOVE | CAP_MOVE_TO_SPACE | CAP_OPACITY);
             return write_frame(fd, resp, 7);
         case OP_MOVE_WINDOW:
             // opcode + u32 wid + i32 x + i32 y = 13 bytes
@@ -156,8 +234,49 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
                 }
                 return write_frame(fd, resp, 1);
             }
+        case OP_MOVE_WINDOW_TO_SPACE:
+            // opcode + u32 wid + u64 space = 13 bytes
+            if (len != 13) {
+                resp[0] = RESP_ERROR;
+                resp[1] = ERR_BAD_REQUEST;
+                return write_frame(fd, resp, 2);
+            }
+            {
+                uint32_t wid = rd_u32(body + 1);
+                uint64_t space = rd_u64(body + 5);
+                resp[0] = RESP_OK;
+                if (!move_window_to_space(wid, space)) {
+                    resp[0] = RESP_ERROR;
+                    resp[1] = ERR_FAILED;
+                    return write_frame(fd, resp, 2);
+                }
+                return write_frame(fd, resp, 1);
+            }
+        case OP_SET_OPACITY:
+            // opcode + u32 wid + f32 opacity = 9 bytes
+            if (len != 9) {
+                resp[0] = RESP_ERROR;
+                resp[1] = ERR_BAD_REQUEST;
+                return write_frame(fd, resp, 2);
+            }
+            {
+                uint32_t wid = rd_u32(body + 1);
+                float opacity = rd_f32(body + 5);
+                if (!(opacity >= 0.0f && opacity <= 1.0f)) {
+                    resp[0] = RESP_ERROR;
+                    resp[1] = ERR_BAD_REQUEST;
+                    return write_frame(fd, resp, 2);
+                }
+                resp[0] = RESP_OK;
+                if (!set_opacity(wid, opacity)) {
+                    resp[0] = RESP_ERROR;
+                    resp[1] = ERR_FAILED;
+                    return write_frame(fd, resp, 2);
+                }
+                return write_frame(fd, resp, 1);
+            }
         default:
-            // Everything else (move-to-space, opacity, shadow, order) is a later subtask.
+            // Shadow and order are later subtasks.
             resp[0] = RESP_ERROR;
             resp[1] = ERR_UNSUPPORTED;
             return write_frame(fd, resp, 2);

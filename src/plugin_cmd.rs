@@ -284,8 +284,10 @@ fn load(reqs: &Requirements, force: bool) -> Result<()> {
     // it isn't already validly signed (e.g. a fresh dev build): re-signing a dylib inside a
     // signed `makiwm.app` bundle would break the bundle's sealed signature and TCC permissions.
     let already_signed = Command::new("codesign")
-        .args(["--verify", "--quiet"])
+        .arg("--verify")
         .arg(&payload)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if !already_signed {

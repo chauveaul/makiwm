@@ -330,6 +330,12 @@ impl Overlays {
         self.tab_indicator.update(displays, &tabs, style);
     }
 
+    pub fn reassert_decorations_order(&self) {
+        if !self.overview.is_open() {
+            self.decorations.reassert_order();
+        }
+    }
+
     pub fn update_menubar(
         &mut self,
         workspaces: &[IpcWorkspace],

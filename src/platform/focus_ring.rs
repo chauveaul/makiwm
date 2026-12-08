@@ -367,9 +367,22 @@ impl DecorationsOverlay {
                 });
             }
 
-            if !dd.visible {
+            // Always re-assert front ordering when rings change (or when becoming visible) so
+            // macOS Space switches, fullscreen exits, popups, or Dock restarts can't leave the
+            // level-3 focus ring buried behind normal windows while `dd.visible` is still true.
+            if !dd.visible || rings_dirty || hint_dirty {
                 dd.window.show();
                 dd.visible = true;
+            }
+        }
+    }
+
+    /// Re-orders visible decoration overlays to the front of their window level without stealing
+    /// focus (e.g. after a Space change or app activation).
+    pub fn reassert_order(&self) {
+        for dd in self.displays.values() {
+            if dd.visible {
+                dd.window.show();
             }
         }
     }

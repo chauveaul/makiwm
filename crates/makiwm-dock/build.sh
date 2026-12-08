@@ -29,7 +29,7 @@ mkdir -p "$root/target/$profile"
 echo "building $out (arm64e)"
 clang -arch arm64e -dynamiclib -O2 -Wall -Wextra \
     -install_name @rpath/libmakiwm_dock.dylib \
-    -framework SkyLight -F /System/Library/PrivateFrameworks \
+    -framework CoreFoundation -framework SkyLight -F /System/Library/PrivateFrameworks \
     -o "$out" "$here/payload.c"
 # Ad-hoc sign so the Dock's library validation accepts it on a SIP-relaxed Mac.
 codesign -f -s - "$out" >/dev/null 2>&1 || true
