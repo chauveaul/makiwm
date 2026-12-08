@@ -1,13 +1,15 @@
 //! `makiwm plugin status|load|unload`: makiwm's own Dock plug-in (MAKI-65).
 //!
-//! The plug-in itself (the code loaded into `Dock.app`) isn't built yet; this command already
-//! checks the Mac's requirements and the connection, so `load` can slot in later without changing
-//! how it's used.
+//! `load` injects the payload dylib ([`makiwm-dock`](../../crates/makiwm-dock)) into `Dock.app` by
+//! attaching `lldb` as root and evaluating `dlopen`. That's much simpler and safer than a
+//! hand-written arm64e thread injection: a failed `dlopen` just returns null, so the worst case is
+//! the plug-in doesn't load, not a crashed Dock. The payload then opens the socket and
+//! [`crate::platform::dock_plugin`] connects to it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::cli::PluginAction;
 use crate::config_loader::resolve_config_path;
@@ -20,17 +22,173 @@ pub fn run(action: PluginAction) -> Result<()> {
             status(&reqs);
             Ok(())
         }
-        PluginAction::Load | PluginAction::Unload => {
-            if action == PluginAction::Load {
-                for line in reqs.report() {
-                    println!("{line}");
+        PluginAction::Load => load(&reqs),
+        PluginAction::Unload => unload(),
+    }
+}
+
+/// Injects the payload into the Dock.
+fn load(reqs: &Requirements) -> Result<()> {
+    for line in reqs.report() {
+        println!("{line}");
+    }
+    println!();
+    if !reqs.met() {
+        bail!("this Mac can't load Dock plug-ins (see Requirements above)");
+    }
+
+    let payload = locate_payload()?;
+    println!("Payload: {}", payload.display());
+    // The Dock has library validation, so the dylib must carry a signature. Ad-hoc is enough on a
+    // SIP-relaxed Mac; ignore failure and let the dlopen below report a signing problem.
+    let _ = Command::new("codesign")
+        .args(["-f", "-s", "-"])
+        .arg(&payload)
+        .status();
+
+    // lldb attaching to the Dock needs root (task_for_pid on a system process).
+    if unsafe { libc::geteuid() } != 0 {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("makiwm"));
+        println!();
+        println!("Loading into the Dock needs root. Run this in your terminal:");
+        println!("    sudo {} plugin load", exe.display());
+        bail!("not running as root");
+    }
+
+    let dock = dock_pid().context("couldn't find the Dock process")?;
+    println!("Injecting into Dock (pid {dock}) via lldb...");
+    inject_with_lldb(dock, &payload)?;
+
+    println!();
+    println!("Loaded. Checking the connection...");
+    // The payload runs in the Dock as the logged-in user and binds the socket under that user's
+    // home. When we're under sudo our own HOME is root's, so resolve the invoking user's home.
+    let socket = makiwm_dock_ipc::socket_path(&invoking_user_home());
+    match DockPlugin::with_socket(socket, true).probe() {
+        Ok(info) => {
+            println!(
+                "Connected: protocol v{}, capabilities {:#x}.",
+                info.protocol_version, info.capabilities.0
+            );
+            Ok(())
+        }
+        Err(err) => bail!("payload loaded but didn't answer the socket: {err}"),
+    }
+}
+
+/// Removes the plug-in by restarting the Dock. Injection isn't persistent, so a fresh Dock has no
+/// payload. The Dock runs as the user, so this needs no root.
+fn unload() -> Result<()> {
+    println!("Restarting the Dock to drop the plug-in...");
+    let status = Command::new("killall").arg("Dock").status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("Done; launchd respawns a clean Dock.");
+            Ok(())
+        }
+        Ok(_) => {
+            println!("The Dock wasn't running; launchd will start a clean one.");
+            Ok(())
+        }
+        Err(e) => bail!("couldn't restart the Dock: {e}"),
+    }
+}
+
+/// Finds the payload dylib: `MAKIWM_DOCK_PAYLOAD` if set, else next to the running binary.
+fn locate_payload() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("MAKIWM_DOCK_PAYLOAD") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Ok(p);
+        }
+        bail!(
+            "MAKIWM_DOCK_PAYLOAD points at {}, which isn't a file",
+            p.display()
+        );
+    }
+    let exe = std::env::current_exe().context("couldn't find the running binary")?;
+    let dir = exe.parent().context("binary has no parent directory")?;
+    for cand in [
+        dir.join("libmakiwm_dock.dylib"),
+        dir.join("../lib/libmakiwm_dock.dylib"),
+    ] {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    bail!(
+        "couldn't find libmakiwm_dock.dylib next to {}; build it with `cargo build -p makiwm-dock` \
+         or set MAKIWM_DOCK_PAYLOAD",
+        dir.display()
+    )
+}
+
+/// The home directory of the user who invoked makiwm, even under `sudo` (where `HOME` is root's).
+fn invoking_user_home() -> PathBuf {
+    if let Some(uid) = std::env::var("SUDO_UID").ok().and_then(|u| u.parse().ok()) {
+        // SAFETY: getpwuid returns a pointer into a static buffer or null; we copy out pw_dir
+        // before any further libc call.
+        unsafe {
+            let pw = libc::getpwuid(uid);
+            if !pw.is_null() && !(*pw).pw_dir.is_null() {
+                let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
+                if let Ok(s) = dir.to_str() {
+                    return PathBuf::from(s);
                 }
-                println!();
             }
-            bail!(
-                "makiwm's Dock plug-in isn't available yet (MAKI-65). makiwm moves windows \
-                 through Accessibility, which needs nothing extra."
-            )
+        }
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn dock_pid() -> Option<i32> {
+    let out = Command::new("pgrep").args(["-x", "Dock"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Attaches lldb to the Dock, calls `dlopen` on the payload, and detaches. A null return means the
+/// load failed (we print `dlerror()` to say why); the Dock is left running either way.
+fn inject_with_lldb(dock: i32, payload: &Path) -> Result<()> {
+    let payload = payload.to_str().context("payload path isn't valid UTF-8")?;
+    // RTLD_NOW (0x2) | RTLD_GLOBAL (0x8): resolve now so a bad payload fails here, not later.
+    let dlopen = format!("expr (void *)dlopen(\"{payload}\", 0xa)");
+    let out = Command::new("lldb")
+        .args(["-p", &dock.to_string(), "--batch"])
+        .args(["-o", &dlopen])
+        .args(["-o", "expr (char *)dlerror()"])
+        .args(["-o", "detach"])
+        .args(["-o", "quit"])
+        .output()
+        .context("couldn't run lldb (install the Xcode command-line tools)")?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    tracing::debug!("lldb stdout:\n{stdout}\nlldb stderr:\n{stderr}");
+
+    // lldb prints the dlopen result as `(void *) $0 = 0x...`. A non-null handle means success.
+    let handle = stdout
+        .lines()
+        .find_map(|l| l.split("= 0x").nth(1))
+        .map(|h| h.split_whitespace().next().unwrap_or("0"));
+    match handle {
+        Some(h) if h.trim_matches('0').is_empty() => {
+            let err = stdout
+                .lines()
+                .skip_while(|l| !l.contains("$1"))
+                .find(|l| l.contains("char *"))
+                .and_then(|l| l.split_once("= ").map(|(_, e)| e.trim()))
+                .unwrap_or("(no dlerror)");
+            bail!("dlopen returned null: {err}\n--- lldb output ---\n{stdout}{stderr}");
+        }
+        Some(_) => Ok(()),
+        None => {
+            bail!("couldn't tell whether dlopen succeeded from lldb's output:\n{stdout}{stderr}")
         }
     }
 }
