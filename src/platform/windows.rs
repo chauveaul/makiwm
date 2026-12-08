@@ -365,6 +365,9 @@ pub fn inspect_window(
     if SYSTEM_PROMPT_APP_IDS.contains(&app_id) {
         return None;
     }
+    // Cap per-window AX calls so a busy or napping app can't stall a mover thread for macOS's
+    // 6-second default messaging timeout.
+    element.set_timeout(0.5);
     let kind = ax::classify(&element);
     if kind == WindowKind::Ignore {
         tracing::debug!(

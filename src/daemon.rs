@@ -32,7 +32,9 @@ use crate::platform::focus;
 use crate::platform::gestures::TrackpadGestures;
 use crate::platform::keymap::BindMatcher;
 use crate::platform::lid::{LidEvent, LidWatcher};
-use crate::platform::mover::{placement_target_rect, PlacementContext, WindowMover};
+use crate::platform::mover::{
+    placement_target_rect, MoveOptions, MovePriority, PlacementContext, WindowMover,
+};
 use crate::platform::sa::ScriptingAddition;
 use crate::platform::windows::{
     self, DiscoveredWindow, OtherSpacesTracker, WindowEvent, WindowWatcher,
@@ -84,6 +86,7 @@ struct DaemonState {
     overlays: Option<Overlays>,
     pending_pick: Option<PendingPick>,
     last_placements: Vec<WindowPlacement<u64>>,
+    last_active_workspaces: HashMap<String, WorkspaceId>,
 }
 
 impl DaemonState {
@@ -139,6 +142,7 @@ impl DaemonState {
             overlays,
             pending_pick: None,
             last_placements: Vec::new(),
+            last_active_workspaces: HashMap::new(),
         };
 
         state.sync_displays(mtm);
@@ -412,14 +416,32 @@ impl DaemonState {
         let sa_active = self.sa.is_active();
         let peek = self.config.macos.off_screen_peek.max(1) as f64;
         let hide_corner = self.config.macos.hide_corner;
-        let active_ws_ids: HashSet<WorkspaceId> = self
-            .wm
-            .layout
-            .monitors()
-            .map(|m| m.active_workspace_ref().id())
-            .collect();
+        let is_animating = self.wm.layout.are_animations_ongoing(None);
 
-        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, f32, bool)> = Vec::new();
+        let mut active_ws_ids = HashSet::new();
+        let mut active_ws_by_output = HashMap::new();
+        let mut switched_outputs = Vec::new();
+        for mon in self.wm.layout.monitors() {
+            let name = mon.output().name();
+            let ws_id = mon.active_workspace_ref().id();
+            active_ws_ids.insert(ws_id);
+            if self
+                .last_active_workspaces
+                .get(&name)
+                .is_some_and(|prev| *prev != ws_id)
+            {
+                switched_outputs.push(name.clone());
+            }
+            active_ws_by_output.insert(name, ws_id);
+        }
+        self.last_active_workspaces = active_ws_by_output;
+
+        if !switched_outputs.is_empty() {
+            self.wake_incoming_workspaces(&switched_outputs);
+        }
+
+        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, f32, bool, MoveOptions)> =
+            Vec::new();
         for p in placements {
             if self.other_spaces.managed.contains(&p.id) {
                 continue;
@@ -447,13 +469,14 @@ impl DaemonState {
                 p.rect.size.w.max(1.0),
                 p.rect.size.h.max(1.0),
             );
+            let on_active_ws = active_ws_ids.contains(&p.workspace_id);
             let (target_rect, off_screen) = placement_target_rect(
                 rect,
                 p.visible,
                 PlacementContext {
                     output_rect,
                     visible_rect,
-                    on_active_ws: active_ws_ids.contains(&p.workspace_id),
+                    on_active_ws,
                     has_display_below,
                     sa_active,
                     peek,
@@ -466,6 +489,13 @@ impl DaemonState {
                 win.effective_opacity()
             };
             let shadow = win.effective_shadow();
+            let priority = if on_active_ws && !off_screen && p.is_active {
+                MovePriority::FocusedVisible
+            } else if on_active_ws && !off_screen {
+                MovePriority::Visible
+            } else {
+                MovePriority::Hidden
+            };
             targets.push((
                 win.pid,
                 win.wid,
@@ -473,12 +503,98 @@ impl DaemonState {
                 target_rect,
                 opacity,
                 shadow,
+                MoveOptions {
+                    priority,
+                    is_animating,
+                    off_screen,
+                },
             ));
         }
 
-        for (pid, wid, element, rect, opacity, shadow) in targets {
+        // Submit incoming focused windows first, then other visible active-workspace windows,
+        // then outgoing/hidden windows last so incoming apps start moving and painting first.
+        targets.sort_by_key(|(_, _, _, _, _, _, opts)| opts.priority);
+
+        for (pid, wid, element, rect, opacity, shadow, opts) in targets {
             self.mover
-                .set_frame(pid, wid, element, rect, opacity, shadow);
+                .set_frame(pid, wid, element, rect, opacity, shadow, opts);
+        }
+    }
+
+    /// Wakes and raises on-view windows of newly active workspaces at `t = 0` of a switch.
+    ///
+    /// Raising unfocused incoming columns via async `AXRaise` wakes sleeping Electron/WebKit apps
+    /// immediately and puts all incoming windows above the outgoing workspace (so unfocused
+    /// columns slide over a menu-bar-clamped outgoing workspace instead of hiding behind it until
+    /// the animation ends). The focused window itself is raised last by `sync_focus_to_macos`.
+    fn wake_incoming_workspaces(&mut self, switched_outputs: &[String]) {
+        let focused_id = self.wm.layout.focus_window_id().copied();
+        let focused_is_floating = focused_id
+            .and_then(|id| self.wm.layout.find_window_and_output(&id))
+            .is_some_and(|(w, _)| w.is_floating.get());
+
+        let mut incoming_wids = HashSet::new();
+        let mut to_raise: Vec<(pid_t, CGWindowID, AxElement)> = Vec::new();
+
+        for mon in self.wm.layout.monitors() {
+            if !switched_outputs
+                .iter()
+                .any(|name| name == &mon.output().name())
+            {
+                continue;
+            }
+            let ws = mon.active_workspace_ref();
+            let view_w = mon.view_size().w;
+
+            for (tile, tile_pos, tab_visible) in ws.scrolling_space().tiles_with_render_positions()
+            {
+                if !tab_visible {
+                    continue;
+                }
+                let w_size = tile.animated_window_size();
+                if tile_pos.x + w_size.w <= 0.5 || tile_pos.x >= view_w - 0.5 {
+                    continue;
+                }
+                let win = tile.window();
+                if self.other_spaces.managed.contains(&win.id) {
+                    continue;
+                }
+                incoming_wids.insert(win.wid);
+                if Some(win.id) != focused_id && !focused_is_floating {
+                    to_raise.push((win.pid, win.wid, win.element.clone()));
+                }
+            }
+
+            if ws.is_floating_visible() {
+                for (tile, _) in ws.floating_space().tiles_with_render_positions() {
+                    let win = tile.window();
+                    if self.other_spaces.managed.contains(&win.id) {
+                        continue;
+                    }
+                    incoming_wids.insert(win.wid);
+                    if Some(win.id) != focused_id {
+                        to_raise.push((win.pid, win.wid, win.element.clone()));
+                    }
+                }
+            }
+        }
+
+        if !incoming_wids.is_empty() {
+            self.mover.begin_workspace_switch(incoming_wids);
+        }
+        for (pid, wid, el) in to_raise {
+            self.mover.raise_window_ax(pid, wid, el);
+        }
+    }
+
+    fn dispatch_focus(&mut self, pid: pid_t, wid: CGWindowID, el: AxElement, raise: bool) {
+        match focus::focus_window_fast(pid, wid, raise, Some(&self.sa)) {
+            focus::FocusAxWork::RunAx { raise: needs_raise } => {
+                self.mover.focus_window_ax(pid, wid, el, needs_raise);
+            }
+            focus::FocusAxWork::Fallback => {
+                focus::focus_window(pid, wid, &el, raise, Some(&self.sa));
+            }
         }
     }
 
@@ -520,7 +636,7 @@ impl DaemonState {
         let target = self.focus_target_for_window(id, pid);
         self.focus_tracker
             .record_request(Instant::now(), target, prev_id);
-        focus::focus_window(pid, wid, &el, true, Some(&self.sa));
+        self.dispatch_focus(pid, wid, el, true);
 
         if let Some(warp) = self.config.input.warp_mouse_to_focus {
             let rect = self
@@ -537,10 +653,13 @@ impl DaemonState {
         }
     }
 
-    fn reassert_window_focus(&self, id: u64) {
+    fn reassert_window_focus(&mut self, id: u64) {
         if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
-            tracing::debug!("re-asserting makiwm focus on window {id} (pid={})", win.pid);
-            focus::focus_window(win.pid, win.wid, &win.element, true, Some(&self.sa));
+            let pid = win.pid;
+            let wid = win.wid;
+            let el = win.element.clone();
+            tracing::debug!("re-asserting makiwm focus on window {id} (pid={pid})");
+            self.dispatch_focus(pid, wid, el, true);
         }
     }
 

@@ -13,7 +13,7 @@
 //! When the Dock scripting addition (`sa`) is active, position-only moves go directly through
 //! SkyLight (`SLSMoveWindowWithGroup`), avoiding AX latency and allowing truly off-screen columns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -114,6 +114,28 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
     }
 }
 
+/// Scheduling priority for queued window moves within a single application's worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MovePriority {
+    /// Focused visible window on the active workspace — always moves first.
+    FocusedVisible = 0,
+    /// Any other visible window (incoming workspace columns, sibling columns).
+    Visible = 1,
+    /// Off-screen / parked / outgoing hidden window — moves last.
+    Hidden = 2,
+}
+
+/// Hints passed alongside [`WindowMover::set_frame`] to prioritize incoming windows and pace
+/// intermediate animation frames for slow apps.
+#[derive(Debug, Clone, Copy)]
+pub struct MoveOptions {
+    pub priority: MovePriority,
+    /// True while layout animations are ongoing; false once the window reaches its resting frame.
+    pub is_animating: bool,
+    /// True when the physical target rect is parked off-screen/hidden.
+    pub off_screen: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MoveRequest {
     pub wid: CGWindowID,
@@ -124,12 +146,109 @@ pub struct MoveRequest {
     pub opacity: f32,
     pub shadow: bool,
     pub shadow_changed: bool,
+    pub priority: MovePriority,
+    pub is_animating: bool,
+    pub off_screen: bool,
+    /// True when this request transitions the window from parked/off-screen to on-screen.
+    pub newly_visible: bool,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone)]
+enum FocusAction {
+    Focus {
+        wid: CGWindowID,
+        element: AxElement,
+        raise: bool,
+    },
+    Raise {
+        wid: CGWindowID,
+        element: AxElement,
+    },
+}
+
+impl FocusAction {
+    fn wid(&self) -> CGWindowID {
+        match self {
+            Self::Focus { wid, .. } | Self::Raise { wid, .. } => *wid,
+        }
+    }
 }
 
 #[derive(Default)]
 struct WorkerState {
+    actions: VecDeque<FocusAction>,
     pending: HashMap<CGWindowID, MoveRequest>,
+    next_seq: u64,
     shutdown: bool,
+}
+
+/// Tracks end-to-end timing from a workspace switch until the last incoming window finishes its
+/// settled placement (logged at `debug` level).
+struct WorkspaceSwitchTrace {
+    started_at: Instant,
+    total_windows: usize,
+    remaining: HashSet<CGWindowID>,
+    first_visible_ms: Option<f64>,
+}
+
+impl WorkspaceSwitchTrace {
+    fn new(started_at: Instant, incoming: HashSet<CGWindowID>) -> Option<Self> {
+        if incoming.is_empty() {
+            return None;
+        }
+        Some(Self {
+            started_at,
+            total_windows: incoming.len(),
+            remaining: incoming,
+            first_visible_ms: None,
+        })
+    }
+
+    fn on_window_placed(
+        &mut self,
+        wid: CGWindowID,
+        off_screen: bool,
+        settled: bool,
+        now: Instant,
+    ) -> Option<(usize, f64, Option<f64>)> {
+        if !self.remaining.contains(&wid) {
+            return None;
+        }
+        let elapsed_ms = now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0;
+        if !off_screen && self.first_visible_ms.is_none() {
+            self.first_visible_ms = Some(elapsed_ms);
+        }
+        if settled {
+            self.remaining.remove(&wid);
+            if self.remaining.is_empty() {
+                return Some((self.total_windows, elapsed_ms, self.first_visible_ms));
+            }
+        }
+        None
+    }
+}
+
+fn record_switch_progress(
+    trace_lock: &Mutex<Option<WorkspaceSwitchTrace>>,
+    wid: CGWindowID,
+    off_screen: bool,
+    settled: bool,
+) {
+    let Ok(mut guard) = trace_lock.lock() else {
+        return;
+    };
+    let done = guard
+        .as_mut()
+        .and_then(|t| t.on_window_placed(wid, off_screen, settled, Instant::now()));
+    if let Some((count, total_ms, first_vis_ms)) = done {
+        *guard = None;
+        tracing::debug!(
+            "workspace switch complete: {count} window(s) placed in {total_ms:.1}ms \
+             (first visible at {:.1}ms)",
+            first_vis_ms.unwrap_or(total_ms)
+        );
+    }
 }
 
 struct AppWorker {
@@ -142,6 +261,7 @@ impl AppWorker {
         pid: pid_t,
         sa: Arc<ScriptingAddition>,
         last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
+        switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
     ) -> Self {
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let state_bg = Arc::clone(&state);
@@ -149,18 +269,50 @@ impl AppWorker {
         let handle = thread::Builder::new()
             .name(format!("makiwm-mover-{pid}"))
             .spawn(move || {
-                worker_loop(pid, state_bg, sa, last_applied);
+                worker_loop(pid, state_bg, sa, last_applied, switch_trace);
             })
             .ok();
 
         Self { state, handle }
     }
 
-    fn enqueue(&self, req: MoveRequest) {
+    fn enqueue(&self, mut req: MoveRequest) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap();
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        req.seq = guard.next_seq;
+        // Preserve `newly_visible` and `size_changed` if a previous unapplied request for the same
+        // window had them set, so coalescing never drops a resize or a first-visible wake-up.
+        if let Some(prev) = guard.pending.get(&req.wid) {
+            req.newly_visible |= prev.newly_visible && !req.off_screen;
+            req.size_changed |= prev.size_changed;
+            req.frame_changed |= prev.frame_changed;
+            req.shadow_changed |= prev.shadow_changed;
+        }
         guard.pending.insert(req.wid, req);
         cvar.notify_one();
+    }
+
+    fn enqueue_action(&self, action: FocusAction) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        let wid = action.wid();
+        guard.actions.retain(|existing| existing.wid() != wid);
+        guard.actions.push_back(action);
+        cvar.notify_one();
+    }
+
+    /// Marks any still-pending move for `wid` as settled (`is_animating = false`) and wakes the
+    /// worker immediately. Returns `true` if a pending move existed (and will report completion).
+    fn promote_settled(&self, wid: CGWindowID) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        if let Some(req) = guard.pending.get_mut(&wid) {
+            req.is_animating = false;
+            cvar.notify_one();
+            return true;
+        }
+        false
     }
 }
 
@@ -177,14 +329,24 @@ impl Drop for AppWorker {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SubmittedState {
+    rect: CGRect,
+    opacity: f32,
+    shadow: bool,
+    is_animating: bool,
+    off_screen: bool,
+}
+
 /// Manages per-PID mover threads and tracks recently applied rects to ignore echo notifications.
 pub struct WindowMover {
     sa: Arc<ScriptingAddition>,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
-    /// Last submitted target frame, opacity, and shadow flag per window so we don't re-send
-    /// identical updates on every tick.
-    last_submitted: HashMap<CGWindowID, (CGRect, f32, bool)>,
+    switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
+    /// Last submitted target frame, opacity, shadow, animation, and off-screen state per window so
+    /// we don't re-send identical updates on every tick and can detect off-screen → visible wakes.
+    last_submitted: HashMap<CGWindowID, SubmittedState>,
 }
 
 impl WindowMover {
@@ -193,12 +355,56 @@ impl WindowMover {
             sa,
             workers: HashMap::new(),
             last_applied: Arc::new(Mutex::new(HashMap::new())),
+            switch_trace: Arc::new(Mutex::new(None)),
             last_submitted: HashMap::new(),
         }
     }
 
+    fn worker_for(&mut self, pid: pid_t) -> &AppWorker {
+        self.workers.entry(pid).or_insert_with(|| {
+            AppWorker::spawn(
+                pid,
+                Arc::clone(&self.sa),
+                Arc::clone(&self.last_applied),
+                Arc::clone(&self.switch_trace),
+            )
+        })
+    }
+
+    /// Starts timing a workspace switch until all `incoming_wids` finish their settled placement.
+    pub fn begin_workspace_switch(&self, incoming_wids: HashSet<CGWindowID>) {
+        if let Ok(mut guard) = self.switch_trace.lock() {
+            *guard = WorkspaceSwitchTrace::new(Instant::now(), incoming_wids);
+        }
+    }
+
+    /// Dispatches `AXMain = true` (and `AXRaise` when `raise` is true) asynchronously on `pid`'s
+    /// mover worker thread so makiwm's main loop never blocks on a busy or napping app.
+    pub fn focus_window_ax(
+        &mut self,
+        pid: pid_t,
+        wid: CGWindowID,
+        element: AxElement,
+        raise: bool,
+    ) {
+        self.worker_for(pid).enqueue_action(FocusAction::Focus {
+            wid,
+            element,
+            raise,
+        });
+    }
+
+    /// Dispatches `AXRaise` asynchronously on `pid`'s mover worker thread (used to wake and lift
+    /// unfocused incoming workspace windows above the outgoing workspace without stealing focus).
+    pub fn raise_window_ax(&mut self, pid: pid_t, wid: CGWindowID, element: AxElement) {
+        self.worker_for(pid)
+            .enqueue_action(FocusAction::Raise { wid, element });
+    }
+
     /// Submits a target frame, opacity, and shadow flag for `(pid, wid)`. No-op if all match the
-    /// last submitted values.
+    /// last submitted values (except promoting a pending animated move to settled when animations
+    /// finish).
+    #[allow(clippy::too_many_arguments)]
     pub fn set_frame(
         &mut self,
         pid: pid_t,
@@ -207,28 +413,54 @@ impl WindowMover {
         target: CGRect,
         opacity: f32,
         shadow: bool,
+        options: MoveOptions,
     ) {
         let opacity = opacity.clamp(0.0, 1.0);
-        let (frame_changed, size_changed, shadow_changed) = match self.last_submitted.get(&wid) {
-            Some(&(prev_rect, prev_opacity, prev_shadow)) => {
-                let frame_changed = !rects_close(prev_rect, target);
-                let opacity_changed = (prev_opacity - opacity).abs() > 0.001;
-                let shadow_changed = prev_shadow != shadow;
-                if !frame_changed && !opacity_changed && !shadow_changed {
-                    return;
+        let (frame_changed, size_changed, shadow_changed, newly_visible) =
+            match self.last_submitted.get_mut(&wid) {
+                Some(prev) => {
+                    let frame_changed = !rects_close(prev.rect, target);
+                    let opacity_changed = (prev.opacity - opacity).abs() > 0.001;
+                    let shadow_changed = prev.shadow != shadow;
+                    let newly_visible = prev.off_screen && !options.off_screen;
+                    if !frame_changed && !opacity_changed && !shadow_changed {
+                        let settled_now = prev.is_animating && !options.is_animating;
+                        prev.is_animating = options.is_animating;
+                        prev.off_screen = options.off_screen;
+                        if settled_now {
+                            let still_pending = self
+                                .workers
+                                .get(&pid)
+                                .is_some_and(|w| w.promote_settled(wid));
+                            if !still_pending {
+                                record_switch_progress(
+                                    &self.switch_trace,
+                                    wid,
+                                    options.off_screen,
+                                    true,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    let size_changed = (prev.rect.size.width - target.size.width).abs() > 0.5
+                        || (prev.rect.size.height - target.size.height).abs() > 0.5;
+                    (frame_changed, size_changed, shadow_changed, newly_visible)
                 }
-                let size_changed = (prev_rect.size.width - target.size.width).abs() > 0.5
-                    || (prev_rect.size.height - target.size.height).abs() > 0.5;
-                (frame_changed, size_changed, shadow_changed)
-            }
-            None => (true, true, !shadow),
-        };
-        self.last_submitted.insert(wid, (target, opacity, shadow));
+                None => (true, true, !shadow, !options.off_screen),
+            };
+        self.last_submitted.insert(
+            wid,
+            SubmittedState {
+                rect: target,
+                opacity,
+                shadow,
+                is_animating: options.is_animating,
+                off_screen: options.off_screen,
+            },
+        );
 
-        let worker = self.workers.entry(pid).or_insert_with(|| {
-            AppWorker::spawn(pid, Arc::clone(&self.sa), Arc::clone(&self.last_applied))
-        });
-        worker.enqueue(MoveRequest {
+        self.worker_for(pid).enqueue(MoveRequest {
             wid,
             element,
             target,
@@ -237,6 +469,11 @@ impl WindowMover {
             opacity,
             shadow,
             shadow_changed,
+            priority: options.priority,
+            is_animating: options.is_animating,
+            off_screen: options.off_screen,
+            newly_visible,
+            seq: 0,
         });
     }
 
@@ -283,37 +520,158 @@ fn rects_close(a: CGRect, b: CGRect) -> bool {
         && (a.size.height - b.size.height).abs() <= 0.5
 }
 
+/// Ordering key used to pick the highest-priority pending move for an app worker:
+/// focused visible first, then other visible windows (preferring newly-visible wakes and settled
+/// final frames), then hidden/outgoing windows last.
+fn move_sort_key(req: &MoveRequest) -> (MovePriority, bool, bool, u64) {
+    (req.priority, !req.newly_visible, req.is_animating, req.seq)
+}
+
+fn peek_next_move_wid(pending: &HashMap<CGWindowID, MoveRequest>) -> Option<CGWindowID> {
+    pending
+        .iter()
+        .min_by_key(|(_, req)| move_sort_key(req))
+        .map(|(&wid, _)| wid)
+}
+
+fn pop_next_move(pending: &mut HashMap<CGWindowID, MoveRequest>) -> Option<MoveRequest> {
+    let wid = peek_next_move_wid(pending)?;
+    pending.remove(&wid)
+}
+
+/// AX call duration (ms) above which an app is considered slow enough that back-to-back
+/// intermediate animation moves would starve its main thread from rendering frames.
+const SLOW_AX_THRESHOLD_MS: f64 = 12.0;
+const MAX_ADAPTIVE_COOLDOWN_MS: f64 = 40.0;
+
+/// Computes how long a per-app worker should pause before sending the next *intermediate*
+/// animation move so a slow app's main thread has free time to composite and paint frames.
+///
+/// Always returns zero for fast apps, settled final frames (`!is_animating`), and newly-visible
+/// waking windows (`newly_visible`).
+fn adaptive_cooldown(last_ax_ms: f64, ema_ax_ms: f64, next: &MoveRequest) -> Duration {
+    if !next.is_animating || next.newly_visible {
+        return Duration::ZERO;
+    }
+    let slow_ms = ema_ax_ms.max(last_ax_ms);
+    if slow_ms < SLOW_AX_THRESHOLD_MS {
+        return Duration::ZERO;
+    }
+    let ms = (slow_ms * 0.75).clamp(SLOW_AX_THRESHOLD_MS, MAX_ADAPTIVE_COOLDOWN_MS);
+    Duration::from_secs_f64(ms / 1000.0)
+}
+
+enum WorkerJob {
+    Action(FocusAction),
+    Move(MoveRequest),
+}
+
+struct MoveOutcome {
+    used_ax: bool,
+    elapsed_ms: f64,
+}
+
 fn worker_loop(
     pid: pid_t,
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     sa: Arc<ScriptingAddition>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
+    switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
 ) {
     let app_el = AxElement::application(pid);
     let (lock, cvar) = &*state;
+    let mut ema_ax_ms: f64 = 0.0;
+    let mut last_ax_ms: f64 = 0.0;
+    let mut last_ax_at: Option<Instant> = None;
 
     loop {
-        let batch: Vec<MoveRequest> = {
+        let job = {
             let mut guard = lock.lock().unwrap();
-            while guard.pending.is_empty() && !guard.shutdown {
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if let Some(action) = guard.actions.pop_front() {
+                    break WorkerJob::Action(action);
+                }
+                if let Some(wid) = peek_next_move_wid(&guard.pending) {
+                    let cooldown = adaptive_cooldown(last_ax_ms, ema_ax_ms, &guard.pending[&wid]);
+                    if !cooldown.is_zero() {
+                        if let Some(prev_at) = last_ax_at {
+                            if let Some(remaining) = cooldown.checked_sub(prev_at.elapsed()) {
+                                let (g, _) = cvar.wait_timeout(guard, remaining).unwrap();
+                                guard = g;
+                                continue;
+                            }
+                        }
+                    }
+                    let req = pop_next_move(&mut guard.pending).unwrap();
+                    break WorkerJob::Move(req);
+                }
                 guard = cvar.wait(guard).unwrap();
             }
-            if guard.shutdown {
-                return;
-            }
-            guard.pending.drain().map(|(_, v)| v).collect()
         };
 
-        for req in batch {
-            apply_move(&app_el, &sa, &req);
-            if let Ok(mut map) = last_applied.lock() {
-                map.insert(req.wid, (req.target, Instant::now()));
+        match job {
+            WorkerJob::Action(action) => apply_focus_action(pid, action),
+            WorkerJob::Move(req) => {
+                let outcome = apply_move(pid, &app_el, &sa, &req, ema_ax_ms);
+                if outcome.used_ax {
+                    last_ax_ms = outcome.elapsed_ms;
+                    ema_ax_ms = if ema_ax_ms == 0.0 {
+                        outcome.elapsed_ms
+                    } else {
+                        ema_ax_ms * 0.7 + outcome.elapsed_ms * 0.3
+                    };
+                    last_ax_at = Some(Instant::now());
+                } else {
+                    last_ax_ms = 0.0;
+                    last_ax_at = None;
+                }
+                if let Ok(mut map) = last_applied.lock() {
+                    map.insert(req.wid, (req.target, Instant::now()));
+                }
+                record_switch_progress(&switch_trace, req.wid, req.off_screen, !req.is_animating);
             }
         }
     }
 }
 
-fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
+fn apply_focus_action(pid: pid_t, action: FocusAction) {
+    let t0 = Instant::now();
+    match action {
+        FocusAction::Focus {
+            wid,
+            element,
+            raise,
+        } => {
+            let _ = element.set_bool("AXMain", true);
+            if raise {
+                element.perform("AXRaise");
+            }
+            tracing::debug!(
+                "ax focus pid={pid} wid={wid} raise={raise} total={:.2}ms",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        FocusAction::Raise { wid, element } => {
+            element.perform("AXRaise");
+            tracing::debug!(
+                "ax raise pid={pid} wid={wid} total={:.2}ms",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+}
+
+fn apply_move(
+    pid: pid_t,
+    app_el: &AxElement,
+    sa: &ScriptingAddition,
+    req: &MoveRequest,
+    ema_ax_ms: f64,
+) -> MoveOutcome {
+    let t0 = Instant::now();
     let target = req.target;
 
     // Opacity / shadow-only update (e.g. toggle-window-rule-opacity or focus-rule change).
@@ -324,7 +682,10 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
                 let _ = sa.set_shadow(req.wid, req.shadow);
             }
         }
-        return;
+        return MoveOutcome {
+            used_ax: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
     }
 
     // Fast path: if only position changed and the Dock scripting addition is active,
@@ -341,15 +702,31 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
         if req.shadow_changed {
             let _ = sa.set_shadow(req.wid, req.shadow);
         }
-        return;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(
+            "sa move pid={pid} wid={} total={elapsed_ms:.2}ms anim={}",
+            req.wid,
+            req.is_animating
+        );
+        return MoveOutcome {
+            used_ax: false,
+            elapsed_ms,
+        };
     }
 
     // Electron / Chromium / Firefox animate AX resizes slowly when AXEnhancedUserInterface is on.
-    // Temporarily disable it while mutating size/position, then restore it.
-    let had_enhanced_ui = app_el.bool("AXEnhancedUserInterface").unwrap_or(false);
-    if had_enhanced_ui {
-        app_el.set_bool("AXEnhancedUserInterface", false);
-    }
+    // Only read/toggle it for resizes; skipping it on position-only moves removes 1–3 synchronous
+    // AX round trips per window per animation frame.
+    let (had_enhanced_ui, eui_disable_ms) = if req.size_changed {
+        let t_eui = Instant::now();
+        let had = app_el.bool("AXEnhancedUserInterface").unwrap_or(false);
+        if had {
+            app_el.set_bool("AXEnhancedUserInterface", false);
+        }
+        (had, t_eui.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        (false, 0.0)
+    };
 
     let pos = CGPoint {
         x: target.origin.x.round(),
@@ -360,10 +737,14 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
         height: target.size.height.round().max(1.0),
     };
 
+    let mut size_ms = 0.0;
     if req.size_changed {
+        let t_sz = Instant::now();
         req.element.set_size(size);
+        size_ms += t_sz.elapsed().as_secs_f64() * 1000.0;
     }
 
+    let t_pos = Instant::now();
     let moved_via_sa = sa.is_active() && sa.move_window(req.wid, pos.x as i32, pos.y as i32);
     if moved_via_sa {
         let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
@@ -373,14 +754,35 @@ fn apply_move(app_el: &AxElement, sa: &ScriptingAddition, req: &MoveRequest) {
     } else {
         req.element.set_position(pos);
     }
+    let pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
 
     if req.size_changed {
         // Second set_size pass handles macOS clamping size to the previous display before move.
+        let t_sz2 = Instant::now();
         req.element.set_size(size);
+        size_ms += t_sz2.elapsed().as_secs_f64() * 1000.0;
     }
 
+    let mut eui_ms = eui_disable_ms;
     if had_enhanced_ui {
+        let t_eui = Instant::now();
         app_el.set_bool("AXEnhancedUserInterface", true);
+        eui_ms += t_eui.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    tracing::debug!(
+        "ax move pid={pid} wid={} prio={:?} anim={} size_changed={} total={elapsed_ms:.2}ms \
+         pos={pos_ms:.2}ms size={size_ms:.2}ms eui={eui_ms:.2}ms ema={ema_ax_ms:.2}ms",
+        req.wid,
+        req.priority,
+        req.is_animating,
+        req.size_changed
+    );
+
+    MoveOutcome {
+        used_ax: !moved_via_sa || req.size_changed,
+        elapsed_ms,
     }
 }
 
@@ -522,5 +924,99 @@ mod tests {
         assert!(off);
         assert_eq!(r.origin.x, 2560.0 - 1.0);
         assert_eq!(r.origin.y, -1.0);
+    }
+
+    fn dummy_req(
+        wid: CGWindowID,
+        priority: MovePriority,
+        is_animating: bool,
+        newly_visible: bool,
+        seq: u64,
+    ) -> MoveRequest {
+        MoveRequest {
+            wid,
+            element: AxElement::system_wide(),
+            target: CGRect::new(0.0, 0.0, 800.0, 600.0),
+            frame_changed: true,
+            size_changed: false,
+            opacity: 1.0,
+            shadow: true,
+            shadow_changed: false,
+            priority,
+            is_animating,
+            off_screen: priority == MovePriority::Hidden,
+            newly_visible,
+            seq,
+        }
+    }
+
+    #[test]
+    fn worker_pops_focused_and_newly_visible_moves_before_hidden_outgoing_windows() {
+        let mut pending = HashMap::new();
+        pending.insert(1, dummy_req(1, MovePriority::Hidden, true, false, 1));
+        pending.insert(2, dummy_req(2, MovePriority::Visible, true, false, 2));
+        pending.insert(3, dummy_req(3, MovePriority::Visible, true, true, 3));
+        pending.insert(4, dummy_req(4, MovePriority::FocusedVisible, true, true, 4));
+        pending.insert(5, dummy_req(5, MovePriority::Visible, false, false, 5));
+
+        let order: Vec<CGWindowID> = std::iter::from_fn(|| pop_next_move(&mut pending))
+            .map(|r| r.wid)
+            .collect();
+        // 4 (FocusedVisible) -> 3 (Visible + newly_visible) -> 5 (Visible + settled) ->
+        // 2 (Visible + animating) -> 1 (Hidden/outgoing).
+        assert_eq!(order, vec![4, 3, 5, 2, 1]);
+    }
+
+    #[test]
+    fn adaptive_cooldown_paces_only_slow_intermediate_frames() {
+        let fast_anim = dummy_req(1, MovePriority::Visible, true, false, 1);
+        assert_eq!(adaptive_cooldown(2.0, 3.0, &fast_anim), Duration::ZERO);
+
+        // Slow app on an intermediate frame gets a bounded breathing window (12..=40ms).
+        let slow_cd = adaptive_cooldown(24.0, 20.0, &fast_anim);
+        assert!(slow_cd >= Duration::from_millis(12));
+        assert!(slow_cd <= Duration::from_millis(40));
+
+        // Very slow app is capped at 40ms.
+        assert_eq!(
+            adaptive_cooldown(120.0, 90.0, &fast_anim),
+            Duration::from_millis(40)
+        );
+
+        // Settled final frame and newly-visible wake-up NEVER wait on cooldown.
+        let settled = dummy_req(2, MovePriority::Visible, false, false, 2);
+        assert_eq!(adaptive_cooldown(80.0, 80.0, &settled), Duration::ZERO);
+
+        let waking = dummy_req(3, MovePriority::FocusedVisible, true, true, 3);
+        assert_eq!(adaptive_cooldown(80.0, 80.0, &waking), Duration::ZERO);
+    }
+
+    #[test]
+    fn workspace_switch_trace_completes_when_last_incoming_window_settles() {
+        let t0 = Instant::now();
+        let mut trace = WorkspaceSwitchTrace::new(t0, HashSet::from([10, 20])).unwrap();
+
+        // Intermediate visible frame records first_visible_ms without finishing the switch.
+        assert!(trace
+            .on_window_placed(10, false, false, t0 + Duration::from_millis(10))
+            .is_none());
+        assert!(trace.first_visible_ms.is_some());
+
+        // Settling the first window leaves one remaining.
+        assert!(trace
+            .on_window_placed(10, false, true, t0 + Duration::from_millis(200))
+            .is_none());
+
+        // Unrelated outgoing window does not affect completion.
+        assert!(trace
+            .on_window_placed(99, true, true, t0 + Duration::from_millis(210))
+            .is_none());
+
+        // Settling the last incoming window finishes the trace.
+        let done = trace.on_window_placed(20, false, true, t0 + Duration::from_millis(240));
+        let (count, total_ms, first_vis_ms) = done.expect("trace should complete");
+        assert_eq!(count, 2);
+        assert!(total_ms >= 239.0);
+        assert!(first_vis_ms.unwrap() <= 15.0);
     }
 }

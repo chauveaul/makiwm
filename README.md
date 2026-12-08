@@ -133,11 +133,17 @@ binds {
 
 ## Optional Dock scripting addition
 
-Without the Dock scripting addition, macOS's WindowServer clamps Accessibility moves so at least 1px of a window stays on-screen; makiwm tucks scrolled columns cleanly on their left/right edge and parks inactive workspaces in `hide-corner`.
+Without the Dock scripting addition, every window move goes through macOS Accessibility (a synchronous round trip into each app's main thread), and macOS's WindowServer clamps Accessibility moves so at least 1px of a window stays on-screen; makiwm tucks scrolled columns cleanly on their left/right edge and parks inactive workspaces in `hide-corner`.
 
-If you have SIP partially disabled and want true off-screen columns, zero-AX-latency moves, `window-rule { opacity ... }` / `toggle-window-rule-opacity`, and `window-rule { shadow { off; } }`, run `makiwm sa-status` for the exact commands to load a yabai-compatible Dock scripting addition, then uncomment `scripting-addition` in `config.kdl`. makiwm automatically detects and attaches to the socket without restarting.
+For the smoothest workspace switches (especially with heavy Electron/Chromium apps), loading a yabai-compatible Dock scripting addition moves windows directly through SkyLight with no round trip into the app, unlocks true off-screen columns, and enables `window-rule { opacity ... }` / `toggle-window-rule-opacity` and `window-rule { shadow { off; } }`. The trade-off is that it requires partially disabling SIP (`csrutil enable --without fs --without debug --without nvram`). Run `makiwm sa-status` for the exact commands, then uncomment `scripting-addition` in `config.kdl`. makiwm automatically detects and attaches to the socket without restarting.
 
 ## Troubleshooting
+
+- **Windows take a moment to paint after switching workspaces.** Without the scripting addition, Electron/Chromium apps (Slack, Discord, Obsidian, Notion) and browsers may throttle or enter macOS App Nap while parked on another workspace. For apps that wake slowly, disable App Nap per app:
+  ```sh
+  defaults write <bundle-id> NSAppSleepDisabled -bool YES
+  ```
+  (for example `com.tinyspeck.slackmacgap`, `com.hnc.Discord`, `md.obsidian`, `app.zen-browser.zen`; costs slightly more battery while idle) and restart that app. Running with `RUST_LOG=makiwm=debug makiwm` logs per-app Accessibility move durations and total workspace-switch placement times.
 
 - **Windows stuck off-screen.** makiwm parks windows of other workspaces at a screen corner. If makiwm stops, its watchdog brings them back; run `makiwm rescue` to do it by hand.
 - **A window is missing from the layout or the switcher.** It's probably on another macOS desktop (see Getting started); move it to the current one.

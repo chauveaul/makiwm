@@ -53,6 +53,71 @@ fn make_key_window(psn: &ProcessSerialNumber, wid: CGWindowID) {
     }
 }
 
+/// Result of the non-blocking SkyLight phase of focusing a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusAxWork {
+    /// SkyLight brought the app/window to front; the caller should run `AXMain` (and `AXRaise`
+    /// when `raise` is true) asynchronously on that PID's mover thread so makiwm's main loop
+    /// never stalls on a slow or napping app.
+    RunAx { raise: bool },
+    /// Private SkyLight symbols were unavailable; caller should fall back to [`focus_window`].
+    Fallback,
+}
+
+/// Runs the fast, non-blocking SkyLight half of focusing `wid` on the main thread
+/// (`_SLPSSetFrontProcessWithOptions` + `SLPSPostEventRecordTo`, plus SA raise when active).
+///
+/// Returns [`FocusAxWork::RunAx`] so the slow `AXMain`/`AXRaise` round trips can execute on the
+/// target app's mover worker thread without blocking animations or other apps.
+pub fn focus_window_fast(
+    pid: pid_t,
+    wid: CGWindowID,
+    raise: bool,
+    sa: Option<&ScriptingAddition>,
+) -> FocusAxWork {
+    let sl = skylight();
+    let (Some(psn), Some(set_front)) = (psn_for_pid(pid), sl.set_front_process_with_options) else {
+        return FocusAxWork::Fallback;
+    };
+
+    let prev = {
+        let guard = LAST_FOCUS.lock().unwrap();
+        (guard.psn, guard.wid)
+    };
+
+    // When focusing a different window of the same app without raising, synthesize
+    // deactivation/activation records as yabai does so the app updates its key window.
+    if !raise && prev.0 == psn && prev.1 != 0 && prev.1 != wid {
+        if let Some(post) = sl.post_event_record_to {
+            let mut bytes = [0u8; 0xf8];
+            bytes[0x04] = 0xf8;
+            bytes[0x08] = 0x0d;
+            bytes[0x8a] = 0x02;
+            bytes[0x3c..0x40].copy_from_slice(&prev.1.to_ne_bytes());
+            unsafe { post(&prev.0, bytes.as_ptr()) };
+
+            std::thread::sleep(Duration::from_millis(40));
+
+            bytes[0x8a] = 0x01;
+            bytes[0x3c..0x40].copy_from_slice(&wid.to_ne_bytes());
+            unsafe { post(&psn, bytes.as_ptr()) };
+        }
+    }
+
+    unsafe { set_front(&psn, wid, kCPSUserGenerated) };
+    make_key_window(&psn, wid);
+
+    let raised_via_sa = raise && sa.is_some_and(|s| s.focus_window(wid));
+
+    let mut guard = LAST_FOCUS.lock().unwrap();
+    guard.psn = psn;
+    guard.wid = wid;
+
+    FocusAxWork::RunAx {
+        raise: raise && !raised_via_sa,
+    }
+}
+
 /// Focuses `window` (owned by `pid`, with `CGWindowID` `wid`).
 ///
 /// When `raise` is true, also raises the window above siblings (`AXRaise` / SA focus).
@@ -63,47 +128,15 @@ pub fn focus_window(
     raise: bool,
     sa: Option<&ScriptingAddition>,
 ) {
-    let sl = skylight();
-    if let (Some(psn), Some(set_front)) = (psn_for_pid(pid), sl.set_front_process_with_options) {
-        let prev = {
-            let guard = LAST_FOCUS.lock().unwrap();
-            (guard.psn, guard.wid)
-        };
-
-        // When focusing a different window of the same app without raising, synthesize
-        // deactivation/activation records as yabai does so the app updates its key window.
-        if !raise && prev.0 == psn && prev.1 != 0 && prev.1 != wid {
-            if let Some(post) = sl.post_event_record_to {
-                let mut bytes = [0u8; 0xf8];
-                bytes[0x04] = 0xf8;
-                bytes[0x08] = 0x0d;
-                bytes[0x8a] = 0x02;
-                bytes[0x3c..0x40].copy_from_slice(&prev.1.to_ne_bytes());
-                unsafe { post(&prev.0, bytes.as_ptr()) };
-
-                std::thread::sleep(Duration::from_millis(40));
-
-                bytes[0x8a] = 0x01;
-                bytes[0x3c..0x40].copy_from_slice(&wid.to_ne_bytes());
-                unsafe { post(&psn, bytes.as_ptr()) };
-            }
-        }
-
-        unsafe { set_front(&psn, wid, kCPSUserGenerated) };
-        make_key_window(&psn, wid);
-        let _ = window.set_bool("AXMain", true);
-
-        if raise {
-            let raised_via_sa = sa.is_some_and(|s| s.focus_window(wid));
-            if !raised_via_sa {
+    match focus_window_fast(pid, wid, raise, sa) {
+        FocusAxWork::RunAx { raise: needs_raise } => {
+            let _ = window.set_bool("AXMain", true);
+            if needs_raise {
                 window.perform("AXRaise");
             }
+            return;
         }
-
-        let mut guard = LAST_FOCUS.lock().unwrap();
-        guard.psn = psn;
-        guard.wid = wid;
-        return;
+        FocusAxWork::Fallback => {}
     }
 
     // Fallback: public AX + AppKit APIs. Promote the exact AXWindow to main/front *before*
