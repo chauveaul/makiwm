@@ -50,6 +50,10 @@ pub enum TapEvent {
     InteractiveResizeBegin(CGPoint),
     InteractiveResizeUpdate(CGPoint),
     InteractiveResizeEnd,
+    /// Native (non-Mod) left-mouse drag passed through to macOS, used to live-track floating
+    /// window titlebar/edge drags even for apps that throttle or defer `AXMoved` notifications.
+    NativeMouseDrag,
+    NativeMouseDragEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,7 @@ struct TapContext {
     swallow_picker_up: bool,
     overview_press: Option<CGPoint>,
     drag_mode: Option<DragMode>,
+    native_mouse_drag: bool,
     prev_mods: niri_config::binds::Modifiers,
     /// Set to true if any non-modifier key/button was pressed while modifiers were held,
     /// suppressing tap-release modifier-only binds (like bare `Mod` release).
@@ -128,6 +133,7 @@ impl EventTap {
             swallow_picker_up: false,
             overview_press: None,
             drag_mode: None,
+            native_mouse_drag: false,
             prev_mods: niri_config::binds::Modifiers::empty(),
             other_input_while_mod_held: false,
         }));
@@ -406,6 +412,21 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
                     return std::ptr::null();
                 }
             }
+        }
+    }
+
+    if !ctx.overview_open.get() && !ctx.switcher_open.get() && ctx.drag_mode.is_none() {
+        match etype {
+            kCGEventLeftMouseDragged => {
+                ctx.native_mouse_drag = true;
+                (ctx.on_event)(TapEvent::NativeMouseDrag);
+                return event;
+            }
+            kCGEventLeftMouseUp if ctx.native_mouse_drag => {
+                ctx.native_mouse_drag = false;
+                (ctx.on_event)(TapEvent::NativeMouseDragEnd);
+            }
+            _ => {}
         }
     }
 

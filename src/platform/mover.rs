@@ -477,6 +477,30 @@ impl WindowMover {
         });
     }
 
+    /// Records that `wid` was moved or resized externally (e.g. a floating window dragged by its
+    /// native macOS titlebar or resized by an edge) so the subsequent `apply_placements` pass does
+    /// not echo an `AXPosition`/`AXSize` call back and fight the user's cursor.
+    ///
+    /// Does not stamp `last_applied`, so subsequent live drag notifications continue to arrive.
+    pub fn sync_external_frame(&mut self, wid: CGWindowID, rect: CGRect) {
+        if let Some(prev) = self.last_submitted.get_mut(&wid) {
+            prev.rect = rect;
+            prev.is_animating = false;
+            prev.off_screen = false;
+        } else {
+            self.last_submitted.insert(
+                wid,
+                SubmittedState {
+                    rect,
+                    opacity: 1.0,
+                    shadow: true,
+                    is_animating: false,
+                    off_screen: false,
+                },
+            );
+        }
+    }
+
     /// Clears the cached last-submitted rect for `wid` so the next `set_frame` call forces an
     /// immediate move/resize (used to snap tiled windows back after unauthorized manual drags or
     /// titlebar double-click zooms).
@@ -503,13 +527,26 @@ impl WindowMover {
     }
 
     /// Returns `true` if `wid` was recently moved/resized by makiwm itself (within 250ms), so
-    /// incoming AX `Moved`/`Resized` echo notifications should not be treated as manual drags.
+    /// incoming AX `Moved`/`Resized` echo notifications on tiled windows are not treated as manual
+    /// drags.
     pub fn is_recent_self_move(&self, wid: CGWindowID) -> bool {
         let Ok(map) = self.last_applied.lock() else {
             return false;
         };
         map.get(&wid)
             .is_some_and(|(_, ts)| ts.elapsed() < Duration::from_millis(250))
+    }
+
+    /// Returns `true` if `current_frame` matches a frame makiwm itself applied to `wid` within
+    /// 250ms. Unlike [`Self::is_recent_self_move`], a manual drag of a floating window that
+    /// diverges from what makiwm applied is never dropped even immediately after `Option+V`.
+    pub fn is_self_move_echo(&self, wid: CGWindowID, current_frame: CGRect) -> bool {
+        let Ok(map) = self.last_applied.lock() else {
+            return false;
+        };
+        map.get(&wid).is_some_and(|&(applied, ts)| {
+            ts.elapsed() < Duration::from_millis(250) && rects_close(applied, current_frame)
+        })
     }
 }
 
@@ -1018,5 +1055,45 @@ mod tests {
         assert_eq!(count, 2);
         assert!(total_ms >= 239.0);
         assert!(first_vis_ms.unwrap() <= 15.0);
+    }
+
+    #[test]
+    fn sync_external_frame_suppresses_echo_move_and_preserves_drag_detection() {
+        let sa = Arc::new(ScriptingAddition::new(false));
+        let mut mover = WindowMover::new(sa);
+        let dragged = CGRect::new(240.0, 160.0, 500.0, 400.0);
+
+        // Syncing an external drag updates `last_submitted` without spawning a worker or stamping
+        // `last_applied`.
+        mover.sync_external_frame(42, dragged);
+        assert!(!mover.is_recent_self_move(42));
+        assert!(!mover.is_self_move_echo(42, dragged));
+
+        // Subsequent `set_frame` for the exact same rect is a no-op (no worker spawned).
+        mover.set_frame(
+            1234,
+            42,
+            AxElement::system_wide(),
+            dragged,
+            1.0,
+            true,
+            MoveOptions {
+                priority: MovePriority::FocusedVisible,
+                is_animating: false,
+                off_screen: false,
+            },
+        );
+        assert!(mover.workers.is_empty());
+
+        // Self-move echo detection matches only when the reported frame is close to what makiwm
+        // applied; a user drag away from that frame is never suppressed.
+        let applied = CGRect::new(100.0, 100.0, 500.0, 400.0);
+        mover
+            .last_applied
+            .lock()
+            .unwrap()
+            .insert(42, (applied, Instant::now()));
+        assert!(mover.is_self_move_echo(42, CGRect::new(100.2, 99.8, 500.0, 400.0)));
+        assert!(!mover.is_self_move_echo(42, dragged));
     }
 }

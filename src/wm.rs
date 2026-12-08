@@ -87,6 +87,9 @@ pub trait WindowInfo {
     }
     fn set_urgent(&mut self, _urgent: bool) {}
     fn set_initial_size(&mut self, _size: Size<i32, Logical>) {}
+    fn set_current_size(&mut self, _size: Size<i32, Logical>) -> bool {
+        false
+    }
 }
 
 /// Active Mod+Drag interactive move or resize state.
@@ -620,6 +623,78 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             return false;
         };
         self.layout.interactive_resize_end(&window_id);
+        true
+    }
+
+    /// Syncs an externally dragged or resized floating window's global frame (from macOS
+    /// `AXMoved`/`AXResized` or live `CGWindowBounds` polling) into `makiwm-layout` without
+    /// starting move animations.
+    ///
+    /// Handles cross-monitor drags (when `target_output` differs from the window's current
+    /// output), border-offset compensation (`tile.window_loc()`), and edge resizes that change
+    /// both origin and size. Returns `false` if `id` is missing or tiled.
+    pub fn sync_floating_frame(
+        &mut self,
+        id: u64,
+        global_rect: Rectangle<f64, Logical>,
+        target_output: Option<&Output>,
+    ) -> bool {
+        let Some((win, current_output)) = self.layout.find_window_and_output(&id) else {
+            return false;
+        };
+        if !win.is_floating() {
+            return false;
+        }
+        let current_output = current_output.cloned();
+
+        let active_output = match (target_output, current_output) {
+            (Some(target), Some(cur)) if target != &cur => {
+                self.layout
+                    .move_to_output(Some(&id), target, None, ActivateWindow::Smart);
+                Some(target.clone())
+            }
+            (_, cur) => cur,
+        };
+
+        let new_sz = Size::from((
+            global_rect.size.w.round().max(1.0) as i32,
+            global_rect.size.h.round().max(1.0) as i32,
+        ));
+        let mut resized = false;
+        self.layout.with_windows_mut(|w, _| {
+            if *w.id() == id && w.set_current_size(new_sz) {
+                resized = true;
+            }
+        });
+        if resized {
+            self.layout.update_window(&id, None);
+        }
+
+        let Some(output) = active_output.or_else(|| {
+            self.layout
+                .find_window_and_output(&id)
+                .and_then(|(_, o)| o.cloned())
+        }) else {
+            return resized;
+        };
+
+        let mut window_loc = Point::from((0.0, 0.0));
+        for (_, _, ws) in self.layout.workspaces() {
+            for (tile, _) in ws.floating_space().tiles_with_offsets() {
+                if *tile.window().id() == id {
+                    window_loc = tile.window_loc();
+                }
+            }
+        }
+        let work_origin = output.working_area().loc.to_f64();
+        let x = global_rect.loc.x - work_origin.x - window_loc.x;
+        let y = global_rect.loc.y - work_origin.y - window_loc.y;
+        self.layout.move_floating_window(
+            Some(&id),
+            niri_ipc::PositionChange::SetFixed(x),
+            niri_ipc::PositionChange::SetFixed(y),
+            false,
+        );
         true
     }
 
@@ -1500,6 +1575,14 @@ pub(crate) mod tests {
         }
         fn set_initial_size(&mut self, size: Size<i32, Logical>) {
             self.size.set(size);
+        }
+        fn set_current_size(&mut self, size: Size<i32, Logical>) -> bool {
+            if self.size.get() == size {
+                return false;
+            }
+            self.size.set(size);
+            self.requested.set(None);
+            true
         }
     }
 
@@ -2503,5 +2586,105 @@ pub(crate) mod tests {
         assert_eq!(h.focused(), Some(3));
         h.run(Action::FocusWindowDown);
         assert_eq!(h.focused(), Some(3));
+    }
+
+    #[test]
+    fn sync_floating_frame_tracks_titlebar_drags_resizes_borders_and_monitor_changes() {
+        // Test with border enabled (width 4) and a non-zero top working-area inset (menu bar)
+        // so both border offset and working-area origin math are verified to the exact pixel.
+        let mut h = Harness::new(
+            "layout {\n    border {\n        on\n        width 4\n    }\n}",
+            &["A", "B"],
+        );
+        let out_a = h.wm.outputs.get("A").unwrap().clone();
+        out_a.set_working_area(Rectangle::new((0, 38).into(), (1000, 762).into()));
+        h.wm.layout.update_output_size(&out_a);
+        let out_b = h.wm.outputs.get("B").unwrap().clone();
+        out_b.set_working_area(Rectangle::new((1000, 38).into(), (1000, 762).into()));
+        h.wm.layout.update_output_size(&out_b);
+
+        h.open(1, "kitty");
+        // Tiled windows are ignored by sync_floating_frame.
+        assert!(!h.wm.sync_floating_frame(
+            1,
+            Rectangle::new((200.0, 200.0).into(), (400.0, 500.0).into()),
+            Some(&out_a),
+        ));
+
+        // Option+V: toggle floating.
+        h.run(Action::ToggleWindowFloating);
+        assert!(h
+            .wm
+            .layout
+            .find_window_and_output(&1)
+            .unwrap()
+            .0
+            .is_floating());
+
+        // Drag titlebar to (120, 140) on display A -> placement (and thus focus ring/border)
+        // must land on the exact dragged frame.
+        let dragged = Rectangle::new((120.0, 140.0).into(), (400.0, 600.0).into());
+        assert!(h.wm.sync_floating_frame(1, dragged, Some(&out_a)));
+        h.wm.layout.refresh(true);
+        let p =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 1)
+                .unwrap();
+        assert_eq!(p.output_name, "A");
+        assert!(
+            (p.rect.loc.x - 120.0).abs() <= 0.5,
+            "got x={}",
+            p.rect.loc.x
+        );
+        assert!(
+            (p.rect.loc.y - 140.0).abs() <= 0.5,
+            "got y={}",
+            p.rect.loc.y
+        );
+        assert!((p.rect.size.w - 400.0).abs() <= 0.5);
+        assert!((p.rect.size.h - 600.0).abs() <= 0.5);
+
+        // Resize from top-left edge: both origin and size change together.
+        let resized = Rectangle::new((90.0, 110.0).into(), (430.0, 630.0).into());
+        assert!(h.wm.sync_floating_frame(1, resized, Some(&out_a)));
+        h.wm.layout.refresh(true);
+        let p =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 1)
+                .unwrap();
+        assert!((p.rect.loc.x - 90.0).abs() <= 0.5, "got x={}", p.rect.loc.x);
+        assert!(
+            (p.rect.loc.y - 110.0).abs() <= 0.5,
+            "got y={}",
+            p.rect.loc.y
+        );
+        assert!((p.rect.size.w - 430.0).abs() <= 0.5);
+        assert!((p.rect.size.h - 630.0).abs() <= 0.5);
+
+        // Drag floating window onto monitor B at global (1250, 180).
+        let on_b = Rectangle::new((1250.0, 180.0).into(), (430.0, 630.0).into());
+        assert!(h.wm.sync_floating_frame(1, on_b, Some(&out_b)));
+        h.wm.layout.refresh(true);
+        let p =
+            h.wm.layout
+                .window_placements()
+                .into_iter()
+                .find(|p| p.id == 1)
+                .unwrap();
+        assert_eq!(p.output_name, "B");
+        assert!(
+            (p.rect.loc.x - 1250.0).abs() <= 0.5,
+            "got x={}",
+            p.rect.loc.x
+        );
+        assert!(
+            (p.rect.loc.y - 180.0).abs() <= 0.5,
+            "got y={}",
+            p.rect.loc.y
+        );
     }
 }

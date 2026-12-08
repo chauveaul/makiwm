@@ -209,6 +209,38 @@ pub fn existing_window_ids() -> Option<HashSet<CGWindowID>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+/// Reads a single window's live WindowServer bounds in global CoreGraphics coordinates
+/// without sending an Accessibility IPC into the owning app (typically < 0.05 ms).
+pub fn window_bounds(wid: CGWindowID) -> Option<CGRect> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid) };
+    if raw.is_null() {
+        return None;
+    }
+    let list: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let info = list.get(0)?;
+    let bounds_key = CFString::from_static_string("kCGWindowBounds");
+    let bounds_val = info.find(&bounds_key)?.downcast::<CFDictionary>()?;
+    let bounds: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_get_rule(bounds_val.as_concrete_TypeRef()) };
+
+    let read_f64 = |name: &'static str| -> Option<f64> {
+        let key = CFString::from_static_string(name);
+        bounds.find(&key)?.downcast::<CFNumber>()?.to_f64()
+    };
+    Some(CGRect::new(
+        read_f64("X")?,
+        read_f64("Y")?,
+        read_f64("Width")?,
+        read_f64("Height")?,
+    ))
+}
+
 /// A window of a regular app that sits on another macOS Space (desktop): no display shows it,
 /// and makiwm can't place it.
 #[derive(Debug, Clone)]

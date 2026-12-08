@@ -87,6 +87,7 @@ struct DaemonState {
     pending_pick: Option<PendingPick>,
     last_placements: Vec<WindowPlacement<u64>>,
     last_active_workspaces: HashMap<String, WorkspaceId>,
+    native_mouse_dragging: bool,
 }
 
 impl DaemonState {
@@ -143,6 +144,7 @@ impl DaemonState {
             pending_pick: None,
             last_placements: Vec::new(),
             last_active_workspaces: HashMap::new(),
+            native_mouse_dragging: false,
         };
 
         state.sync_displays(mtm);
@@ -848,36 +850,102 @@ impl DaemonState {
             self.commit_and_sync(false);
             return;
         }
-        if self.mover.is_recent_self_move(wid) || self.wm.active_drag.is_some() {
+        if self.wm.active_drag.is_some() {
             return;
         }
-        let Some(frame) = element.frame() else {
+        let Some((found, is_floating)) = self
+            .wm
+            .layout
+            .find_window_and_output(&id)
+            .map(|(w, _)| (true, w.is_floating.get()))
+        else {
             return;
         };
-        let new_sz = Size::from((
-            frame.size.width.round().max(1.0) as i32,
-            frame.size.height.round().max(1.0) as i32,
-        ));
-        let mut is_floating = false;
-        let mut found = false;
-        let mut floating_resized = false;
-        self.wm.layout.with_windows_mut(|w, _| {
-            if w.id == id {
-                found = true;
-                is_floating = w.is_floating.get();
-                if is_floating && w.size.get() != new_sz {
-                    w.size.set(new_sz);
-                    floating_resized = true;
-                }
+        if !found {
+            return;
+        }
+
+        if is_floating {
+            let Some(frame) = element.frame() else {
+                return;
+            };
+            if self.mover.is_self_move_echo(wid, frame) {
+                return;
             }
-        });
-        if floating_resized {
-            self.wm.layout.update_window(&id, None);
-        } else if found && !is_floating {
-            // Snap manually dragged/zoomed tiled windows back into their column.
-            self.mover.invalidate_window(wid);
-            let placements = self.last_placements.clone();
-            self.apply_placements(&placements);
+            self.sync_external_floating_frame(id, wid, frame);
+            return;
+        }
+
+        if self.mover.is_recent_self_move(wid) {
+            return;
+        }
+        // Snap manually dragged/zoomed tiled windows back into their column.
+        self.mover.invalidate_window(wid);
+        let placements = self.last_placements.clone();
+        self.apply_placements(&placements);
+    }
+
+    /// Updates `makiwm-layout` and visual overlays (focus ring / borders) to follow a floating
+    /// window moved or resized natively via macOS without echoing an AX move back to fight the
+    /// user's cursor.
+    fn sync_external_floating_frame(&mut self, id: u64, wid: CGWindowID, frame: CGRect) {
+        let center = CGPoint {
+            x: frame.origin.x + frame.size.width * 0.5,
+            y: frame.origin.y + frame.size.height * 0.5,
+        };
+        let target_output = self.output_at_point(center).map(|(out, _)| out);
+        let logical_rect = Rectangle::new(
+            Point::from((frame.origin.x, frame.origin.y)),
+            Size::from((frame.size.width.max(1.0), frame.size.height.max(1.0))),
+        );
+        if !self
+            .wm
+            .sync_floating_frame(id, logical_rect, target_output.as_ref())
+        {
+            return;
+        }
+        self.commit_pending_windows();
+        self.wm.layout.refresh(true);
+        let placements = self.wm.layout.window_placements();
+        if let Some(p) = placements.iter().find(|p| p.id == id) {
+            let placed = CGRect::new(
+                p.rect.loc.x,
+                p.rect.loc.y,
+                p.rect.size.w.max(1.0),
+                p.rect.size.h.max(1.0),
+            );
+            self.mover.sync_external_frame(wid, placed);
+        }
+        self.commit_and_sync(false);
+    }
+
+    /// Reads live WindowServer bounds for visible floating windows during a native left-mouse
+    /// drag so the focus ring / border tracks smoothly at up to `animation-fps` even for apps
+    /// that coalesce or defer `AXMoved` notifications until mouse-up.
+    fn poll_floating_drag_bounds(&mut self) {
+        if self.wm.active_drag.is_some()
+            || self.wm.layout.is_overview_open()
+            || self.wm.layout.are_animations_ongoing(None)
+        {
+            return;
+        }
+        let floating: Vec<(u64, CGWindowID, Rectangle<f64, Logical>)> = self
+            .last_placements
+            .iter()
+            .filter(|p| p.visible && p.is_floating && !self.other_spaces.managed.contains(&p.id))
+            .map(|p| (p.id, p.id as CGWindowID, p.rect))
+            .collect();
+        for (id, wid, prev_rect) in floating {
+            let Some(bounds) = windows::window_bounds(wid) else {
+                continue;
+            };
+            let moved = (bounds.origin.x - prev_rect.loc.x).abs() > 0.5
+                || (bounds.origin.y - prev_rect.loc.y).abs() > 0.5
+                || (bounds.size.width - prev_rect.size.w).abs() > 0.5
+                || (bounds.size.height - prev_rect.size.h).abs() > 0.5;
+            if moved && !self.mover.is_self_move_echo(wid, bounds) {
+                self.sync_external_floating_frame(id, wid, bounds);
+            }
         }
     }
 
@@ -1012,6 +1080,14 @@ impl DaemonState {
                 if self.wm.end_resize() {
                     self.commit_and_sync(true);
                 }
+            }
+            TapEvent::NativeMouseDrag => {
+                self.native_mouse_dragging = true;
+                self.poll_floating_drag_bounds();
+            }
+            TapEvent::NativeMouseDragEnd => {
+                self.native_mouse_dragging = false;
+                self.poll_floating_drag_bounds();
             }
             TapEvent::MouseMoved(pt) => {
                 let Some(ffm) = self.config.input.focus_follows_mouse else {
@@ -1405,6 +1481,10 @@ impl DaemonState {
         self.wm.track_focus(&self.config, Instant::now());
         if self.wm.switcher.is_some() {
             self.sync_overlays();
+        }
+
+        if self.native_mouse_dragging {
+            self.poll_floating_drag_bounds();
         }
 
         if self.wm.layout.are_animations_ongoing(None) {

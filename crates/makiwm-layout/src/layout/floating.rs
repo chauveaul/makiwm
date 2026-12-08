@@ -898,6 +898,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         if animate {
             self.move_and_animate(idx, new_pos);
         } else {
+            self.tiles[idx].stop_move_animations();
             self.data[idx].set_logical_pos(new_pos);
         }
 

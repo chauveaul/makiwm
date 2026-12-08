@@ -298,4 +298,13 @@ impl WindowInfo for MacWindow {
         self.initial_size = size;
         self.size.set(size);
     }
+
+    fn set_current_size(&mut self, size: Size<i32, Logical>) -> bool {
+        if self.size.get() == size {
+            return false;
+        }
+        self.size.set(size);
+        self.requested_size.set(None);
+        true
+    }
 }
