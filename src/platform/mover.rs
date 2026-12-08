@@ -37,6 +37,11 @@ pub struct PlacementContext {
     pub sa_active: bool,
     pub peek: f64,
     pub hide_corner: HideCorner,
+    /// True when no layout animation is running. Without the scripting addition macOS keeps a
+    /// ~30 pt strip of a window on screen when it's pushed under the bottom edge, so `Below`
+    /// parking is only used while windows slide; at rest they tuck into the bottom-right corner
+    /// where at most a sliver shows.
+    pub at_rest: bool,
 }
 
 /// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
@@ -102,7 +107,7 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
         (CGRect::new(max_x, rect.origin.y, w, h), true)
     } else {
         let effective_corner = match ctx.hide_corner {
-            HideCorner::Below if ctx.has_display_below => HideCorner::BottomRight,
+            HideCorner::Below if ctx.has_display_below || ctx.at_rest => HideCorner::BottomRight,
             other => other,
         };
         let x = match effective_corner {
@@ -846,7 +851,34 @@ mod tests {
             sa_active,
             peek: 1.0,
             hide_corner,
+            at_rest: false,
         }
+    }
+
+    #[test]
+    fn below_parking_tucks_into_the_corner_at_rest_without_sa() {
+        let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
+        let below_ws = CGRect::new(100.0, 950.0, 400.0, 800.0);
+
+        // While a switch animates, the window slides straight down at its own x...
+        let (r, off) =
+            placement_target_rect(below_ws, false, ctx(out, false, false, HideCorner::Below));
+        assert!(off);
+        assert_eq!(r.origin.x, 100.0);
+
+        // ...and once nothing animates it goes to the corner, not a strip across the bottom.
+        let mut c = ctx(out, false, false, HideCorner::Below);
+        c.at_rest = true;
+        let (r, off) = placement_target_rect(below_ws, false, c);
+        assert!(off);
+        assert_eq!(r.origin.x, 1440.0 - 1.0);
+        assert_eq!(r.origin.y, 900.0 - 1.0);
+
+        // With the scripting addition windows park fully off screen, so nothing changes at rest.
+        let mut c = ctx(out, false, true, HideCorner::Below);
+        c.at_rest = true;
+        let (r, _) = placement_target_rect(below_ws, false, c);
+        assert_eq!(r.origin.x, 100.0);
     }
 
     #[test]

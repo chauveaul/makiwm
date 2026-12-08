@@ -355,6 +355,109 @@ fn is_on_other_space(window_spaces: &[u64], current: &HashSet<u64>) -> bool {
     !window_spaces.is_empty() && !window_spaces.iter().any(|s| current.contains(s))
 }
 
+/// True when macOS has `wid` on a desktop that isn't shown right now.
+pub fn is_window_on_other_space(wid: CGWindowID) -> bool {
+    current_spaces().is_some_and(|current| is_on_other_space(&window_spaces(wid), &current))
+}
+
+/// True when every display shows a regular desktop (not a full-screen app or another special
+/// Space). Only then is "on another desktop" meaningful for tiled windows.
+pub fn shown_spaces_are_desktops() -> bool {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let sl = skylight();
+    let (Some(conn), Some(copy)) = (sl.main_connection_id, sl.copy_managed_display_spaces) else {
+        return false;
+    };
+    let raw = unsafe { copy(conn()) };
+    if raw.is_null() {
+        return false;
+    }
+    let displays: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let current_key = CFString::from_static_string("Current Space");
+    let type_key = CFString::from_static_string("type");
+    !displays.is_empty()
+        && displays.iter().all(|d| {
+            d.find(&current_key)
+                .and_then(|c| c.downcast::<CFDictionary>())
+                .and_then(|c| {
+                    let c: CFDictionary<CFString, CFType> =
+                        unsafe { CFDictionary::wrap_under_get_rule(c.as_concrete_TypeRef()) };
+                    c.find(&type_key)?.downcast::<CFNumber>()?.to_i64()
+                })
+                == Some(0)
+        })
+}
+
+/// The largest number of desktops (regular Spaces, not full-screen apps) on any display.
+pub fn max_desktops_per_display() -> usize {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let sl = skylight();
+    let (Some(conn), Some(copy)) = (sl.main_connection_id, sl.copy_managed_display_spaces) else {
+        return 0;
+    };
+    let raw = unsafe { copy(conn()) };
+    if raw.is_null() {
+        return 0;
+    }
+    let displays: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let spaces_key = CFString::from_static_string("Spaces");
+    let type_key = CFString::from_static_string("type");
+    displays
+        .iter()
+        .filter_map(|d| {
+            let spaces = d.find(&spaces_key)?.downcast::<CFArray>()?;
+            let spaces: CFArray<CFDictionary<CFString, CFType>> =
+                unsafe { CFArray::wrap_under_get_rule(spaces.as_concrete_TypeRef()) };
+            Some(
+                spaces
+                    .iter()
+                    .filter(|s| {
+                        s.find(&type_key)
+                            .and_then(|t| t.downcast::<CFNumber>())
+                            .and_then(|t| t.to_i64())
+                            == Some(0)
+                    })
+                    .count(),
+            )
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Tells the user once that makiwm works on a single desktop when they have several.
+pub fn notify_multiple_desktops_once(count: usize) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let marker = std::path::PathBuf::from(home)
+        .join("Library/Application Support/makiwm/multiple-desktops-notice");
+    if marker.exists() {
+        return;
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&marker, b"");
+    let script = format!(
+        "display notification \"You have {count} desktops. makiwm's workspaces replace them: \
+         remove the extra desktops in Mission Control and their windows move to the one \
+         left. Windows on other desktops aren't tiled.\" with title \"makiwm\""
+    );
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .spawn();
+}
+
 /// The Spaces the displays currently show.
 fn current_spaces() -> Option<HashSet<u64>> {
     use core_foundation::array::CFArray;
@@ -1065,6 +1168,24 @@ mod tests {
     use core_foundation::base::CFType;
 
     use super::*;
+
+    /// Reads the real desktops: `cargo test -- --ignored live_desktop_queries --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_desktop_queries() {
+        let desktops = max_desktops_per_display();
+        let shown = shown_spaces_are_desktops();
+        println!("desktops per display: {desktops}, shown Space is a desktop: {shown}");
+        assert!(desktops >= 1);
+        for w in windows_on_other_spaces() {
+            assert!(
+                is_window_on_other_space(w.wid),
+                "{} ({})",
+                w.app_name,
+                w.wid
+            );
+        }
+    }
 
     /// Needs a logged-in GUI session, so it doesn't run in CI: `cargo test -- --ignored`.
     #[test]

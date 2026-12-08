@@ -68,6 +68,9 @@ struct DaemonState {
     last_vanished_check: Instant,
     missing_windows: HashSet<u64>,
     other_spaces: OtherSpacesTracker,
+    /// Windows taken out of the layout because macOS has them on another desktop (window id →
+    /// pid). They come back as new columns once they're on the shown desktop again.
+    set_aside: HashMap<u64, pid_t>,
     layout_path: Option<PathBuf>,
     saved_layout: Option<LayoutSnapshot>,
     last_layout_save: Instant,
@@ -131,6 +134,7 @@ impl DaemonState {
             last_vanished_check: Instant::now(),
             missing_windows: HashSet::new(),
             other_spaces: OtherSpacesTracker::default(),
+            set_aside: HashMap::new(),
             layout_path: session::default_path(),
             saved_layout: None,
             last_layout_save: Instant::now(),
@@ -311,6 +315,14 @@ impl DaemonState {
         }
         self.layout_ready = true;
         self.check_other_spaces(true);
+        let desktops = windows::max_desktops_per_display();
+        if desktops > 1 {
+            tracing::warn!(
+                "{desktops} desktops on one display: makiwm only tiles the shown one; remove the \
+                 others in Mission Control so every window lands on it"
+            );
+            windows::notify_multiple_desktops_once(desktops);
+        }
         self.native_fullscreen_focused = windows::system_focused_window_is_native_fullscreen();
 
         if let Some(foc_id) = sys_focused {
@@ -326,6 +338,12 @@ impl DaemonState {
     fn add_discovered_window(&mut self, w: DiscoveredWindow, is_at_startup: bool) {
         let id = w.wid as u64;
         if self.wm.layout.has_window(&id) {
+            return;
+        }
+        // A makiwm workspace lives on the shown desktop only: a window macOS keeps on another
+        // desktop would make focus jump desktops, so it waits until it's on this one.
+        if windows::shown_spaces_are_desktops() && windows::is_window_on_other_space(w.wid) {
+            self.set_aside.insert(id, w.pid);
             return;
         }
         // Windows can arrive through app activation for processes we never saw launch (agents
@@ -502,6 +520,7 @@ impl DaemonState {
                     sa_active,
                     peek,
                     hide_corner,
+                    at_rest: !is_animating,
                 },
             );
             let opacity = if off_screen {
@@ -1607,10 +1626,60 @@ impl DaemonState {
         )
     }
 
+    /// Takes windows macOS moved to another desktop out of the layout, so H/L never jump
+    /// desktops, and puts back the ones that are on the shown desktop again.
     fn check_other_spaces(&mut self, at_startup: bool) -> bool {
         let layout = &self.wm.layout;
-        self.other_spaces
-            .refresh(|id| layout.has_window(&id), at_startup)
+        let mut changed = self
+            .other_spaces
+            .refresh(|id| layout.has_window(&id), at_startup);
+
+        // In a full-screen app (or Mission Control) the tiled desktop isn't the shown Space, but
+        // its windows haven't gone anywhere: leave the layout alone until a desktop is shown.
+        if !windows::shown_spaces_are_desktops() {
+            return changed;
+        }
+        let away: Vec<u64> = self.other_spaces.managed.iter().copied().collect();
+        for id in away {
+            let Some(pid) = self
+                .wm
+                .layout
+                .find_window_and_output(&id)
+                .map(|(w, _)| w.pid)
+            else {
+                continue;
+            };
+            tracing::info!("window {id} is on another desktop: taking it out of the layout");
+            self.mover.forget_window(id as CGWindowID);
+            self.wm.remove_window(id);
+            if self.last_focused_wid == Some(id) {
+                self.last_focused_wid = None;
+            }
+            self.set_aside.insert(id, pid);
+            changed = true;
+        }
+        self.other_spaces.managed.clear();
+
+        let mut back_pids: Vec<pid_t> = Vec::new();
+        self.set_aside.retain(|id, pid| {
+            if windows::is_window_on_other_space(*id as CGWindowID) {
+                return true;
+            }
+            back_pids.push(*pid);
+            false
+        });
+        back_pids.sort_unstable();
+        back_pids.dedup();
+        for pid in back_pids {
+            let (app_id, app_name) = windows::app_info_for_pid(pid);
+            for w in windows::enumerate_app_windows(pid, &app_id, &app_name) {
+                if !w.is_minimized && !w.is_native_fullscreen {
+                    self.add_discovered_window(w, false);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn adopt_app_windows(&mut self, pid: pid_t) {
