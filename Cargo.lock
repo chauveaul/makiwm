@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "makiwm"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "block2",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "makiwm-config"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "bitflags",
  "csscolorparser",
@@ -661,11 +661,11 @@ dependencies = [
 
 [[package]]
 name = "makiwm-dock-ipc"
-version = "0.4.6"
+version = "0.4.7"
 
 [[package]]
 name = "makiwm-layout"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "approx",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "niri-ipc"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "clap",
  "schemars",
