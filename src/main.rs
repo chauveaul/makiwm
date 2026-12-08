@@ -81,10 +81,6 @@ fn main() -> Result<()> {
             after_exit,
             restart,
         }) => rescue::run(after_exit, restart),
-        Some(Sub::SaStatus) => {
-            platform::sa::print_status_report();
-            Ok(())
-        }
         Some(Sub::Msg { socket, json, msg }) => {
             if matches!(msg, cli::Msg::EventStream) {
                 return ipc::stream_events(socket.as_deref(), json);

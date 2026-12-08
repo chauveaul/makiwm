@@ -12,7 +12,7 @@
 
 makiwm (*maki* / 巻 — a Japanese hand-scroll) brings [niri](https://github.com/YaLTeR/niri)'s infinite horizontal scrolling columns and dynamic vertical workspaces to macOS. Instead of re-implementing niri's layout rules from scratch, makiwm vendors and ports niri's own Rust layout engine, KDL configuration parser, and JSON-lines IPC protocol directly to macOS.
 
-It is a single native Rust binary with zero Electron or scripting-runtime overhead, live config hot-reload, a CoreAnimation focus ring, an interactive Overview mode, and optional SIP-off acceleration through the Dock scripting addition.
+It is a single native Rust binary with zero Electron or scripting-runtime overhead, live config hot-reload, a CoreAnimation focus ring, and an interactive Overview mode. It is fully self-contained: no other window manager, plug-in or SIP change needed.
 
 ## Features
 
@@ -23,7 +23,6 @@ It is a single native Rust binary with zero Electron or scripting-runtime overhe
 - **Visual focus ring, borders & insert hint.** Transparent, click-through CoreAnimation overlays tracking visible windows at 120fps, respecting your `focus-ring`, `border`, `insert-hint` (while dragging with `Mod+Drag`), `tab-indicator`, and `geometry-corner-radius` settings.
 - **Interactive live Overview (`Mod+O`).** Captures live window thumbnails via SkyLight and renders your zoomed-out workspace strip on a dimmed per-monitor backdrop with full keyboard navigation and click-to-focus.
 - **Non-blocking per-app movers.** Dedicated per-PID coalescing worker threads prevent a single slow Electron/Xcode window from stalling animations across the rest of your desktop.
-- **Optional Dock scripting addition (SIP off).** Automatically attaches to a yabai-compatible Dock scripting addition for instant SkyLight moves and true off-screen columns with zero edge peeking; falls back cleanly to Accessibility when unavailable.
 - **Recent-windows switcher (`Option+Tab`).** niri's Alt-Tab switcher with live thumbnails, most recently used first. Hold `Option` and tap `Tab` (`Shift+Tab` goes back), then release to switch. niri's `` Option+` `` (only the focused app's windows) is off by default because it types grave accents on macOS; uncomment it in the `recent-windows` section of your config to use it. While it's open, `A`/`W`/`O` show all windows, this workspace or this display, `Esc` cancels, and your close-window key closes the selected window. Configure it with niri's `recent-windows { }` section.
 - **Important Hotkeys overlay (`Mod+Shift+/`).** Lists your key binds using macOS modifier names; shown once at startup unless `hotkey-overlay { skip-at-startup }` is set, and closed by any key press or click.
 - **No stranded windows.** If makiwm quits, is stopped or crashes, a small watchdog moves every window left parked at a screen edge or off-screen back onto the main display. Run `makiwm rescue` to do the same by hand.
@@ -87,11 +86,10 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | --- | --- |
 | `makiwm` | Run the window manager daemon |
 | `makiwm setup` | Interactive first-run permission check, System Settings prompts, and default config creation (supports `--sign`, `--autostart`, `--no-autostart`) |
-| `makiwm doctor` | Print a single diagnostic report (version, signing, permissions, SA, config, live daemon, logs) |
+| `makiwm doctor` | Print a single diagnostic report (version, signing, permissions, config, live daemon, logs) |
 | `makiwm --dry-run` | Enumerate real displays & windows and print computed placements without moving anything |
 | `makiwm validate` | Validate `~/.config/makiwm/config.kdl` (or `--config <path>`) and list any binds makiwm will ignore on macOS |
 | `makiwm default-config` | Print the built-in macOS default KDL config to stdout |
-| `makiwm sa-status` | Check SIP status, Dock scripting addition handshake, and setup instructions |
 | `makiwm rescue` | Move every window that is out of reach (parked at a screen edge or off-screen) back onto the main display |
 | `makiwm msg outputs` / `workspaces` / `windows` | Query live state (add `--json` for machine-readable output) |
 | `makiwm msg focused-output` / `focused-window` | Inspect the currently focused display or window |
@@ -109,15 +107,12 @@ input {
 }
 
 macos {
-    // Enable instant SkyLight moves & true off-screen columns (requires SIP partially off + SA loaded):
-    // scripting-addition
-
     hide-corner "below"        // "below" (vertical), "bottom-right", or "bottom-left"
-    off-screen-peek 1          // px kept on-screen when SA is not loaded
+    off-screen-peek 1          // px of a parked window kept on screen
     animation-fps 120
     restore-layout true        // put windows back after a restart, and when re-docking (per display set)
     restart-on-crash true      // relaunch makiwm.app after a crash (3 tries a minute)
-    workspace-switch "auto"    // "animated" / "instant"; auto = animated only with the SA
+    workspace-switch "auto"    // "animated" / "instant"; auto = instant (smoothest for Electron apps)
     menubar true               // show the native menu bar workspace strip & dropdown
     banner-position "top-center" // "top-right" / "bottom-center" if a notch utility covers banners
 }
@@ -131,15 +126,15 @@ binds {
 }
 ```
 
-## Optional Dock scripting addition
+## How windows are moved
 
-Without the Dock scripting addition, every window move goes through macOS Accessibility (a synchronous round trip into each app's main thread), and macOS's WindowServer clamps Accessibility moves so at least 1px of a window stays on-screen; makiwm tucks scrolled columns cleanly on their left/right edge and parks inactive workspaces in `hide-corner`.
+makiwm moves every window through macOS Accessibility (a synchronous round trip into each app's main thread). macOS's WindowServer keeps part of a window on screen, so makiwm tucks scrolled columns on their left/right edge, and parks inactive workspaces straight below the screen while they slide, then in `hide-corner` at rest. Window opacity and shadow rules (`window-rule { opacity ... }`, `shadow { off; }`, `toggle-window-rule-opacity`) can't take effect: macOS only lets the Dock change another app's windows that way.
 
-For the smoothest workspace switches (especially with heavy Electron/Chromium apps), loading a yabai-compatible Dock scripting addition moves windows directly through SkyLight with no round trip into the app, unlocks true off-screen columns, and enables `window-rule { opacity ... }` / `toggle-window-rule-opacity` and `window-rule { shadow { off; } }`. The trade-off is that it requires partially disabling SIP (`csrutil enable --without fs --without debug --without nvram`). Run `makiwm sa-status` for the exact commands, then uncomment `scripting-addition` in `config.kdl`. makiwm automatically detects and attaches to the socket without restarting.
+makiwm needs no other window manager, plug-in or SIP change. A `scripting-addition` line left in an older config is ignored with a warning.
 
 ## Troubleshooting
 
-- **Windows take a moment to paint after switching workspaces.** Without the scripting addition, Electron/Chromium apps (Slack, Discord, Obsidian, Notion) and browsers may throttle or enter macOS App Nap while parked on another workspace. For apps that wake slowly, disable App Nap per app:
+- **Windows take a moment to paint after switching workspaces.** Electron/Chromium apps (Slack, Discord, Obsidian, Notion) and browsers may throttle or enter macOS App Nap while parked on another workspace. For apps that wake slowly, disable App Nap per app:
   ```sh
   defaults write <bundle-id> NSAppSleepDisabled -bool YES
   ```

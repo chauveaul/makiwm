@@ -9,9 +9,6 @@
 //! pending target frames per `CGWindowID`: if animations push 120 updates/sec and an app can only
 //! process 30, intermediate positions are automatically skipped and only the freshest frame is
 //! applied.
-//!
-//! When the Dock scripting addition (`sa`) is active, position-only moves go directly through
-//! SkyLight (`SLSMoveWindowWithGroup`), avoiding AX latency and allowing truly off-screen columns.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,7 +19,6 @@ use niri_config::macos::HideCorner;
 
 use super::ax::AxElement;
 use super::ffi::{pid_t, CGPoint, CGRect, CGSize, CGWindowID};
-use super::sa::ScriptingAddition;
 
 /// Context describing the display and parking mode for [`placement_target_rect`].
 #[derive(Debug, Clone, Copy)]
@@ -34,10 +30,9 @@ pub struct PlacementContext {
     /// True when another display sits directly below `output_rect`, so parking under the bottom
     /// edge would bleed onto the lower display.
     pub has_display_below: bool,
-    pub sa_active: bool,
     pub peek: f64,
     pub hide_corner: HideCorner,
-    /// True when no layout animation is running. Without the scripting addition macOS keeps a
+    /// True when no layout animation is running. macOS keeps a
     /// ~30 pt strip of a window on screen when it's pushed under the bottom edge, so `Below`
     /// parking is only used while windows slide; at rest they tuck into the bottom-right corner
     /// where at most a sliver shows.
@@ -46,13 +41,10 @@ pub struct PlacementContext {
 
 /// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
 ///
-/// - When the scripting addition (`sa_active`) is active, hidden windows park truly off-screen
-///   in their natural direction (horizontally for scrolled columns, vertically above/below at
-///   their own `x` for inactive workspaces and tabs).
-/// - Without it, macOS clamps Accessibility positions to keep ≥ 1 px on-screen and below the menu
-///   bar, so scrolled columns tuck at the left/right edges and inactive workspaces / tabs park
-///   straight below the bottom edge at their own `x` (`HideCorner::Below`, the default) so
-///   vertical moves never sweep sideways across the screen.
+/// macOS clamps Accessibility positions to keep part of a window on-screen and below the menu
+/// bar, so scrolled columns tuck at the left/right edges and inactive workspaces / tabs park
+/// straight below the bottom edge at their own `x` while sliding (`HideCorner::Below`, the
+/// default) and in the bottom-right corner at rest.
 pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect, bool) {
     let w = rect.size.width.max(1.0);
     let h = rect.size.height.max(1.0);
@@ -68,37 +60,20 @@ pub fn placement_target_rect(rect: CGRect, visible: bool, ctx: PlacementContext)
     if visible {
         let mut r = CGRect::new(rect.origin.x, rect.origin.y, w, h);
         let mut is_off = false;
-        if !ctx.sa_active {
-            if r.origin.x < min_x {
-                r.origin.x = min_x;
-                is_off = true;
-            } else if r.origin.x > max_x {
-                r.origin.x = max_x;
-                is_off = true;
-            }
-            if r.origin.y < vis_top {
-                r.origin.y = vis_top;
-            } else if r.origin.y > max_y {
-                r.origin.y = max_y;
-                is_off = true;
-            }
+        if r.origin.x < min_x {
+            r.origin.x = min_x;
+            is_off = true;
+        } else if r.origin.x > max_x {
+            r.origin.x = max_x;
+            is_off = true;
+        }
+        if r.origin.y < vis_top {
+            r.origin.y = vis_top;
+        } else if r.origin.y > max_y {
+            r.origin.y = max_y;
+            is_off = true;
         }
         return (r, is_off);
-    }
-
-    if ctx.sa_active {
-        if ctx.on_active_ws && rect.origin.x + w <= out_left + 0.5 {
-            return (CGRect::new(out_left - w - 200.0, rect.origin.y, w, h), true);
-        }
-        if ctx.on_active_ws && rect.origin.x >= out_right - 0.5 {
-            return (CGRect::new(out_right + 200.0, rect.origin.y, w, h), true);
-        }
-        let y = if rect.origin.y + h <= out_top + 0.5 {
-            out_top - h - 200.0
-        } else {
-            out_bottom + 200.0
-        };
-        return (CGRect::new(rect.origin.x, y, w, h), true);
     }
 
     if ctx.on_active_ws && rect.origin.x + w <= out_left + 0.5 {
@@ -148,9 +123,6 @@ pub struct MoveRequest {
     pub target: CGRect,
     pub frame_changed: bool,
     pub size_changed: bool,
-    pub opacity: f32,
-    pub shadow: bool,
-    pub shadow_changed: bool,
     pub priority: MovePriority,
     pub is_animating: bool,
     pub off_screen: bool,
@@ -264,7 +236,6 @@ struct AppWorker {
 impl AppWorker {
     fn spawn(
         pid: pid_t,
-        sa: Arc<ScriptingAddition>,
         last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
         switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
     ) -> Self {
@@ -274,7 +245,7 @@ impl AppWorker {
         let handle = thread::Builder::new()
             .name(format!("makiwm-mover-{pid}"))
             .spawn(move || {
-                worker_loop(pid, state_bg, sa, last_applied, switch_trace);
+                worker_loop(pid, state_bg, last_applied, switch_trace);
             })
             .ok();
 
@@ -292,7 +263,6 @@ impl AppWorker {
             req.newly_visible |= prev.newly_visible && !req.off_screen;
             req.size_changed |= prev.size_changed;
             req.frame_changed |= prev.frame_changed;
-            req.shadow_changed |= prev.shadow_changed;
         }
         guard.pending.insert(req.wid, req);
         cvar.notify_one();
@@ -337,15 +307,13 @@ impl Drop for AppWorker {
 #[derive(Debug, Clone, Copy)]
 struct SubmittedState {
     rect: CGRect,
-    opacity: f32,
-    shadow: bool,
     is_animating: bool,
     off_screen: bool,
 }
 
 /// Manages per-PID mover threads and tracks recently applied rects to ignore echo notifications.
+#[derive(Default)]
 pub struct WindowMover {
-    sa: Arc<ScriptingAddition>,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
@@ -355,21 +323,14 @@ pub struct WindowMover {
 }
 
 impl WindowMover {
-    pub fn new(sa: Arc<ScriptingAddition>) -> Self {
-        Self {
-            sa,
-            workers: HashMap::new(),
-            last_applied: Arc::new(Mutex::new(HashMap::new())),
-            switch_trace: Arc::new(Mutex::new(None)),
-            last_submitted: HashMap::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     fn worker_for(&mut self, pid: pid_t) -> &AppWorker {
         self.workers.entry(pid).or_insert_with(|| {
             AppWorker::spawn(
                 pid,
-                Arc::clone(&self.sa),
                 Arc::clone(&self.last_applied),
                 Arc::clone(&self.switch_trace),
             )
@@ -406,60 +367,50 @@ impl WindowMover {
             .enqueue_action(FocusAction::Raise { wid, element });
     }
 
-    /// Submits a target frame, opacity, and shadow flag for `(pid, wid)`. No-op if all match the
-    /// last submitted values (except promoting a pending animated move to settled when animations
-    /// finish).
-    #[allow(clippy::too_many_arguments)]
+    /// Submits a target frame for `(pid, wid)`. No-op if it matches the last submitted one
+    /// (except promoting a pending animated move to settled when animations finish).
     pub fn set_frame(
         &mut self,
         pid: pid_t,
         wid: CGWindowID,
         element: AxElement,
         target: CGRect,
-        opacity: f32,
-        shadow: bool,
         options: MoveOptions,
     ) {
-        let opacity = opacity.clamp(0.0, 1.0);
-        let (frame_changed, size_changed, shadow_changed, newly_visible) =
-            match self.last_submitted.get_mut(&wid) {
-                Some(prev) => {
-                    let frame_changed = !rects_close(prev.rect, target);
-                    let opacity_changed = (prev.opacity - opacity).abs() > 0.001;
-                    let shadow_changed = prev.shadow != shadow;
-                    let newly_visible = prev.off_screen && !options.off_screen;
-                    if !frame_changed && !opacity_changed && !shadow_changed {
-                        let settled_now = prev.is_animating && !options.is_animating;
-                        prev.is_animating = options.is_animating;
-                        prev.off_screen = options.off_screen;
-                        if settled_now {
-                            let still_pending = self
-                                .workers
-                                .get(&pid)
-                                .is_some_and(|w| w.promote_settled(wid));
-                            if !still_pending {
-                                record_switch_progress(
-                                    &self.switch_trace,
-                                    wid,
-                                    options.off_screen,
-                                    true,
-                                );
-                            }
+        let (frame_changed, size_changed, newly_visible) = match self.last_submitted.get_mut(&wid) {
+            Some(prev) => {
+                let frame_changed = !rects_close(prev.rect, target);
+                let newly_visible = prev.off_screen && !options.off_screen;
+                if !frame_changed {
+                    let settled_now = prev.is_animating && !options.is_animating;
+                    prev.is_animating = options.is_animating;
+                    prev.off_screen = options.off_screen;
+                    if settled_now {
+                        let still_pending = self
+                            .workers
+                            .get(&pid)
+                            .is_some_and(|w| w.promote_settled(wid));
+                        if !still_pending {
+                            record_switch_progress(
+                                &self.switch_trace,
+                                wid,
+                                options.off_screen,
+                                true,
+                            );
                         }
-                        return;
                     }
-                    let size_changed = (prev.rect.size.width - target.size.width).abs() > 0.5
-                        || (prev.rect.size.height - target.size.height).abs() > 0.5;
-                    (frame_changed, size_changed, shadow_changed, newly_visible)
+                    return;
                 }
-                None => (true, true, !shadow, !options.off_screen),
-            };
+                let size_changed = (prev.rect.size.width - target.size.width).abs() > 0.5
+                    || (prev.rect.size.height - target.size.height).abs() > 0.5;
+                (frame_changed, size_changed, newly_visible)
+            }
+            None => (true, true, !options.off_screen),
+        };
         self.last_submitted.insert(
             wid,
             SubmittedState {
                 rect: target,
-                opacity,
-                shadow,
                 is_animating: options.is_animating,
                 off_screen: options.off_screen,
             },
@@ -471,9 +422,6 @@ impl WindowMover {
             target,
             frame_changed,
             size_changed,
-            opacity,
-            shadow,
-            shadow_changed,
             priority: options.priority,
             is_animating: options.is_animating,
             off_screen: options.off_screen,
@@ -497,8 +445,6 @@ impl WindowMover {
                 wid,
                 SubmittedState {
                     rect,
-                    opacity: 1.0,
-                    shadow: true,
                     is_animating: false,
                     off_screen: false,
                 },
@@ -511,11 +457,6 @@ impl WindowMover {
     /// titlebar double-click zooms).
     pub fn invalidate_window(&mut self, wid: CGWindowID) {
         self.last_submitted.remove(&wid);
-    }
-
-    /// Clears cached targets for all windows (e.g. when the Dock scripting addition attaches).
-    pub fn invalidate_all(&mut self) {
-        self.last_submitted.clear();
     }
 
     /// Drops cached state for a destroyed window.
@@ -616,7 +557,6 @@ struct MoveOutcome {
 fn worker_loop(
     pid: pid_t,
     state: Arc<(Mutex<WorkerState>, Condvar)>,
-    sa: Arc<ScriptingAddition>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
 ) {
@@ -657,7 +597,7 @@ fn worker_loop(
         match job {
             WorkerJob::Action(action) => apply_focus_action(pid, action),
             WorkerJob::Move(req) => {
-                let outcome = apply_move(pid, &app_el, &sa, &req, ema_ax_ms);
+                let outcome = apply_move(pid, &app_el, &req, ema_ax_ms);
                 if outcome.used_ax {
                     last_ax_ms = outcome.elapsed_ms;
                     ema_ax_ms = if ema_ax_ms == 0.0 {
@@ -706,53 +646,14 @@ fn apply_focus_action(pid: pid_t, action: FocusAction) {
     }
 }
 
-fn apply_move(
-    pid: pid_t,
-    app_el: &AxElement,
-    sa: &ScriptingAddition,
-    req: &MoveRequest,
-    ema_ax_ms: f64,
-) -> MoveOutcome {
+fn apply_move(pid: pid_t, app_el: &AxElement, req: &MoveRequest, ema_ax_ms: f64) -> MoveOutcome {
     let t0 = Instant::now();
     let target = req.target;
 
-    // Opacity / shadow-only update (e.g. toggle-window-rule-opacity or focus-rule change).
     if !req.frame_changed {
-        if sa.is_active() {
-            let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
-            if req.shadow_changed {
-                let _ = sa.set_shadow(req.wid, req.shadow);
-            }
-        }
         return MoveOutcome {
             used_ax: false,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        };
-    }
-
-    // Fast path: if only position changed and the Dock scripting addition is active,
-    // move directly through SkyLight (instant + allows fully off-screen coordinates).
-    if !req.size_changed
-        && sa.is_active()
-        && sa.move_window(
-            req.wid,
-            target.origin.x.round() as i32,
-            target.origin.y.round() as i32,
-        )
-    {
-        let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
-        if req.shadow_changed {
-            let _ = sa.set_shadow(req.wid, req.shadow);
-        }
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        tracing::debug!(
-            "sa move pid={pid} wid={} total={elapsed_ms:.2}ms anim={}",
-            req.wid,
-            req.is_animating
-        );
-        return MoveOutcome {
-            used_ax: false,
-            elapsed_ms,
         };
     }
 
@@ -787,15 +688,7 @@ fn apply_move(
     }
 
     let t_pos = Instant::now();
-    let moved_via_sa = sa.is_active() && sa.move_window(req.wid, pos.x as i32, pos.y as i32);
-    if moved_via_sa {
-        let _ = sa.set_opacity(req.wid, req.opacity, 0.0);
-        if req.shadow_changed {
-            let _ = sa.set_shadow(req.wid, req.shadow);
-        }
-    } else {
-        req.element.set_position(pos);
-    }
+    req.element.set_position(pos);
     let pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
 
     if req.size_changed {
@@ -823,7 +716,7 @@ fn apply_move(
     );
 
     MoveOutcome {
-        used_ax: !moved_via_sa || req.size_changed,
+        used_ax: true,
         elapsed_ms,
     }
 }
@@ -832,12 +725,7 @@ fn apply_move(
 mod tests {
     use super::*;
 
-    fn ctx(
-        out: CGRect,
-        on_active_ws: bool,
-        sa_active: bool,
-        hide_corner: HideCorner,
-    ) -> PlacementContext {
+    fn ctx(out: CGRect, on_active_ws: bool, hide_corner: HideCorner) -> PlacementContext {
         PlacementContext {
             output_rect: out,
             visible_rect: CGRect::new(
@@ -848,7 +736,6 @@ mod tests {
             ),
             on_active_ws,
             has_display_below: false,
-            sa_active,
             peek: 1.0,
             hide_corner,
             at_rest: false,
@@ -856,67 +743,33 @@ mod tests {
     }
 
     #[test]
-    fn below_parking_tucks_into_the_corner_at_rest_without_sa() {
+    fn below_parking_tucks_into_the_corner_at_rest() {
         let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
         let below_ws = CGRect::new(100.0, 950.0, 400.0, 800.0);
 
         // While a switch animates, the window slides straight down at its own x...
-        let (r, off) =
-            placement_target_rect(below_ws, false, ctx(out, false, false, HideCorner::Below));
+        let (r, off) = placement_target_rect(below_ws, false, ctx(out, false, HideCorner::Below));
         assert!(off);
         assert_eq!(r.origin.x, 100.0);
 
         // ...and once nothing animates it goes to the corner, not a strip across the bottom.
-        let mut c = ctx(out, false, false, HideCorner::Below);
+        let mut c = ctx(out, false, HideCorner::Below);
         c.at_rest = true;
         let (r, off) = placement_target_rect(below_ws, false, c);
         assert!(off);
         assert_eq!(r.origin.x, 1440.0 - 1.0);
         assert_eq!(r.origin.y, 900.0 - 1.0);
-
-        // With the scripting addition windows park fully off screen, so nothing changes at rest.
-        let mut c = ctx(out, false, true, HideCorner::Below);
-        c.at_rest = true;
-        let (r, _) = placement_target_rect(below_ws, false, c);
-        assert_eq!(r.origin.x, 100.0);
     }
 
     #[test]
-    fn placement_target_parks_offscreen_with_sa_and_tucks_or_corners_without_sa() {
+    fn placement_target_tucks_scrolled_columns_and_corners_hidden_workspaces() {
         let out = CGRect::new(0.0, 0.0, 1440.0, 900.0);
         let left_off = CGRect::new(-500.0, 40.0, 400.0, 800.0);
         let right_off = CGRect::new(1600.0, 40.0, 400.0, 800.0);
         let hidden_below = CGRect::new(100.0, 950.0, 400.0, 800.0);
-        let hidden_above = CGRect::new(100.0, -850.0, 400.0, 800.0);
 
-        // With SA: inactive workspaces park purely vertically at their own X (never sideways).
-        let (r, off) = placement_target_rect(
-            hidden_below,
-            false,
-            ctx(out, false, true, HideCorner::Below),
-        );
-        assert!(off);
-        assert_eq!(r.origin.x, 100.0);
-        assert!(r.origin.y > out.size.height);
-
-        let (r, off) = placement_target_rect(
-            hidden_above,
-            false,
-            ctx(out, false, true, HideCorner::Below),
-        );
-        assert!(off);
-        assert_eq!(r.origin.x, 100.0);
-        assert!(r.origin.y + r.size.height < out.origin.y);
-
-        // With SA: active-workspace scrolled columns still park horizontally at their own Y.
-        let (r, off) =
-            placement_target_rect(right_off, false, ctx(out, true, true, HideCorner::Below));
-        assert!(off);
-        assert!(r.origin.x > out.size.width);
-        assert_eq!(r.origin.y, 40.0);
-
-        // Without SA: active-workspace scrolled windows tuck on their side by `peek` px.
-        let mut c = ctx(out, true, false, HideCorner::Below);
+        // active-workspace scrolled windows tuck on their side by `peek` px.
+        let mut c = ctx(out, true, HideCorner::Below);
         c.peek = 2.0;
         let (r, off) = placement_target_rect(left_off, false, c);
         assert!(off);
@@ -927,20 +780,16 @@ mod tests {
         assert_eq!(r.origin.x, 1440.0 - 2.0);
         assert_eq!(r.origin.y, 40.0);
 
-        // Without SA: explicit BottomLeft still parks in the bottom-left corner.
-        let (r, off) = placement_target_rect(
-            hidden_below,
-            false,
-            ctx(out, false, false, HideCorner::BottomLeft),
-        );
+        // explicit BottomLeft still parks in the bottom-left corner.
+        let (r, off) =
+            placement_target_rect(hidden_below, false, ctx(out, false, HideCorner::BottomLeft));
         assert!(off);
         assert_eq!(r.origin.x, -400.0 + 1.0);
         assert_eq!(r.origin.y, 900.0 - 1.0);
 
         // Visible window inside bounds stays untouched.
         let visible_win = CGRect::new(100.0, 50.0, 400.0, 800.0);
-        let (r, off) =
-            placement_target_rect(visible_win, true, ctx(out, true, false, HideCorner::Below));
+        let (r, off) = placement_target_rect(visible_win, true, ctx(out, true, HideCorner::Below));
         assert!(!off);
         assert_eq!(r.origin.x, 100.0);
         assert_eq!(r.origin.y, 50.0);
@@ -959,14 +808,14 @@ mod tests {
 
             // Hidden window on workspace below parks straight under the bottom edge at its own X.
             let (r, off) =
-                placement_target_rect(below_ws, false, ctx(out, false, false, HideCorner::Below));
+                placement_target_rect(below_ws, false, ctx(out, false, HideCorner::Below));
             assert!(off);
             assert_eq!(r.origin.x, win_x);
             assert_eq!(r.origin.y, out.origin.y + out.size.height - 1.0);
 
             // Hidden tab in a tabbed column on the active workspace also parks below at its own X.
             let (r, off) =
-                placement_target_rect(hidden_tab, false, ctx(out, true, false, HideCorner::Below));
+                placement_target_rect(hidden_tab, false, ctx(out, true, HideCorner::Below));
             assert!(off);
             assert_eq!(r.origin.x, win_x);
             assert_eq!(r.origin.y, out.origin.y + out.size.height - 1.0);
@@ -974,7 +823,7 @@ mod tests {
             // Upward-sliding window clamps Y to the menu bar without moving X sideways.
             let sliding_up = CGRect::new(win_x, out.origin.y - 200.0, 800.0, 900.0);
             let (r, off) =
-                placement_target_rect(sliding_up, true, ctx(out, false, false, HideCorner::Below));
+                placement_target_rect(sliding_up, true, ctx(out, false, HideCorner::Below));
             assert!(!off);
             assert_eq!(r.origin.x, win_x);
             assert_eq!(r.origin.y, out.origin.y + 38.0);
@@ -983,7 +832,7 @@ mod tests {
         // Stacked monitor (another display sits directly below): falls back to BottomRight so the
         // parked window doesn't bleed into the lower display.
         let upper = CGRect::new(0.0, -1440.0, 2560.0, 1440.0);
-        let mut stacked_ctx = ctx(upper, false, false, HideCorner::Below);
+        let mut stacked_ctx = ctx(upper, false, HideCorner::Below);
         stacked_ctx.has_display_below = true;
         let (r, off) = placement_target_rect(
             CGRect::new(200.0, -2000.0, 800.0, 900.0),
@@ -1008,9 +857,6 @@ mod tests {
             target: CGRect::new(0.0, 0.0, 800.0, 600.0),
             frame_changed: true,
             size_changed: false,
-            opacity: 1.0,
-            shadow: true,
-            shadow_changed: false,
             priority,
             is_animating,
             off_screen: priority == MovePriority::Hidden,
@@ -1091,8 +937,7 @@ mod tests {
 
     #[test]
     fn sync_external_frame_suppresses_echo_move_and_preserves_drag_detection() {
-        let sa = Arc::new(ScriptingAddition::new(false));
-        let mut mover = WindowMover::new(sa);
+        let mut mover = WindowMover::new();
         let dragged = CGRect::new(240.0, 160.0, 500.0, 400.0);
 
         // Syncing an external drag updates `last_submitted` without spawning a worker or stamping
@@ -1107,8 +952,6 @@ mod tests {
             42,
             AxElement::system_wide(),
             dragged,
-            1.0,
-            true,
             MoveOptions {
                 priority: MovePriority::FocusedVisible,
                 is_animating: false,

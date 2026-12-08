@@ -99,9 +99,6 @@ pub enum Sub {
     /// Print the built-in macOS default config to stdout.
     DefaultConfig,
 
-    /// Show SIP and Dock scripting-addition status & setup instructions.
-    SaStatus,
-
     /// Move every window that is out of reach (parked at a screen edge or off-screen) back onto
     /// the main display. makiwm runs this itself whenever it exits or crashes.
     Rescue {

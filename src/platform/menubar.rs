@@ -95,8 +95,6 @@ struct MenuState {
     workspaces: Vec<WorkspaceEntry>,
     permissions_ok: bool,
     overview_open: bool,
-    sa_enabled: bool,
-    sa_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,14 +155,7 @@ impl MenuBarIndicator {
         self.target.drain()
     }
 
-    pub fn update(
-        &mut self,
-        workspaces: &[Workspace],
-        permissions_ok: bool,
-        overview_open: bool,
-        sa_enabled: bool,
-        sa_active: bool,
-    ) {
+    pub fn update(&mut self, workspaces: &[Workspace], permissions_ok: bool, overview_open: bool) {
         if !self.enabled {
             return;
         }
@@ -177,8 +168,6 @@ impl MenuBarIndicator {
             workspaces: menu_workspace_entries(workspaces),
             permissions_ok,
             overview_open,
-            sa_enabled,
-            sa_active,
         };
         if self.last_state.as_ref() != Some(&state) {
             self.rebuild_menu(&state);
@@ -204,12 +193,7 @@ impl MenuBarIndicator {
         let menu = NSMenu::initWithTitle(self.mtm.alloc::<NSMenu>(), &NSString::from_str("makiwm"));
         menu.setAutoenablesItems(false);
 
-        let status_text = format_status_header(
-            env!("CARGO_PKG_VERSION"),
-            state.permissions_ok,
-            state.sa_enabled,
-            state.sa_active,
-        );
+        let status_text = format_status_header(env!("CARGO_PKG_VERSION"), state.permissions_ok);
         menu.addItem(&self.disabled_item(&status_text));
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
 
@@ -275,23 +259,13 @@ impl Drop for MenuBarIndicator {
     }
 }
 
-fn format_status_header(
-    version: &str,
-    permissions_ok: bool,
-    sa_enabled: bool,
-    sa_active: bool,
-) -> String {
+fn format_status_header(version: &str, permissions_ok: bool) -> String {
     let perms = if permissions_ok {
         "Permissions OK"
     } else {
         "Permissions missing"
     };
-    if sa_enabled {
-        let sa = if sa_active { "SA active" } else { "SA off" };
-        format!("makiwm v{version} · {perms} · {sa}")
-    } else {
-        format!("makiwm v{version} · {perms}")
-    }
+    format!("makiwm v{version} · {perms}")
 }
 
 fn menu_workspace_entries(workspaces: &[Workspace]) -> Vec<WorkspaceEntry> {
@@ -427,18 +401,14 @@ mod tests {
     }
 
     #[test]
-    fn formats_status_header_with_and_without_sa() {
+    fn formats_status_header() {
         assert_eq!(
-            format_status_header("0.3.0", true, false, false),
+            format_status_header("0.3.0", true),
             "makiwm v0.3.0 · Permissions OK"
         );
         assert_eq!(
-            format_status_header("0.3.0", false, true, false),
-            "makiwm v0.3.0 · Permissions missing · SA off"
-        );
-        assert_eq!(
-            format_status_header("0.3.0", true, true, true),
-            "makiwm v0.3.0 · Permissions OK · SA active"
+            format_status_header("0.3.0", false),
+            "makiwm v0.3.0 · Permissions missing"
         );
     }
 }

@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -35,7 +34,6 @@ use crate::platform::lid::{LidEvent, LidWatcher};
 use crate::platform::mover::{
     placement_target_rect, MoveOptions, MovePriority, PlacementContext, WindowMover,
 };
-use crate::platform::sa::ScriptingAddition;
 use crate::platform::windows::{
     self, DiscoveredWindow, OtherSpacesTracker, WindowEvent, WindowWatcher,
 };
@@ -55,8 +53,6 @@ struct DaemonState {
     wm: Wm<MacWindow>,
     displays: HashMap<String, Display>,
     bind_matcher: Rc<RefCell<BindMatcher>>,
-    sa: Arc<ScriptingAddition>,
-    layout_sa_active: bool,
     mover: WindowMover,
     socket_path: PathBuf,
     dry_run: bool,
@@ -64,7 +60,6 @@ struct DaemonState {
     native_fullscreen_focused: bool,
     focus_tracker: FocusSyncTracker,
     last_config_poll: Instant,
-    last_sa_poll: Instant,
     last_vanished_check: Instant,
     missing_windows: HashSet<u64>,
     other_spaces: OtherSpacesTracker,
@@ -105,11 +100,9 @@ impl DaemonState {
         mtm: MainThreadMarker,
     ) -> Self {
         let clock = Clock::default();
-        let sa = Arc::new(ScriptingAddition::new(config.macos.scripting_addition));
-        let layout_sa_active = sa.is_active();
         let mut wm = Wm::new(clock.clone(), &config);
-        wm.apply_config(&config, layout_sa_active);
-        let mover = WindowMover::new(Arc::clone(&sa));
+        wm.apply_config(&config, false);
+        let mover = WindowMover::new();
         let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
         let overlay_flags = OverlayFlags::new();
         let overlays = (!dry_run).then(|| Overlays::new(mtm, &config, overlay_flags.clone()));
@@ -121,8 +114,6 @@ impl DaemonState {
             wm,
             displays: HashMap::new(),
             bind_matcher,
-            sa,
-            layout_sa_active,
             mover,
             socket_path,
             dry_run,
@@ -130,7 +121,6 @@ impl DaemonState {
             native_fullscreen_focused: false,
             focus_tracker: FocusSyncTracker::default(),
             last_config_poll: Instant::now(),
-            last_sa_poll: Instant::now(),
             last_vanished_check: Instant::now(),
             missing_windows: HashSet::new(),
             other_spaces: OtherSpacesTracker::default(),
@@ -435,13 +425,7 @@ impl DaemonState {
         let perms_ok = self.ax_ready && self.event_tap.is_some();
 
         if let Some(ref mut overlays) = self.overlays {
-            overlays.update_menubar(
-                &workspaces,
-                perms_ok,
-                overview_open,
-                self.config.macos.scripting_addition,
-                self.sa.is_active(),
-            );
+            overlays.update_menubar(&workspaces, perms_ok, overview_open);
         }
 
         if let Some(ref srv) = self.ipc_server {
@@ -452,7 +436,6 @@ impl DaemonState {
     }
 
     fn apply_placements(&mut self, placements: &[WindowPlacement<u64>]) {
-        let sa_active = self.sa.is_active();
         let peek = self.config.macos.off_screen_peek.max(1) as f64;
         let hide_corner = self.config.macos.hide_corner;
         let is_animating = self.wm.layout.are_animations_ongoing(None);
@@ -479,8 +462,7 @@ impl DaemonState {
             self.wake_incoming_workspaces(&switched_outputs);
         }
 
-        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, f32, bool, MoveOptions)> =
-            Vec::new();
+        let mut targets: Vec<(pid_t, CGWindowID, AxElement, CGRect, MoveOptions)> = Vec::new();
         for p in placements {
             if self.other_spaces.managed.contains(&p.id) {
                 continue;
@@ -517,18 +499,11 @@ impl DaemonState {
                     visible_rect,
                     on_active_ws,
                     has_display_below,
-                    sa_active,
                     peek,
                     hide_corner,
                     at_rest: !is_animating,
                 },
             );
-            let opacity = if off_screen {
-                0.0
-            } else {
-                win.effective_opacity()
-            };
-            let shadow = win.effective_shadow();
             let priority = if on_active_ws && !off_screen && p.is_active {
                 MovePriority::FocusedVisible
             } else if on_active_ws && !off_screen {
@@ -541,8 +516,6 @@ impl DaemonState {
                 win.wid,
                 win.element.clone(),
                 target_rect,
-                opacity,
-                shadow,
                 MoveOptions {
                     priority,
                     is_animating,
@@ -553,11 +526,10 @@ impl DaemonState {
 
         // Submit incoming focused windows first, then other visible active-workspace windows,
         // then outgoing/hidden windows last so incoming apps start moving and painting first.
-        targets.sort_by_key(|(_, _, _, _, _, _, opts)| opts.priority);
+        targets.sort_by_key(|(_, _, _, _, opts)| opts.priority);
 
-        for (pid, wid, element, rect, opacity, shadow, opts) in targets {
-            self.mover
-                .set_frame(pid, wid, element, rect, opacity, shadow, opts);
+        for (pid, wid, element, rect, opts) in targets {
+            self.mover.set_frame(pid, wid, element, rect, opts);
         }
     }
 
@@ -628,12 +600,12 @@ impl DaemonState {
     }
 
     fn dispatch_focus(&mut self, pid: pid_t, wid: CGWindowID, el: AxElement, raise: bool) {
-        match focus::focus_window_fast(pid, wid, raise, Some(&self.sa)) {
+        match focus::focus_window_fast(pid, wid, raise) {
             focus::FocusAxWork::RunAx { raise: needs_raise } => {
                 self.mover.focus_window_ax(pid, wid, el, needs_raise);
             }
             focus::FocusAxWork::Fallback => {
-                focus::focus_window(pid, wid, &el, raise, Some(&self.sa));
+                focus::focus_window(pid, wid, &el, raise);
             }
         }
     }
@@ -1310,12 +1282,10 @@ impl DaemonState {
     fn toggle_window_rule_opacity(&mut self, id: u64) {
         if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
             win.toggle_opacity_rule();
-            if !self.sa.is_active() {
-                tracing::debug!(
-                    "toggle-window-rule-opacity toggled for window {id}, \
-                     but window opacity needs the Dock scripting addition"
-                );
-            }
+            tracing::debug!(
+                "toggle-window-rule-opacity toggled for window {id}, but macOS gives makiwm no \
+                 way to change another app's window opacity"
+            );
         }
     }
 
@@ -1339,14 +1309,8 @@ impl DaemonState {
             overlays.apply_config(&cfg);
             overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg);
         }
-        self.sa.set_enabled(cfg.macos.scripting_addition);
-        let sa_now = self.sa.is_active();
-        if sa_now != self.layout_sa_active {
-            self.mover.invalidate_all();
-        }
         *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
-        self.layout_sa_active = sa_now;
-        self.wm.apply_config(&cfg, self.layout_sa_active);
+        self.wm.apply_config(&cfg, false);
         if let Some(ref g) = self.gestures {
             g.set_natural_scroll(cfg.input.touchpad.natural_scroll);
         }
@@ -1505,22 +1469,9 @@ impl DaemonState {
             self.sync_overlays();
         }
 
-        if self.sa.is_active() != self.layout_sa_active {
-            self.layout_sa_active = self.sa.is_active();
-            self.wm.apply_config(&self.config, self.layout_sa_active);
-        }
-
         if self.last_config_poll.elapsed() >= Duration::from_secs(1) {
             self.last_config_poll = Instant::now();
             self.poll_permissions_and_config(self_rc);
-        }
-
-        if self.last_sa_poll.elapsed() >= Duration::from_secs(5) {
-            self.last_sa_poll = Instant::now();
-            if self.sa.reprobe_if_needed() {
-                self.mover.invalidate_all();
-                self.commit_and_sync(false);
-            }
         }
 
         if self.space_rescan_at.is_some_and(|at| Instant::now() >= at) {
@@ -1866,15 +1817,11 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
     );
     println!("  Configured binds:        {}", config.binds.0.len());
     println!(
-        "  Scripting addition cfg:  {} (hide-corner={:?}, peek={}px, fps={})",
-        config.macos.scripting_addition,
-        config.macos.hide_corner,
-        config.macos.off_screen_peek,
-        config.macos.animation_fps
+        "  Parking:                 hide-corner={:?}, peek={}px, fps={}",
+        config.macos.hide_corner, config.macos.off_screen_peek, config.macos.animation_fps
     );
 
     let state = DaemonState::new(config, watcher, ipc::default_socket_path(), true, mtm);
-    println!("  SA socket active:        {}", state.sa.is_active());
 
     println!("\nDisplays ({}):", state.displays.len());
     for disp in state.displays.values() {

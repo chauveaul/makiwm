@@ -68,12 +68,9 @@ input {
 
 // macOS-specific makiwm settings.
 macos {
-    // Enable the yabai-style Dock scripting addition (requires SIP disabled).
-    // scripting-addition
-
-    // Where windows on inactive workspaces are parked without the scripting addition:
-    // "below" (default, keeps each window's X so vertical moves stay vertical),
-    // "bottom-right", or "bottom-left".
+    // Where windows on inactive workspaces are parked:
+    // "below" (default: straight down at each window's X while sliding, so vertical moves
+    // stay vertical, then the bottom-right corner at rest), "bottom-right", or "bottom-left".
     hide-corner "below"
 
     // Pixels of a parked window kept visible on screen.

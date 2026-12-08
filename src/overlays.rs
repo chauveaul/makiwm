@@ -335,11 +335,8 @@ impl Overlays {
         workspaces: &[IpcWorkspace],
         perms_ok: bool,
         overview_open: bool,
-        sa_enabled: bool,
-        sa_active: bool,
     ) {
-        self.menubar
-            .update(workspaces, perms_ok, overview_open, sa_enabled, sa_active);
+        self.menubar.update(workspaces, perms_ok, overview_open);
     }
 
     pub fn drain_menu_actions(&self) -> Vec<MenuAction> {

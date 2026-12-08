@@ -1,7 +1,7 @@
 //! Bringing windows back on screen when makiwm stops.
 //!
 //! While it runs, makiwm parks windows of other workspaces and scrolled-away columns at a screen
-//! edge or corner (or fully off-screen with the scripting addition). If it exits, by quitting,
+//! edge or corner (or fully off-screen). If it exits, by quitting,
 //! being stopped or crashing, those windows would stay out of reach. So the daemon starts a
 //! watchdog, `makiwm rescue --after-exit <pid>`, in its own process group: once the daemon is
 //! gone, however that happened, it moves every window that is mostly off-screen back onto the
@@ -385,7 +385,7 @@ mod tests {
 
         // Tucked against the left edge.
         assert!(target(CGRect::new(-879.0, 54.0, 880.0, 1100.0), 0).is_some());
-        // Fully off-screen, as with the scripting addition.
+        // Fully off-screen.
         assert!(target(CGRect::new(3800.0, 54.0, 880.0, 1100.0), 0).is_some());
     }
 

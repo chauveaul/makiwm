@@ -1,6 +1,6 @@
 //! Focusing and raising macOS windows.
 //!
-//! Uses yabai's private SkyLight sequence (`_SLPSSetFrontProcessWithOptions` +
+//! Uses the private SkyLight sequence also used by yabai (`_SLPSSetFrontProcessWithOptions` +
 //! `SLPSPostEventRecordTo` make-key-window) so we can focus a specific window cleanly without
 //! dragging every other window of the same app to the front. Falls back to `NSRunningApplication`
 //! + `AXRaise` if SkyLight symbols are unavailable.
@@ -12,7 +12,6 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 
 use super::ax::AxElement;
 use super::ffi::*;
-use super::sa::ScriptingAddition;
 
 #[derive(Debug, Default)]
 struct LastFocus {
@@ -65,16 +64,11 @@ pub enum FocusAxWork {
 }
 
 /// Runs the fast, non-blocking SkyLight half of focusing `wid` on the main thread
-/// (`_SLPSSetFrontProcessWithOptions` + `SLPSPostEventRecordTo`, plus SA raise when active).
+/// (`_SLPSSetFrontProcessWithOptions` + `SLPSPostEventRecordTo`).
 ///
 /// Returns [`FocusAxWork::RunAx`] so the slow `AXMain`/`AXRaise` round trips can execute on the
 /// target app's mover worker thread without blocking animations or other apps.
-pub fn focus_window_fast(
-    pid: pid_t,
-    wid: CGWindowID,
-    raise: bool,
-    sa: Option<&ScriptingAddition>,
-) -> FocusAxWork {
+pub fn focus_window_fast(pid: pid_t, wid: CGWindowID, raise: bool) -> FocusAxWork {
     let sl = skylight();
     let (Some(psn), Some(set_front)) = (psn_for_pid(pid), sl.set_front_process_with_options) else {
         return FocusAxWork::Fallback;
@@ -107,28 +101,18 @@ pub fn focus_window_fast(
     unsafe { set_front(&psn, wid, kCPSUserGenerated) };
     make_key_window(&psn, wid);
 
-    let raised_via_sa = raise && sa.is_some_and(|s| s.focus_window(wid));
-
     let mut guard = LAST_FOCUS.lock().unwrap();
     guard.psn = psn;
     guard.wid = wid;
 
-    FocusAxWork::RunAx {
-        raise: raise && !raised_via_sa,
-    }
+    FocusAxWork::RunAx { raise }
 }
 
 /// Focuses `window` (owned by `pid`, with `CGWindowID` `wid`).
 ///
-/// When `raise` is true, also raises the window above siblings (`AXRaise` / SA focus).
-pub fn focus_window(
-    pid: pid_t,
-    wid: CGWindowID,
-    window: &AxElement,
-    raise: bool,
-    sa: Option<&ScriptingAddition>,
-) {
-    match focus_window_fast(pid, wid, raise, sa) {
+/// When `raise` is true, also raises the window above siblings (`AXRaise`).
+pub fn focus_window(pid: pid_t, wid: CGWindowID, window: &AxElement, raise: bool) {
+    match focus_window_fast(pid, wid, raise) {
         FocusAxWork::RunAx { raise: needs_raise } => {
             let _ = window.set_bool("AXMain", true);
             if needs_raise {

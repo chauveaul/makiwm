@@ -2,7 +2,6 @@
 //!
 //! ```kdl
 //! macos {
-//!     scripting-addition            // use the Dock scripting addition (requires SIP off)
 //!     hide-corner "bottom-right"    // or "bottom-left"
 //!     off-screen-peek 1             // px of a parked window left on screen
 //!     animation-fps 120
@@ -18,21 +17,23 @@ use crate::utils::{Flag, MergeWith};
 /// How keyboard workspace switches look.
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceSwitchMode {
-    /// Instant without the scripting addition, animated with it.
+    /// Instant while every window move goes through Accessibility, animated once makiwm can
+    /// move windows directly.
     #[default]
     Auto,
-    /// niri's vertical slide. Without the scripting addition every window is moved through
-    /// Accessibility each frame, which slower apps can't keep up with.
+    /// niri's vertical slide. Every window is moved through Accessibility each frame, which
+    /// slower apps can't keep up with.
     Animated,
     /// Windows jump straight to their new place.
     Instant,
 }
 
 impl WorkspaceSwitchMode {
-    /// Whether switches should be animated, given whether the scripting addition is active.
-    pub fn animated(self, scripting_addition_active: bool) -> bool {
+    /// Whether switches should be animated, given whether makiwm can move windows without
+    /// Accessibility (it can't yet: always `false` today).
+    pub fn animated(self, direct_moves: bool) -> bool {
         match self {
-            Self::Auto => scripting_addition_active,
+            Self::Auto => direct_moves,
             Self::Animated => true,
             Self::Instant => false,
         }
@@ -51,7 +52,7 @@ pub enum BannerPosition {
     BottomCenter,
 }
 
-/// Where windows on inactive workspaces are parked when the scripting addition is not active.
+/// Where windows on inactive workspaces are parked.
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum HideCorner {
     /// Tuck under the bottom edge at each window's own horizontal column position so workspace
@@ -64,7 +65,8 @@ pub enum HideCorner {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Macos {
-    /// Use the yabai-style Dock scripting addition (only works with SIP disabled).
+    /// Removed: makiwm no longer uses yabai's Dock scripting addition. Still parsed so older
+    /// configs load; setting it only produces a warning.
     pub scripting_addition: bool,
     pub hide_corner: HideCorner,
     /// Pixels of a parked window that remain visible on screen.

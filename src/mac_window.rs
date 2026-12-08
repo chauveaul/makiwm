@@ -85,21 +85,6 @@ impl MacWindow {
         win
     }
 
-    pub fn effective_opacity(&self) -> f32 {
-        if self.ignoring_opacity_rule.get() {
-            1.0
-        } else {
-            self.rules.opacity.unwrap_or(1.0).clamp(0.0, 1.0)
-        }
-    }
-
-    /// Returns `false` when a matching `window-rule` explicitly sets `shadow { off; }`.
-    /// macOS windows have native drop shadows on by default unless disabled via the scripting
-    /// addition.
-    pub fn effective_shadow(&self) -> bool {
-        !self.rules.shadow.off
-    }
-
     pub fn toggle_opacity_rule(&self) {
         self.ignoring_opacity_rule
             .set(!self.ignoring_opacity_rule.get());

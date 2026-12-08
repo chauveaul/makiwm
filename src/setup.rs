@@ -299,7 +299,7 @@ pub fn uninstall_autostart() -> Result<()> {
 }
 
 /// Prints a single, paste-friendly diagnostic report covering version, signing, permissions,
-/// autostart, scripting addition, config, live daemon IPC, and log/session paths.
+/// autostart, config, live daemon IPC, and log/session paths.
 pub fn run_doctor(config_path: Option<PathBuf>, socket: Option<PathBuf>) -> Result<()> {
     let exe = std::env::current_exe().ok();
     let app_bundle = crate::platform::running_app_bundle().or_else(|| {
@@ -340,10 +340,8 @@ pub fn run_doctor(config_path: Option<PathBuf>, socket: Option<PathBuf>) -> Resu
 
     println!("\nConfig:");
     let cfg_path = resolve_config_path(config_path);
-    let mut sa_configured = false;
     match cfg_path.load().config {
         Ok(cfg) => {
-            sa_configured = cfg.macos.scripting_addition;
             let warnings = crate::compat::config_warnings(&cfg);
             println!(
                 "  Status:      valid ({} binds, mod={:?}, menubar={}, restore-layout={}, restart-on-crash={})",
@@ -369,19 +367,6 @@ pub fn run_doctor(config_path: Option<PathBuf>, socket: Option<PathBuf>) -> Resu
             );
         }
     }
-
-    println!("\nScripting Addition:");
-    let sip = sip_summary();
-    let sa_info = crate::platform::sa::ScriptingAddition::new(false).handshake();
-    println!("  SIP:         {sip}");
-    println!("  Config:      scripting-addition = {sa_configured}");
-    println!(
-        "  SA socket:   {}",
-        match sa_info {
-            Some(info) => format!("active (v{}, caps=0x{:x})", info.version, info.capabilities),
-            None => "not loaded".to_string(),
-        }
-    );
 
     println!("\nDaemon & IPC:");
     let sock_path = socket
@@ -474,18 +459,6 @@ fn codesign_summary(path: &Path) -> String {
         (None, Some(auth)) => auth,
         (None, None) => "unsigned or unknown".to_string(),
     }
-}
-
-fn sip_summary() -> String {
-    let Ok(out) = Command::new("/usr/bin/csrutil").arg("status").output() else {
-        return "unknown".to_string();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_string()
 }
 
 #[cfg(test)]

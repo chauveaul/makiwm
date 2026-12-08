@@ -333,16 +333,13 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
 }
 
 impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
-    /// Applies the config to the layout. Without the scripting addition, makiwm moves every
-    /// window through Accessibility on each animation frame, which slower apps (Electron) can't
-    /// keep up with, and windows can't slide above the menu bar. So unless
-    /// `macos { workspace-switch }` asks for the slide, workspace switches are made instant by
-    /// turning their animation off.
-    pub fn apply_config(&mut self, config: &Config, scripting_addition_active: bool) {
-        let animated = config
-            .macos
-            .workspace_switch
-            .animated(scripting_addition_active);
+    /// Applies the config to the layout. Without direct window moves (`direct_moves`, never
+    /// available today), makiwm moves every window through Accessibility on each animation
+    /// frame, which slower apps (Electron) can't keep up with, and windows can't slide above the
+    /// menu bar. So unless `macos { workspace-switch }` asks for the slide, workspace switches
+    /// are made instant by turning their animation off.
+    pub fn apply_config(&mut self, config: &Config, direct_moves: bool) {
+        let animated = config.macos.workspace_switch.animated(direct_moves);
         self.layout.update_config_with(config, |options| {
             if !animated {
                 options.animations.workspace_switch.0.off = true;
@@ -2198,8 +2195,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn workspace_switches_are_instant_without_the_scripting_addition() {
-        // (mode, scripting addition active, switch animated)
+    fn workspace_switches_are_instant_without_direct_moves() {
+        // (mode, direct window moves, switch animated)
         let cases = [
             ("auto", false, false),
             ("auto", true, true),
@@ -2232,7 +2229,7 @@ pub(crate) mod tests {
             assert_eq!(
                 render_idx < 1.0,
                 animated,
-                "workspace-switch {mode:?}, scripting addition {sa}: render idx {render_idx}"
+                "workspace-switch {mode:?}, direct moves {sa}: render idx {render_idx}"
             );
         }
     }
