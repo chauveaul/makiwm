@@ -24,6 +24,11 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BINARY" "$APP_DIR/Contents/MacOS/makiwm"
 chmod +x "$APP_DIR/Contents/MacOS/makiwm"
 
+DOCK_DYLIB="${4:-$(dirname "$BINARY")/libmakiwm_dock.dylib}"
+if [[ -f "$DOCK_DYLIB" ]]; then
+  cp "$DOCK_DYLIB" "$APP_DIR/Contents/MacOS/libmakiwm_dock.dylib"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -77,7 +82,12 @@ rm -f "$ZIP_PATH" "$TAR_PATH"
 
 STAGE_DIR="$(mktemp -d)"
 cp "$BINARY" LICENSE README.md "$STAGE_DIR/"
-tar -czf "$TAR_PATH" -C "$STAGE_DIR" makiwm LICENSE README.md
+TAR_FILES=(makiwm LICENSE README.md)
+if [[ -f "$DOCK_DYLIB" ]]; then
+  cp "$DOCK_DYLIB" "$STAGE_DIR/libmakiwm_dock.dylib"
+  TAR_FILES+=(libmakiwm_dock.dylib)
+fi
+tar -czf "$TAR_PATH" -C "$STAGE_DIR" "${TAR_FILES[@]}"
 rm -rf "$STAGE_DIR"
 
 (cd "$OUT_DIR" && shasum -a 256 "$(basename "$TAR_PATH")" "$(basename "$ZIP_PATH")" > checksums.txt)

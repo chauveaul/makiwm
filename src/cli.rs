@@ -316,8 +316,21 @@ mod tests {
 pub enum PluginAction {
     /// Show whether the plug-in can be loaded and whether it's connected.
     Status,
-    /// Load the plug-in into the Dock (needs sudo).
-    Load,
-    /// Unload the plug-in from the Dock.
+    /// Load the plug-in into the Dock (needs sudo, or a sudoers rule from `plugin sudoers`).
+    Load {
+        /// Retry even if this exact payload build failed to load last time.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Unload the plug-in from the Dock and pause auto-reload until the next `plugin load`.
     Unload,
+    /// Print, install, or remove the optional sudoers rule for passwordless Dock reloads.
+    Sudoers {
+        /// Install `/etc/sudoers.d/makiwm-plugin` (needs sudo; validated with visudo).
+        #[arg(long, conflicts_with = "remove")]
+        install: bool,
+        /// Remove `/etc/sudoers.d/makiwm-plugin` (needs sudo).
+        #[arg(long)]
+        remove: bool,
+    },
 }

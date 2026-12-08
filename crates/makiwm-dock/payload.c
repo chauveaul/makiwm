@@ -15,6 +15,7 @@
 // Build:  see build.sh  (clang -arch arm64e -dynamiclib -framework SkyLight ...)
 
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,12 +23,15 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 // ---- wire protocol (mirror of makiwm-dock-ipc) ----
 #define PROTOCOL_VERSION 1
 #define MAX_BODY_LEN 256
+#define MAX_CLIENTS 8
+#define FRAME_BUF_SIZE (4 + MAX_BODY_LEN)
 #define CAP_MOVE (1u << 0)
 
 #define OP_HANDSHAKE 0x01
@@ -94,29 +98,27 @@ static void wr_u32(uint8_t *b, uint32_t v) {
 static int write_frame(int fd, const uint8_t *body, uint32_t len) {
     uint8_t header[4];
     wr_u32(header, len);
-    if (write(fd, header, 4) != 4) {
-        return -1;
-    }
     uint32_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, body + off, len - off);
+    while (off < 4) {
+        ssize_t n = write(fd, header + off, 4 - off);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n <= 0) {
             return -1;
         }
         off += (uint32_t)n;
     }
-    return 0;
-}
-
-// Reads exactly n bytes. Returns 0 on success, -1 on EOF/error.
-static int read_exact(int fd, uint8_t *buf, uint32_t n) {
-    uint32_t off = 0;
-    while (off < n) {
-        ssize_t r = read(fd, buf + off, n - off);
-        if (r <= 0) {
+    off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, body + off, len - off);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
             return -1;
         }
-        off += (uint32_t)r;
+        off += (uint32_t)n;
     }
     return 0;
 }
@@ -162,23 +164,64 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
     }
 }
 
-// Serves one connection until the peer disconnects.
-static void handle_conn(int fd) {
+typedef struct {
+    int fd;
+    uint8_t buf[FRAME_BUF_SIZE];
+    uint32_t used;
+} client_t;
+
+static void close_client(client_t *c) {
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    c->used = 0;
+}
+
+// Reads available bytes from a client and dispatches every complete frame. Closes the slot on EOF,
+// oversize frame, or write failure.
+static void pump_client(client_t *c) {
     for (;;) {
-        uint8_t header[4];
-        if (read_exact(fd, header, 4) != 0) {
+        if (c->used >= FRAME_BUF_SIZE) {
+            close_client(c);
             return;
         }
-        uint32_t len = rd_u32(header);
-        if (len > MAX_BODY_LEN) {
+        ssize_t n = recv(c->fd, c->buf + c->used, FRAME_BUF_SIZE - c->used, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            close_client(c);
             return;
         }
-        uint8_t body[MAX_BODY_LEN];
-        if (len > 0 && read_exact(fd, body, len) != 0) {
+        if (n == 0) {
+            close_client(c);
             return;
         }
-        if (handle_body(fd, body, len) != 0) {
-            return;
+        c->used += (uint32_t)n;
+
+        while (c->used >= 4) {
+            uint32_t len = rd_u32(c->buf);
+            if (len > MAX_BODY_LEN) {
+                close_client(c);
+                return;
+            }
+            uint32_t frame_len = 4 + len;
+            if (c->used < frame_len) {
+                break;
+            }
+            if (handle_body(c->fd, c->buf + 4, len) != 0) {
+                close_client(c);
+                return;
+            }
+            uint32_t rem = c->used - frame_len;
+            if (rem > 0) {
+                memmove(c->buf, c->buf + frame_len, rem);
+            }
+            c->used = rem;
         }
     }
 }
@@ -207,6 +250,15 @@ static void make_parent_dir(void) {
 
 static int errno_is_retryable(void) { return errno == EINTR || errno == ECONNABORTED; }
 
+static void configure_client_fd(int fd) {
+    // Prevent SIGPIPE from killing the Dock if a client disconnects mid-write.
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    // Bound writes so a wedged client can't stall other clients.
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static void *serve_thread(void *arg) {
     (void)arg;
     char path[1024];
@@ -229,20 +281,88 @@ static void *serve_thread(void *arg) {
         return NULL;
     }
     chmod(path, 0600);
-    if (listen(srv, 4) != 0) {
+    if (listen(srv, MAX_CLIENTS) != 0) {
         close(srv);
         return NULL;
     }
+
+    client_t clients[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i].fd = -1;
+        clients[i].used = 0;
+    }
+
+    // Serve multiple concurrent clients (e.g. the daemon holding a persistent connection while
+    // `makiwm plugin status` probes) without spawning extra threads inside the Dock.
     for (;;) {
-        int fd = accept(srv, NULL, NULL);
-        if (fd < 0) {
-            if (errno_is_retryable()) {
+        struct pollfd pfds[1 + MAX_CLIENTS];
+        int slot_for[1 + MAX_CLIENTS];
+        nfds_t nfds = 0;
+
+        pfds[nfds].fd = srv;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        slot_for[nfds] = -1;
+        nfds++;
+
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].fd >= 0) {
+                pfds[nfds].fd = clients[i].fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                slot_for[nfds] = i;
+                nfds++;
+            }
+        }
+
+        int ready = poll(pfds, nfds, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        handle_conn(fd);
-        close(fd);
+
+        if (pfds[0].revents & POLLIN) {
+            int fd = accept(srv, NULL, NULL);
+            if (fd < 0) {
+                if (!errno_is_retryable()) {
+                    break;
+                }
+            } else {
+                configure_client_fd(fd);
+                int placed = 0;
+                for (int i = 0; i < MAX_CLIENTS; i++) {
+                    if (clients[i].fd < 0) {
+                        clients[i].fd = fd;
+                        clients[i].used = 0;
+                        placed = 1;
+                        break;
+                    }
+                }
+                if (!placed) {
+                    close(fd);
+                }
+            }
+        }
+
+        for (nfds_t k = 1; k < nfds; k++) {
+            short re = pfds[k].revents;
+            if (re == 0) {
+                continue;
+            }
+            client_t *c = &clients[slot_for[k]];
+            if (re & POLLIN) {
+                pump_client(c);
+            }
+            if (c->fd >= 0 && (re & (POLLHUP | POLLERR | POLLNVAL))) {
+                close_client(c);
+            }
+        }
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        close_client(&clients[i]);
     }
     close(srv);
     return NULL;

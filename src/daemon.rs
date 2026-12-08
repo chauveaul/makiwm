@@ -40,6 +40,7 @@ use crate::platform::windows::{
     self, DiscoveredWindow, OtherSpacesTracker, WindowEvent, WindowWatcher,
 };
 use crate::platform::{RunLoopSource, RunLoopTimer};
+use crate::plugin_cmd::DockReloader;
 use crate::session::{self, LayoutSnapshot};
 use crate::wm::{hit_placement, ExternalFocusAction, FocusSyncTracker, FocusTarget, Wm};
 
@@ -58,6 +59,8 @@ struct DaemonState {
     mover: WindowMover,
     /// makiwm's own Dock plug-in (MAKI-65): direct window moves when it's loaded.
     dock_plugin: Arc<DockPlugin>,
+    /// Reloads the plug-in in the background when the Dock restarts (MAKI-68).
+    dock_reloader: DockReloader,
     /// Whether the last placement pass ran with direct moves; a change re-places every window.
     direct_moves_active: bool,
     socket_path: PathBuf,
@@ -108,7 +111,9 @@ impl DaemonState {
         let clock = Clock::default();
         let mut wm = Wm::new(clock.clone(), &config);
         wm.apply_config(&config, false);
-        let dock_plugin = Arc::new(DockPlugin::new(config.macos.dock_plugin && !dry_run));
+        let plugin_enabled = config.macos.dock_plugin && !dry_run;
+        let dock_plugin = Arc::new(DockPlugin::new(plugin_enabled));
+        let dock_reloader = DockReloader::new(plugin_enabled);
         let mover =
             WindowMover::with_direct_moves(Arc::clone(&dock_plugin) as Arc<dyn DirectMoves>);
         let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
@@ -124,6 +129,7 @@ impl DaemonState {
             bind_matcher,
             mover,
             dock_plugin,
+            dock_reloader,
             direct_moves_active: false,
             socket_path,
             dry_run,
@@ -1321,8 +1327,9 @@ impl DaemonState {
             overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg);
         }
         *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
-        self.dock_plugin
-            .set_enabled(cfg.macos.dock_plugin && !self.dry_run);
+        let plugin_enabled = cfg.macos.dock_plugin && !self.dry_run;
+        self.dock_plugin.set_enabled(plugin_enabled);
+        self.dock_reloader.set_enabled(plugin_enabled);
         self.wm.apply_config(&cfg, self.direct_moves_active);
         if let Some(ref g) = self.gestures {
             g.set_natural_scroll(cfg.input.touchpad.natural_scroll);
@@ -1489,6 +1496,11 @@ impl DaemonState {
 
         self.dock_plugin.reprobe_if_due();
         let direct = self.dock_plugin.is_active();
+        if direct {
+            self.dock_reloader.on_connected();
+        } else {
+            self.dock_reloader.maybe_reload(&self.dock_plugin);
+        }
         if direct != self.direct_moves_active {
             self.direct_moves_active = direct;
             self.wm.apply_config(&self.config, direct);

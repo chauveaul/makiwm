@@ -38,6 +38,11 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Build Dock plug-in payload (arm64e)
+        run: |
+          chmod +x crates/makiwm-dock/build.sh
+          crates/makiwm-dock/build.sh release
+
       - name: Package CLI tarball and makiwm.app bundle
         run: |
           chmod +x scripts/package-app.sh

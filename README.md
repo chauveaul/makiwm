@@ -133,11 +133,18 @@ makiwm moves every window through macOS Accessibility (a synchronous round trip 
 
 makiwm needs no other window manager, plug-in or SIP change. A `scripting-addition` line left in an older config is ignored with a warning.
 
-### makiwm's own Dock plug-in (in progress)
+### makiwm's own Dock plug-in
 
-Only the Dock can move other apps' windows without those limits. makiwm is getting its own optional Dock plug-in (no yabai): with it loaded, hidden windows park fully off screen, workspace switches slide all the way up and down, and moves skip the round trip into each app. It will need SIP partly disabled (debugging restrictions off) and, on Apple Silicon, the `-arm64e_preview_abi` boot argument.
+Only the Dock can move other apps' windows without those limits. makiwm ships an optional Dock plug-in (`crates/makiwm-dock`, no yabai): with it loaded, hidden windows park fully off screen, workspace switches slide all the way up and down, and moves skip the round trip into each app. It needs SIP partly disabled (debugging restrictions off) and, on Apple Silicon, the `-arm64e_preview_abi` boot argument.
 
-The plug-in itself isn't built yet. makiwm already looks for it on `~/Library/Application Support/makiwm/dock.sock` and falls back to Accessibility whenever it's missing. `makiwm plugin status` shows whether your Mac meets the requirements; `macos { dock-plugin false; }` stops makiwm from ever contacting it.
+Build and load it with:
+```sh
+crates/makiwm-dock/build.sh          # builds arm64e libmakiwm_dock.dylib next to makiwm
+sudo makiwm plugin load              # injects into Dock.app via lldb + dlopen
+sudo makiwm plugin sudoers --install # optional: passwordless auto-reload when the Dock restarts
+```
+
+makiwm looks for the plug-in on `~/Library/Application Support/makiwm/dock.sock` and falls back to Accessibility whenever it's missing. `makiwm plugin status` shows requirements, connection, and auto-reload status; `makiwm plugin unload` drops it cleanly; `macos { dock-plugin false; }` stops makiwm from ever contacting it.
 
 ## Troubleshooting
 

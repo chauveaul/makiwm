@@ -28,6 +28,7 @@ mkdir -p "$root/target/$profile"
 
 echo "building $out (arm64e)"
 clang -arch arm64e -dynamiclib -O2 -Wall -Wextra \
+    -install_name @rpath/libmakiwm_dock.dylib \
     -framework SkyLight -F /System/Library/PrivateFrameworks \
     -o "$out" "$here/payload.c"
 # Ad-hoc sign so the Dock's library validation accepts it on a SIP-relaxed Mac.
@@ -38,13 +39,16 @@ if [ "$selftest" -eq 1 ]; then
     echo "running wire-protocol self-test"
     tb="$root/target/$profile/makiwm-dock-selftest"
     clang -DMAKIWM_DOCK_STANDALONE -O0 -Wall -Wextra -o "$tb" "$here/payload.c"
-    sock="$HOME/Library/Application Support/makiwm/dock.sock"
-    rm -f "$sock"
-    "$tb" &
+    ( cd "$root" && cargo build -q -p makiwm-dock-ipc --example send )
+    tmp="/tmp/mkdock-selftest-$$"
+    mkdir -p "$tmp/Library/Application Support/makiwm"
+    HOME="$tmp" "$tb" &
     pid=$!
-    sleep 0.5
-    ( cd "$root" && cargo run -q -p makiwm-dock-ipc --example send -- 42 -1767 1200 )
+    trap 'kill "$pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT INT TERM
+    sleep 0.3
+    HOME="$tmp" "$root/target/debug/examples/send" 42 -1767 1200
     kill "$pid" 2>/dev/null || true
-    rm -f "$sock"
+    rm -rf "$tmp"
+    trap - EXIT INT TERM
     echo "self-test done"
 fi

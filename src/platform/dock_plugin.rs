@@ -11,6 +11,7 @@
 //! handshake every few seconds.
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,10 +152,39 @@ impl DockPlugin {
         self.state.lock().ok()?.info
     }
 
-    /// Connects and handshakes if not connected and the last attempt is old enough. Returns
-    /// `true` when the plug-in just became usable, so the caller can re-place every window.
+    /// Clears the probe backoff so the next `reprobe_if_due` connects right away (e.g. right
+    /// after [`crate::plugin_cmd::DockReloader`] reloads the plug-in into a restarted Dock).
+    pub fn request_immediate_probe(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_probe = None;
+        }
+    }
+
+    /// Connects and handshakes if not connected and the last attempt is old enough. While
+    /// connected, also checks whether the Dock closed its end of the socket so an idle Dock
+    /// restart is detected without waiting for the next window move. Returns `true` when the
+    /// plug-in just became usable, so the caller can re-place every window.
     pub fn reprobe_if_due(&self) -> bool {
-        if self.is_active() || !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.is_active() {
+            let dead = {
+                let Ok(mut state) = self.state.lock() else {
+                    return false;
+                };
+                if state
+                    .last_probe
+                    .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
+                {
+                    return false;
+                }
+                state.last_probe = Some(Instant::now());
+                state.conn.as_ref().is_none_or(peer_closed)
+            };
+            if dead {
+                self.disconnect("Dock closed the connection");
+            }
             return false;
         }
         {
@@ -283,6 +313,32 @@ impl std::fmt::Display for RoundTripError {
             Self::Decode(err) => write!(f, "{err}"),
         }
     }
+}
+
+/// Non-blocking liveness check: returns `true` when the peer has closed or reset the socket.
+/// Uses `MSG_PEEK | MSG_DONTWAIT`, so any unread bytes remain untouched.
+fn peer_closed(conn: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: `conn` is an open socket fd and `byte` is a valid 1-byte buffer.
+    let n = unsafe {
+        libc::recv(
+            conn.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        return !matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        );
+    }
+    false
 }
 
 fn round_trip(conn: &mut UnixStream, req: &Request) -> Result<Response, RoundTripError> {
@@ -437,6 +493,28 @@ mod tests {
         let _listener = UnixListener::bind(&path).unwrap();
         let plugin = DockPlugin::with_socket(path, false);
         assert!(matches!(plugin.probe(), Err(ProbeError::Disabled)));
+        assert!(!plugin.reprobe_if_due());
+        assert!(!plugin.is_active());
+    }
+
+    #[test]
+    fn idle_disconnect_is_detected_on_liveness_check() {
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("dock.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap();
+            assert!(n > 0);
+            conn.write_all(&good_handshake().encode()).unwrap();
+            // Drop `conn` immediately to simulate the Dock restarting while idle.
+        });
+        let plugin = DockPlugin::with_socket(path, true);
+        plugin.probe().unwrap();
+        server.join().unwrap();
+        assert!(plugin.is_active());
+        plugin.request_immediate_probe();
         assert!(!plugin.reprobe_if_due());
         assert!(!plugin.is_active());
     }

@@ -28,6 +28,7 @@ class Makiwm < Formula
 
   def install
     bin.install "makiwm"
+    lib.install "libmakiwm_dock.dylib" if File.exist?("libmakiwm_dock.dylib")
   end
 
   service do
