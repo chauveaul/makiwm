@@ -1623,7 +1623,13 @@ impl DaemonState {
         back_pids.dedup();
         for pid in back_pids {
             let (app_id, app_name) = windows::app_info_for_pid(pid);
-            for w in windows::enumerate_app_windows(pid, &app_id, &app_name) {
+            let Some(found) = windows::enumerate_app_windows(pid, &app_id, &app_name) else {
+                if let Some(watcher) = self.watcher.as_mut() {
+                    watcher.mark_unresponsive(pid);
+                }
+                continue;
+            };
+            for w in found {
                 if !w.is_minimized && !w.is_native_fullscreen {
                     self.add_discovered_window(w, false);
                     changed = true;
