@@ -322,6 +322,12 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
     pub switcher: Option<Switcher>,
     /// Scope the switcher had when it last closed; it reopens with it.
     last_switcher_scope: MruScope,
+    /// macOS focus is on a window makiwm doesn't manage (native fullscreen, another desktop,
+    /// an app with no windows): the layout's focused window is then only the one focused last.
+    focus_outside_layout: bool,
+    /// A window was picked while focus was outside the layout, so the platform must focus it
+    /// even if it's already the layout's focused window.
+    refocus_requested: bool,
     pub hotkey_overlay_open: bool,
     pub active_drag: Option<ActiveDrag>,
 }
@@ -353,6 +359,8 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             last_focused_for_urgency: None,
             switcher: None,
             last_switcher_scope: MruScope::All,
+            focus_outside_layout: false,
+            refocus_requested: false,
             hotkey_overlay_open: !config.hotkey_overlay.skip_at_startup,
             active_drag: None,
         }
@@ -737,11 +745,51 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         self.set_window_urgent(id, next)
     }
 
+    /// The window that really has focus: the layout's focused window, or none while macOS
+    /// focus is on a window outside the layout.
+    pub fn focused_window(&self) -> Option<u64> {
+        if self.focus_outside_layout {
+            None
+        } else {
+            self.layout.focus_window_id().copied()
+        }
+    }
+
+    pub fn is_focus_outside_layout(&self) -> bool {
+        self.focus_outside_layout
+    }
+
+    /// Records whether macOS focus is on a window outside the layout. The layout keeps its
+    /// focused window either way, as the one to go back to.
+    pub fn set_focus_outside_layout(&mut self, outside: bool) {
+        self.focus_outside_layout = outside;
+    }
+
+    /// Whether a window was picked that the platform must focus even if the layout's focus
+    /// didn't change. Clears the request.
+    pub fn take_refocus_request(&mut self) -> bool {
+        std::mem::take(&mut self.refocus_requested)
+    }
+
+    /// Focuses a window picked by the user (switcher, `focus-window-previous`). With focus
+    /// outside the layout, the pick may be the layout's focused window already, so ask the
+    /// platform to focus it anyway.
+    fn activate_picked(&mut self, id: u64) {
+        if !self.layout.has_window(&id) {
+            return;
+        }
+        self.layout.activate_window(&id);
+        if self.focus_outside_layout {
+            self.focus_outside_layout = false;
+            self.refocus_requested = true;
+        }
+    }
+
     /// Records the current focus in the recently-used history and applies a debounced stamp
     /// that is due. Also clears urgency when focus moves onto an urgent window.
     pub fn track_focus(&mut self, config: &Config, now: Instant) {
         let debounce = Duration::from_millis(u64::from(config.recent_windows.debounce_ms));
-        let focused = self.layout.focus_window_id().copied();
+        let focused = self.focused_window();
         if focused != self.last_focused_for_urgency {
             self.last_focused_for_urgency = focused;
             if let Some(id) = focused {
@@ -780,9 +828,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             } => self.mru_advance(direction, scope, filter, config, now),
             Action::MruConfirm => {
                 if let Some(id) = self.close_switcher().and_then(|s| s.current()) {
-                    if self.layout.has_window(&id) {
-                        self.layout.activate_window(&id);
-                    }
+                    self.activate_picked(id);
                 }
             }
             Action::MruCancel => {
@@ -1213,7 +1259,8 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
     /// niri's `focus-window-previous`: the most recently used other window in `scope`,
     /// optionally of the focused window's app.
     fn focus_window_previous(&mut self, scope: MruScope, filter: MruFilter) {
-        let current = self.layout.focus_window_id().copied();
+        // With focus outside the layout, the layout's focused window is the one to go back to.
+        let current = self.focused_window();
         let current_app = current
             .filter(|_| filter == MruFilter::AppId)
             .and_then(|id| self.layout.find_window_and_output(&id))
@@ -1255,7 +1302,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             // Commit the current window's pending stamp so repeating the action flips between
             // the two windows.
             self.focus_history.commit_pending();
-            self.layout.activate_window(&id);
+            self.activate_picked(id);
         }
     }
 
@@ -1290,9 +1337,9 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             switcher.set_filter(filter);
         }
         // The first entry is the focused window, so step to the next one. With nothing focused,
-        // the first entry is already the window to go back to.
-        let keep_first =
-            direction == MruDirection::Forward && self.layout.focus_window_id().is_none();
+        // or focus on a window outside the layout (a fullscreen browser, another desktop), the
+        // first entry is already the window to go back to.
+        let keep_first = direction == MruDirection::Forward && self.focused_window().is_none();
         if !keep_first {
             switcher.advance(direction, None);
         }
@@ -1854,6 +1901,94 @@ pub(crate) mod tests {
             h.run(Action::MruConfirm);
             assert_eq!(h.focused(), Some(expected));
         }
+    }
+
+    #[test]
+    fn switcher_preselects_last_window_when_focus_is_outside_layout() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "browser");
+        h.open(3, "term");
+        // macOS focus moves to a window makiwm doesn't manage (e.g. a fullscreen browser);
+        // the layout keeps 3 as the window to go back to.
+        h.wm.set_focus_outside_layout(true);
+        h.settle();
+
+        h.run(advance());
+        let switcher = h.wm.switcher.as_ref().expect("switcher opened");
+        assert_eq!(
+            switcher.visible().map(|e| e.id).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            switcher.current(),
+            Some(3),
+            "the window used last, not the one before it"
+        );
+
+        h.run(Action::MruConfirm);
+        assert_eq!(h.focused(), Some(3));
+        assert!(!h.wm.is_focus_outside_layout());
+        assert!(
+            h.wm.take_refocus_request(),
+            "3 is already the layout's focus, so the platform must focus it explicitly"
+        );
+        assert!(!h.wm.take_refocus_request(), "the request is taken once");
+    }
+
+    #[test]
+    fn switcher_picking_another_window_from_outside_layout() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        h.wm.set_focus_outside_layout(true);
+        h.settle();
+
+        h.run(advance());
+        h.run(advance());
+        h.run(Action::MruConfirm);
+        assert_eq!(h.focused(), Some(1));
+        assert!(!h.wm.is_focus_outside_layout());
+    }
+
+    #[test]
+    fn switcher_without_outside_focus_needs_no_refocus() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        h.run(advance());
+        h.run(Action::MruConfirm);
+        assert_eq!(h.focused(), Some(1));
+        assert!(!h.wm.take_refocus_request());
+    }
+
+    #[test]
+    fn focus_window_previous_from_outside_layout_returns_to_last_window() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        h.wm.set_focus_outside_layout(true);
+        h.settle();
+
+        h.run(Action::FocusWindowPrevious(MruScope::All, MruFilter::All));
+        assert_eq!(h.focused(), Some(2), "back to the window used last");
+        assert!(h.wm.take_refocus_request());
+    }
+
+    #[test]
+    fn time_outside_layout_counts_as_leaving_the_window() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        let before = h.wm.focus_history.stamp(2);
+        h.wm.set_focus_outside_layout(true);
+        h.settle();
+        h.wm.set_focus_outside_layout(false);
+        h.settle();
+        assert!(
+            h.wm.focus_history.stamp(2) > before,
+            "coming back to 2 from outside restamps it"
+        );
     }
 
     #[test]

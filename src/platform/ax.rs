@@ -76,6 +76,15 @@ impl AxElement {
         unsafe { Self(AXUIElementCreateSystemWide()) }
     }
 
+    /// Sets how long any Accessibility call in this process waits for an app's answer, unless
+    /// an element sets its own timeout. Elements returned by queries (an app's focused window,
+    /// its windows) don't inherit their parent's timeout, so without this they wait macOS's
+    /// default (1.5 s per call, measured on macOS 27) when an app is busy or napping, which
+    /// stalls the main thread long enough for macOS to disable the event tap.
+    pub fn set_global_timeout(seconds: f32) {
+        Self::system_wide().set_timeout(seconds);
+    }
+
     pub fn as_ptr(&self) -> AXUIElementRef {
         self.0
     }
@@ -283,10 +292,25 @@ pub enum WindowKind {
     Ignore,
 }
 
-pub fn classify(window: &AxElement) -> WindowKind {
+/// What [`classify`] decided about a window, and why, for logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Classification {
+    pub kind: WindowKind,
+    pub why: &'static str,
+    /// The window says it's a standard app window (`AXStandardWindow`). Rejecting one of these
+    /// is what makes a window go missing from the layout and the switcher.
+    pub standard: bool,
+}
+
+pub fn classify(window: &AxElement) -> Classification {
+    let class = |kind, why, standard| Classification {
+        kind,
+        why,
+        standard,
+    };
     let role = window.role();
     if role.as_deref() != Some("AXWindow") {
-        return WindowKind::Ignore;
+        return class(WindowKind::Ignore, "not a window", false);
     }
     // Check window level via SkyLight when available: non-standard levels (floating HUDs,
     // popovers, menubar extras, overlays like our own focus ring) should not be tiled.
@@ -296,7 +320,11 @@ pub fn classify(window: &AxElement) -> WindowKind {
             let mut level: i32 = 0;
             let err = unsafe { level_fn(conn_fn(), wid, &mut level) };
             if err == 0 && level != 0 {
-                return WindowKind::Ignore;
+                return class(
+                    WindowKind::Ignore,
+                    "above the normal window level (a panel, HUD or overlay)",
+                    false,
+                );
             }
         }
     }
@@ -304,7 +332,7 @@ pub fn classify(window: &AxElement) -> WindowKind {
     match window.subrole().as_deref() {
         Some("AXStandardWindow") => {
             if !window.is_settable("AXPosition") {
-                return WindowKind::Ignore;
+                return class(WindowKind::Ignore, "its position can't be set", true);
             }
             // Gecko/Firefox/Zen Browser and some Electron/SwiftUI apps can report `AXSize`
             // non-settable even for normal resizable windows. Mirror yabai's heuristic: treat
@@ -314,13 +342,15 @@ pub fn classify(window: &AxElement) -> WindowKind {
                 || window.element("AXFullScreenButton").is_some()
                 || window.element("AXZoomButton").is_some();
             if resizable {
-                WindowKind::Standard
+                class(WindowKind::Standard, "standard window", true)
             } else {
-                WindowKind::Dialog
+                class(WindowKind::Dialog, "fixed-size standard window", true)
             }
         }
-        Some("AXDialog") | Some("AXFloatingWindow") | Some("AXSystemDialog") => WindowKind::Dialog,
-        Some("AXUnknown") | None => WindowKind::Ignore,
-        Some(_) => WindowKind::Ignore,
+        Some("AXDialog") | Some("AXFloatingWindow") | Some("AXSystemDialog") => {
+            class(WindowKind::Dialog, "dialog or floating window", false)
+        }
+        Some("AXUnknown") | None => class(WindowKind::Ignore, "no subrole", false),
+        Some(_) => class(WindowKind::Ignore, "a subrole makiwm doesn't manage", false),
     }
 }

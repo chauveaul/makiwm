@@ -88,6 +88,9 @@ struct DaemonState {
     last_placements: Vec<WindowPlacement<u64>>,
     last_active_workspaces: HashMap<String, WorkspaceId>,
     native_mouse_dragging: bool,
+    /// When to look for new windows after the active Space changed; pushed back by each
+    /// further change so a swipe across desktops scans once.
+    space_rescan_at: Option<Instant>,
 }
 
 impl DaemonState {
@@ -145,6 +148,7 @@ impl DaemonState {
             last_placements: Vec::new(),
             last_active_workspaces: HashMap::new(),
             native_mouse_dragging: false,
+            space_rescan_at: None,
         };
 
         state.sync_displays(mtm);
@@ -267,8 +271,23 @@ impl DaemonState {
         }
     }
 
+    /// Asks every app for its windows, skipping apps known not to answer (each would cost the
+    /// main thread a full timeout). Apps that don't answer now are retried later and their
+    /// windows adopted once they do.
+    fn scan_windows(&mut self) -> Vec<DiscoveredWindow> {
+        let watcher = self.watcher.as_ref();
+        let scan =
+            windows::enumerate_windows(|pid| watcher.is_some_and(|w| w.is_unresponsive(pid)));
+        if let Some(watcher) = self.watcher.as_mut() {
+            for pid in scan.unanswered {
+                watcher.mark_unresponsive(pid);
+            }
+        }
+        scan.windows
+    }
+
     fn discover_initial_windows(&mut self) {
-        let discovered = windows::enumerate_all_windows();
+        let discovered = self.scan_windows();
         let sys_focused = windows::system_focused_window().map(|(_, wid)| wid as u64);
 
         for w in discovered {
@@ -621,7 +640,10 @@ impl DaemonState {
 
     fn sync_focus_to_macos(&mut self) {
         let focused_id = self.wm.layout.focus_window_id().copied();
-        if focused_id == self.last_focused_wid {
+        // A window picked while focus was outside the layout may already be the layout's
+        // focus; it still has to be focused in macOS.
+        let refocus = self.wm.take_refocus_request();
+        if focused_id == self.last_focused_wid && !refocus {
             return;
         }
         let prev_id = self.last_focused_wid;
@@ -639,6 +661,7 @@ impl DaemonState {
         self.focus_tracker
             .record_request(Instant::now(), target, prev_id);
         self.dispatch_focus(pid, wid, el, true);
+        self.wm.set_focus_outside_layout(false);
 
         if let Some(warp) = self.config.input.warp_mouse_to_focus {
             let rect = self
@@ -665,7 +688,7 @@ impl DaemonState {
         }
     }
 
-    fn remove_windows_for_pid(&mut self, pid: pid_t) {
+    fn remove_windows_for_pid(&mut self, pid: pid_t, reason: &str) {
         let mut to_remove = Vec::new();
         self.wm.layout.with_windows(|w, _, _, _| {
             if w.pid == pid {
@@ -673,9 +696,43 @@ impl DaemonState {
             }
         });
         for id in to_remove {
-            self.mover.forget_window(id as CGWindowID);
-            self.wm.remove_window(id);
+            self.drop_window(id, reason);
         }
+    }
+
+    /// Takes a window out of the layout (and so out of the switcher) and logs why, so a
+    /// window gone missing can be explained from the log.
+    fn drop_window(&mut self, id: u64, reason: &str) {
+        let Some((win, _)) = self.wm.layout.find_window_and_output(&id) else {
+            return;
+        };
+        tracing::info!(
+            "window {id} ({} {:?}) left the layout: {reason}",
+            win.app_id,
+            win.title
+        );
+        self.mover.forget_window(id as CGWindowID);
+        self.wm.remove_window(id);
+        if self.last_focused_wid == Some(id) {
+            self.last_focused_wid = None;
+        }
+    }
+
+    /// macOS focused a window makiwm doesn't manage (native fullscreen, another desktop, a
+    /// dialog it ignores) or an app with no window. The layout keeps its focused window as the
+    /// one to go back to, but the switcher and history must not treat it as the current one.
+    fn note_focus_outside_layout(
+        &mut self,
+        source: &'static str,
+        pid: pid_t,
+        wid: Option<CGWindowID>,
+    ) {
+        if pid == std::process::id() as pid_t || self.wm.is_focus_outside_layout() {
+            return;
+        }
+        tracing::debug!("focus left the layout ({source}): pid={pid} wid={wid:?}");
+        self.wm.set_focus_outside_layout(true);
+        self.wm.track_focus(&self.config, Instant::now());
     }
 
     fn focus_external_window(&mut self, source: &'static str, pid: pid_t, element: AxElement) {
@@ -692,8 +749,10 @@ impl DaemonState {
             }
         }
         if !self.wm.layout.has_window(&id) {
+            self.note_focus_outside_layout(source, pid, Some(wid));
             return;
         }
+        self.wm.set_focus_outside_layout(false);
         let incoming = self.focus_target_for_window(id, pid);
         let decision = self
             .focus_tracker
@@ -728,18 +787,19 @@ impl DaemonState {
                 if let Some(ref mut watcher) = self.watcher {
                     watcher.unwatch_app(pid);
                 }
+                self.remove_windows_for_pid(pid, "its app quit");
                 self.mover.remove_app(pid);
-                self.remove_windows_for_pid(pid);
                 self.commit_and_sync(true);
             }
             WindowEvent::AppActivated(pid) => {
                 self.refresh_native_fullscreen_focus();
-                if let Some(win_el) = AxElement::application(pid).focused_window() {
-                    self.focus_external_window("AppActivated", pid, win_el);
+                match AxElement::application(pid).focused_window() {
+                    Some(win_el) => self.focus_external_window("AppActivated", pid, win_el),
+                    None => self.note_focus_outside_layout("AppActivated", pid, None),
                 }
             }
             WindowEvent::AppHidden(pid) => {
-                self.remove_windows_for_pid(pid);
+                self.remove_windows_for_pid(pid, "its app was hidden");
                 self.commit_and_sync(false);
             }
             WindowEvent::AppUnhidden(pid) => self.adopt_app_windows(pid),
@@ -763,11 +823,18 @@ impl DaemonState {
                     found
                 });
                 if let Some(id) = id {
-                    self.mover.forget_window(id as CGWindowID);
-                    self.wm.remove_window(id);
-                    if self.last_focused_wid == Some(id) {
-                        self.last_focused_wid = None;
-                    }
+                    // `AXUIElementDestroyed` is observed on the app, so it also arrives for
+                    // elements inside a window, and those can resolve to the window's id. Say
+                    // whether the window itself still answers: if it does, the app reported
+                    // one of its elements going away rather than the window closing.
+                    let reason = match (wid, self.wm.layout.find_window_and_output(&id)) {
+                        (Some(_), Some((win, _))) if win.element.role().is_some() => {
+                            "an element resolving to it was destroyed, but the window still answers"
+                        }
+                        (Some(_), _) => "closed",
+                        (None, _) => "closed (matched by its element)",
+                    };
+                    self.drop_window(id, reason);
                     self.commit_and_sync(true);
                 }
             }
@@ -798,8 +865,7 @@ impl DaemonState {
             } => {
                 if minimized {
                     if let Some(wid) = element.window_id() {
-                        self.mover.forget_window(wid);
-                        self.wm.remove_window(wid as u64);
+                        self.drop_window(wid as u64, "minimized");
                         self.commit_and_sync(true);
                     }
                 } else {
@@ -815,23 +881,16 @@ impl DaemonState {
                 self.commit_and_sync(false);
             }
             WindowEvent::SpaceChanged => {
-                if self.refresh_native_fullscreen_focus() {
-                    self.commit_and_sync(false);
-                }
-                let mut added = false;
-                for w in windows::enumerate_all_windows() {
-                    if !w.is_minimized
-                        && !w.is_native_fullscreen
-                        && !self.wm.layout.has_window(&(w.wid as u64))
-                    {
-                        self.add_discovered_window(w, false);
-                        added = true;
-                    }
-                }
+                let fullscreen_changed = self.refresh_native_fullscreen_focus();
+                // Cheap (no app is asked), and stops makiwm from moving windows macOS now has
+                // on another desktop.
                 let moved = self.check_other_spaces(false);
-                if added || moved {
+                if fullscreen_changed || moved {
                     self.commit_and_sync(false);
                 }
+                // Asking every app for the new desktop's windows waits until the Space
+                // changes settle (see tick).
+                self.space_rescan_at = Some(Instant::now() + SPACE_RESCAN_DELAY);
             }
         }
     }
@@ -842,11 +901,15 @@ impl DaemonState {
         };
         let id = wid as u64;
         if element.is_native_fullscreen() {
-            if self.wm.layout.has_window(&id) {
-                self.mover.forget_window(wid);
-                self.wm.remove_window(id);
-            }
+            self.drop_window(id, "entered native fullscreen");
             self.refresh_native_fullscreen_focus();
+            if self.native_fullscreen_focused {
+                // Focus stays on the window that just left the layout, and macOS sends no new
+                // focus notification for it.
+                if let Some(pid) = element.pid() {
+                    self.note_focus_outside_layout("native fullscreen", pid, Some(wid));
+                }
+            }
             self.commit_and_sync(false);
             return;
         }
@@ -1441,6 +1504,11 @@ impl DaemonState {
             }
         }
 
+        if self.space_rescan_at.is_some_and(|at| Instant::now() >= at) {
+            self.space_rescan_at = None;
+            self.rescan_after_space_change();
+        }
+
         if self
             .topology_restore_at
             .is_some_and(|at| Instant::now() >= at)
@@ -1530,7 +1598,10 @@ impl DaemonState {
             false,
             move |ev| {
                 if let Ok(mut st) = state_tap.try_borrow_mut() {
+                    let started = Instant::now();
+                    let what = ev.clone();
                     st.handle_tap_event(ev);
+                    warn_if_slow(started, || format!("{what:?}"));
                 }
             },
         )
@@ -1544,12 +1615,36 @@ impl DaemonState {
 
     fn adopt_app_windows(&mut self, pid: pid_t) {
         let (app_id, app_name) = windows::app_info_for_pid(pid);
-        for w in windows::enumerate_app_windows(pid, &app_id, &app_name) {
+        let Some(found) = windows::enumerate_app_windows(pid, &app_id, &app_name) else {
+            if let Some(watcher) = self.watcher.as_mut() {
+                watcher.mark_unresponsive(pid);
+            }
+            return;
+        };
+        for w in found {
             if !w.is_minimized && !w.is_native_fullscreen {
                 self.add_discovered_window(w, false);
             }
         }
         self.commit_and_sync(false);
+    }
+
+    /// Adopts the windows of the desktop macOS now shows, once Space changes have settled.
+    fn rescan_after_space_change(&mut self) {
+        let mut added = false;
+        for w in self.scan_windows() {
+            if !w.is_minimized
+                && !w.is_native_fullscreen
+                && !self.wm.layout.has_window(&(w.wid as u64))
+            {
+                self.add_discovered_window(w, false);
+                added = true;
+            }
+        }
+        let moved = self.check_other_spaces(false);
+        if added || moved {
+            self.commit_and_sync(false);
+        }
     }
 
     /// Puts windows back where they were the last time these displays were connected.
@@ -1615,7 +1710,7 @@ impl DaemonState {
                 return;
             }
             if previously_missing.contains(&w.id) {
-                gone.push((w.id, w.pid, w.app_id.clone(), w.title.clone()));
+                gone.push((w.id, w.pid));
             } else {
                 self.missing_windows.insert(w.id);
             }
@@ -1623,13 +1718,8 @@ impl DaemonState {
         if gone.is_empty() {
             return;
         }
-        for (id, pid, app_id, title) in gone {
-            tracing::info!("removing window {id} ({app_id} {title:?}): it no longer exists");
-            self.mover.forget_window(id as CGWindowID);
-            self.wm.remove_window(id);
-            if self.last_focused_wid == Some(id) {
-                self.last_focused_wid = None;
-            }
+        for (id, pid) in gone {
+            self.drop_window(id, "the window server no longer lists it");
             if unsafe { libc::kill(pid, 0) } != 0
                 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
             {
@@ -1772,6 +1862,7 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let mtm = MainThreadMarker::new().expect("makiwm must run on the main thread");
     let started = Instant::now();
     crate::platform::init_app(mtm);
+    AxElement::set_global_timeout(GLOBAL_AX_TIMEOUT);
 
     if !ax::is_trusted(false) {
         let _ = ax::is_trusted(true);
@@ -1824,7 +1915,10 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let state_win = Rc::clone(&state);
     let watcher = WindowWatcher::start(move |ev| {
         if let Ok(mut st) = state_win.try_borrow_mut() {
+            let started = Instant::now();
+            let what = ev.clone();
             st.handle_window_event(ev, mtm);
+            warn_if_slow(started, || format!("{what:?}"));
         }
     });
     state.borrow_mut().watcher = Some(watcher);
@@ -1846,7 +1940,9 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
     let state_tick = Rc::clone(&state);
     let _timer = RunLoopTimer::repeating(1.0 / fps, move || {
         if let Ok(mut st) = state_tick.try_borrow_mut() {
+            let started = Instant::now();
             st.tick(&state_tick);
+            warn_if_slow(started, || "the frame tick".to_string());
         }
     });
 
@@ -1881,6 +1977,30 @@ fn log_config_warnings(config: &Config) {
 
 /// How long after the displays change to restore the new topology's layout.
 const TOPOLOGY_SETTLE: Duration = Duration::from_millis(1500);
+
+/// The longest any Accessibility call waits for an app, unless an element sets its own
+/// timeout. Matches the cap `inspect_window` already puts on window elements.
+const GLOBAL_AX_TIMEOUT: f32 = 0.5;
+
+/// Main-thread handlers slower than this are logged: the event tap runs on the same thread,
+/// and macOS disables it when it isn't serviced for about a second.
+const SLOW_HANDLER: Duration = Duration::from_millis(100);
+
+/// Logs a main-thread handler that took longer than [`SLOW_HANDLER`], naming what it handled.
+fn warn_if_slow(started: Instant, what: impl FnOnce() -> String) {
+    let took = started.elapsed();
+    if took >= SLOW_HANDLER {
+        tracing::warn!(
+            "main thread busy for {} ms handling {}",
+            took.as_millis(),
+            what()
+        );
+    }
+}
+
+/// After a Space change, how long to wait for more before looking for new windows: swiping
+/// across desktops sends one notification per desktop, and each scan asks every app.
+const SPACE_RESCAN_DELAY: Duration = Duration::from_millis(150);
 
 /// How a display is matched against `output "…" { }` sections.
 fn output_name(disp: &Display) -> OutputName {

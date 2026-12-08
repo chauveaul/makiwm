@@ -98,10 +98,25 @@ pub enum WindowEvent {
 /// Enumerates all manageable windows across all regular running applications.
 /// Read-only: does not mutate any window.
 pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
+    enumerate_windows(|_| false).windows
+}
+
+/// The result of asking every regular app for its windows.
+#[derive(Debug, Default)]
+pub struct Enumeration {
+    pub windows: Vec<DiscoveredWindow>,
+    /// Apps that didn't answer in time, so their windows may be missing.
+    pub unanswered: Vec<pid_t>,
+}
+
+/// Like [`enumerate_all_windows`], but skips the apps `skip` names (ones known not to answer,
+/// which would each cost the main thread a full timeout) and reports the apps that didn't
+/// answer this time.
+pub fn enumerate_windows(skip: impl Fn(pid_t) -> bool) -> Enumeration {
     let my_pid = std::process::id() as pid_t;
     let ws = NSWorkspace::sharedWorkspace();
     let apps = ws.runningApplications();
-    let mut out = Vec::new();
+    let mut out = Enumeration::default();
     for app in apps.iter() {
         if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
             continue;
@@ -109,7 +124,7 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
         let Some(pid) = resolve_pid(&app) else {
             continue;
         };
-        if pid == my_pid {
+        if pid == my_pid || skip(pid) {
             continue;
         }
         let app_id = app
@@ -120,12 +135,14 @@ pub fn enumerate_all_windows() -> Vec<DiscoveredWindow> {
             .localizedName()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        out.extend(enumerate_app_windows(pid, &app_id, &app_name));
+        match enumerate_app_windows(pid, &app_id, &app_name) {
+            Some(windows) => out.windows.extend(windows),
+            None => out.unanswered.push(pid),
+        }
     }
     out
 }
 
-/// Enumerates manageable windows for a single application PID.
 /// How long to wait for an app's answer while setting it up. An app that doesn't answer
 /// accessibility requests (busy or hung) otherwise holds up each call for the system default
 /// (1.5 s or more), and there are a dozen calls per app.
@@ -139,15 +156,21 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 /// so a still-hung app costs the main thread at most this long per retry.
 const PROBE_TIMEOUT: f32 = 0.1;
 
-pub fn enumerate_app_windows(pid: pid_t, app_id: &str, app_name: &str) -> Vec<DiscoveredWindow> {
+/// Enumerates manageable windows for a single application PID. `None` if the app didn't
+/// answer in time (busy, hung or napping), so its windows are unknown rather than absent.
+pub fn enumerate_app_windows(
+    pid: pid_t,
+    app_id: &str,
+    app_name: &str,
+) -> Option<Vec<DiscoveredWindow>> {
     let app_el = AxElement::application(pid);
     app_el.set_timeout(SETUP_TIMEOUT);
     let mut out = Vec::new();
     let mut windows = match app_el.try_elements("AXWindows") {
         Ok(windows) => windows,
         Err(err) if err == kAXErrorCannotComplete => {
-            tracing::debug!("{app_name} (pid {pid}) didn't answer for its windows");
-            return out;
+            tracing::info!("{app_name} (pid {pid}) didn't answer for its windows; retrying later");
+            return None;
         }
         Err(_) => Vec::new(),
     };
@@ -169,7 +192,7 @@ pub fn enumerate_app_windows(pid: pid_t, app_id: &str, app_name: &str) -> Vec<Di
             out.push(w);
         }
     }
-    out
+    Some(out)
 }
 
 /// Inspects a single AX window element and classifies it.
@@ -385,6 +408,41 @@ fn window_spaces(wid: CGWindowID) -> Vec<u64> {
         .collect()
 }
 
+/// Logs why `inspect_window` turned an element down. Menus, popovers and helper windows are
+/// turned down all the time, so those stay at debug. A standard app window being turned down
+/// is what makes a window go missing from the layout and the switcher, so that's logged at
+/// info, once per window.
+fn log_rejected(element: &AxElement, app_name: &str, why: &str, standard: bool) {
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<HashSet<CGWindowID>>> =
+        std::sync::OnceLock::new();
+    let wid = element.window_id();
+    let first_time = standard
+        && wid.is_some_and(|wid| {
+            let mut logged = LOGGED
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if logged.len() > 4096 {
+                logged.clear();
+            }
+            logged.insert(wid)
+        });
+    if first_time {
+        tracing::info!(
+            "{app_name}: not managing window {} {:?}: {why}",
+            wid.unwrap_or_default(),
+            element.title().unwrap_or_default()
+        );
+    } else {
+        tracing::debug!(
+            "{app_name}: ignoring {:?} (role {:?}, subrole {:?}): {why}",
+            element.title(),
+            element.role(),
+            element.subrole()
+        );
+    }
+}
+
 pub fn inspect_window(
     pid: pid_t,
     app_id: &str,
@@ -398,21 +456,29 @@ pub fn inspect_window(
         return None;
     }
     // Cap per-window AX calls so a busy or napping app can't stall a mover thread for macOS's
-    // 6-second default messaging timeout.
+    // default messaging timeout.
     element.set_timeout(0.5);
-    let kind = ax::classify(&element);
+    let class = ax::classify(&element);
+    let kind = class.kind;
     if kind == WindowKind::Ignore {
-        tracing::debug!(
-            "{app_name}: ignoring {:?} (role {:?}, subrole {:?})",
-            element.title(),
-            element.role(),
-            element.subrole()
-        );
+        log_rejected(&element, app_name, class.why, class.standard);
         return None;
     }
-    let wid = element.window_id()?;
-    let frame = element.frame()?;
+    let Some(wid) = element.window_id() else {
+        log_rejected(&element, app_name, "it has no window id", class.standard);
+        return None;
+    };
+    let Some(frame) = element.frame() else {
+        log_rejected(
+            &element,
+            app_name,
+            "its frame can't be read",
+            class.standard,
+        );
+        return None;
+    };
     if frame.size.width < 50.0 || frame.size.height < 50.0 {
+        log_rejected(&element, app_name, "smaller than 50×50", class.standard);
         return None;
     }
     let title = element.title().unwrap_or_default();
@@ -797,12 +863,35 @@ impl WindowWatcher {
                 self.unresponsive.insert(pid, (now + wait, wait));
                 continue;
             }
+            if self.app_observers.contains_key(&pid) {
+                // Observed already; it only missed a window scan.
+                self.unresponsive.remove(&pid);
+                tracing::info!("pid {pid} answers accessibility requests again");
+                ready.push(pid);
+                continue;
+            }
             if self.watch_app(pid) {
                 tracing::info!("pid {pid} answers accessibility requests again; watching it");
                 ready.push(pid);
             }
         }
         ready
+    }
+
+    /// Whether `pid` didn't answer recently and is waiting for [`Self::retry_unresponsive`].
+    /// Window scans skip it so they don't wait out its timeout again.
+    pub fn is_unresponsive(&self, pid: pid_t) -> bool {
+        self.unresponsive.contains_key(&pid)
+    }
+
+    /// Records that `pid` didn't answer a window scan. [`Self::retry_unresponsive`] checks it
+    /// again later (backing off), and reports it once it answers so its windows get adopted.
+    pub fn mark_unresponsive(&mut self, pid: pid_t) {
+        if self.unresponsive.contains_key(&pid) {
+            return;
+        }
+        self.unresponsive
+            .insert(pid, (Instant::now() + RETRY_FIRST, RETRY_FIRST));
     }
 
     pub fn unwatch_app(&mut self, pid: pid_t) {
