@@ -9,15 +9,15 @@ use niri_config::appearance::Color;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSRunningApplication;
 use objc2_core_graphics::CGImage;
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use super::displays::Display;
 use super::ffi::{pid_t, CGPoint};
+use super::mover::CaptureOpacity;
 use super::panel::{
-    cg_color, layer_size, local_rect, place, rect_layer, rgba, text_layer, without_animation,
-    Align, OverlayWindow, UI_FONT,
+    app_icon_for_pid, cg_color, layer_size, local_rect, place, rect_layer, rgba, text_layer,
+    without_animation, Align, OverlayWindow, UI_FONT,
 };
 use super::thumbnails::{CapturedImage, ThumbnailCapturer};
 
@@ -243,7 +243,7 @@ pub struct SwitcherOverlay {
 }
 
 impl SwitcherOverlay {
-    pub fn new(mtm: MainThreadMarker) -> Self {
+    pub fn new(mtm: MainThreadMarker, opacity: CaptureOpacity) -> Self {
         Self {
             mtm,
             window: None,
@@ -252,7 +252,7 @@ impl SwitcherOverlay {
             layout: None,
             thumbnails: HashMap::new(),
             icons: HashMap::new(),
-            capturer: ThumbnailCapturer::new(),
+            capturer: ThumbnailCapturer::new(opacity),
         }
     }
 
@@ -541,15 +541,6 @@ impl SwitcherOverlay {
         self.thumbnails.extend(new);
         any
     }
-}
-
-fn app_icon_for_pid(pid: pid_t) -> Option<Retained<CGImage>> {
-    if pid <= 0 {
-        return None;
-    }
-    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
-    let icon = app.icon()?;
-    unsafe { icon.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) }
 }
 
 #[cfg(test)]

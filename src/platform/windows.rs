@@ -265,6 +265,28 @@ pub fn window_bounds(wid: CGWindowID) -> Option<CGRect> {
     ))
 }
 
+/// Reads a single window's live WindowServer opacity (`kCGWindowAlpha`, `0.0..=1.0`) without
+/// sending an Accessibility IPC into the owning app.
+pub fn window_alpha(wid: CGWindowID) -> Option<f32> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::CFType;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid) };
+    if raw.is_null() {
+        return None;
+    }
+    let list: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    let info = list.get(0)?;
+    let key = CFString::from_static_string("kCGWindowAlpha");
+    info.find(&key)?
+        .downcast::<CFNumber>()?
+        .to_f64()
+        .map(|a| a as f32)
+}
+
 /// A window of a regular app that sits on another macOS Space (desktop): no display shows it,
 /// and makiwm can't place it without moving it onto the shown desktop first.
 #[derive(Debug, Clone)]

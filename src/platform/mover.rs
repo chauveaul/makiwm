@@ -289,6 +289,189 @@ fn record_switch_progress(
     }
 }
 
+/// Opacity at or above which WindowServer renders a window at full thumbnail opacity (no need to
+/// bump alpha before `CGWindowListCreateImage`).
+const OPAQUE_THRESHOLD: f32 = 0.99;
+
+#[derive(Default)]
+struct OpacityState {
+    /// Authoritative WindowServer alpha per window as last decided by `WindowMover` (`0.0` when
+    /// parked off-screen, or `effective_opacity()` when visible).
+    desired: HashMap<CGWindowID, f32>,
+    /// Number of active thumbnail captures temporarily holding a window at `alpha = 1.0`.
+    in_flight: HashMap<CGWindowID, usize>,
+}
+
+/// Shared opacity coordinator between [`WindowMover`] and background thumbnail capture.
+///
+/// Parked off-screen windows are hidden at `SLSSetWindowAlpha(0.0)` and windows with
+/// `window-rule { opacity ... }` may sit below `1.0`, both of which cause
+/// `CGWindowListCreateImage` to return transparent or dimmed thumbnails. The thumbnail worker
+/// uses this handle to temporarily raise a window's alpha to `1.0` during capture and restore
+/// the mover's **current** desired opacity afterwards—synchronized under a lock so a concurrent
+/// reveal (e.g. closing Overview to focus that window) can never be overwritten with `0.0`, and
+/// an in-flight mover hide never blanks out an active capture.
+#[derive(Clone)]
+pub struct CaptureOpacity {
+    direct: Arc<dyn DirectMoves>,
+    state: Arc<Mutex<OpacityState>>,
+}
+
+impl CaptureOpacity {
+    pub fn new(direct: Arc<dyn DirectMoves>) -> Self {
+        Self {
+            direct,
+            state: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn noop() -> Self {
+        Self::new(Arc::new(NoDirectMoves))
+    }
+
+    /// Records the mover's latest authoritative WindowServer opacity for `wid`.
+    pub fn record_desired(&self, wid: CGWindowID, opacity: f32) {
+        if let Ok(mut state) = self.state.lock() {
+            state.desired.insert(wid, opacity.clamp(0.0, 1.0));
+        }
+    }
+
+    /// Drops tracked opacity state for a closed window.
+    pub fn forget(&self, wid: CGWindowID) {
+        if let Ok(mut state) = self.state.lock() {
+            state.desired.remove(&wid);
+            state.in_flight.remove(&wid);
+        }
+    }
+
+    /// Applies `opacity` via the Dock plug-in, synchronized with active thumbnail captures.
+    ///
+    /// If a capture is currently holding `wid` at `1.0` and `opacity < OPAQUE_THRESHOLD`, the
+    /// WindowServer write is deferred until [`CaptureGuard`] drops (which applies the latest
+    /// `desired` opacity). Reveals (`>= OPAQUE_THRESHOLD`) always apply immediately.
+    pub fn apply_opacity(&self, wid: CGWindowID, opacity: f32) -> bool {
+        if !self.direct.can_set_opacity() {
+            return false;
+        }
+        let opacity = opacity.clamp(0.0, 1.0);
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        if opacity < OPAQUE_THRESHOLD && state.in_flight.get(&wid).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        self.direct.set_opacity(wid, opacity)
+    }
+
+    /// Restores every window in `wids` to `1.0` (used on clean daemon exit).
+    pub fn restore_all_opaque(&self, wids: impl IntoIterator<Item = CGWindowID>) {
+        if !self.direct.can_set_opacity() {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            for wid in wids {
+                state.desired.insert(wid, 1.0);
+                self.direct.set_opacity(wid, 1.0);
+            }
+        }
+    }
+
+    /// Temporarily raises `wid` to `alpha = 1.0` if it is currently hidden or translucent
+    /// (according to either the mover's `desired` state or WindowServer's `live_alpha`).
+    ///
+    /// Dropping the returned [`CaptureGuard`] restores the mover's **current** desired opacity
+    /// (or `live_alpha` if untracked) once no other captures of `wid` remain in flight.
+    pub fn begin_capture(&self, wid: CGWindowID, live_alpha: Option<f32>) -> CaptureGuard {
+        if !self.direct.can_set_opacity() {
+            return CaptureGuard::noop();
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return CaptureGuard::noop();
+        };
+        let tracked = state.desired.get(&wid).copied();
+        let needs_reveal = tracked.is_some_and(|a| a < OPAQUE_THRESHOLD)
+            || live_alpha.is_some_and(|a| a < OPAQUE_THRESHOLD);
+        if !needs_reveal {
+            return CaptureGuard::noop();
+        }
+        let fallback = tracked.or(live_alpha).unwrap_or(1.0);
+        let entry = state.in_flight.entry(wid).or_insert(0);
+        let ok = if *entry == 0 {
+            self.direct.set_opacity(wid, 1.0)
+        } else {
+            true
+        };
+        if !ok {
+            if *entry == 0 {
+                state.in_flight.remove(&wid);
+            }
+            return CaptureGuard::noop();
+        }
+        *entry += 1;
+        CaptureGuard {
+            opacity: Some(self.clone()),
+            wid,
+            fallback,
+        }
+    }
+}
+
+/// RAII guard returned by [`CaptureOpacity::begin_capture`].
+///
+/// Restores `wid` to the mover's latest authoritative opacity on drop so a capture can never
+/// leave a parked window visible or clobber a newly revealed window with `0.0`.
+pub struct CaptureGuard {
+    opacity: Option<CaptureOpacity>,
+    wid: CGWindowID,
+    fallback: f32,
+}
+
+impl CaptureGuard {
+    fn noop() -> Self {
+        Self {
+            opacity: None,
+            wid: 0,
+            fallback: 1.0,
+        }
+    }
+
+    /// True when this guard temporarily raised a hidden/translucent window's opacity to `1.0`.
+    pub fn revealed(&self) -> bool {
+        self.opacity.is_some()
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let Some(ref opacity) = self.opacity else {
+            return;
+        };
+        let Ok(mut state) = opacity.state.lock() else {
+            return;
+        };
+        if let Some(count) = state.in_flight.get_mut(&self.wid) {
+            *count = count.saturating_sub(1);
+            if *count > 0 {
+                return;
+            }
+            state.in_flight.remove(&self.wid);
+        }
+        if !opacity.direct.can_set_opacity() {
+            return;
+        }
+        let restore = state
+            .desired
+            .get(&self.wid)
+            .copied()
+            .unwrap_or(self.fallback)
+            .clamp(0.0, 1.0);
+        if (restore - 1.0).abs() > 0.001 {
+            opacity.direct.set_opacity(self.wid, restore);
+        }
+    }
+}
+
 struct AppWorker {
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
@@ -298,6 +481,7 @@ impl AppWorker {
     fn spawn(
         pid: pid_t,
         direct: Arc<dyn DirectMoves>,
+        opacity: CaptureOpacity,
         last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
         applied: Arc<Mutex<AppliedVisuals>>,
         switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
@@ -308,7 +492,15 @@ impl AppWorker {
         let handle = thread::Builder::new()
             .name(format!("makiwm-mover-{pid}"))
             .spawn(move || {
-                worker_loop(pid, state_bg, direct, last_applied, applied, switch_trace);
+                worker_loop(
+                    pid,
+                    state_bg,
+                    direct,
+                    opacity,
+                    last_applied,
+                    applied,
+                    switch_trace,
+                );
             })
             .ok();
 
@@ -394,6 +586,8 @@ struct SubmittedState {
 pub struct WindowMover {
     /// Moves windows without Accessibility when makiwm's Dock plug-in is loaded.
     direct: Arc<dyn DirectMoves>,
+    /// Shared opacity coordinator used by both mover workers and background thumbnail capture.
+    opacity: CaptureOpacity,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
     applied: Arc<Mutex<AppliedVisuals>>,
@@ -412,14 +606,22 @@ impl Default for WindowMover {
 impl WindowMover {
     /// Tries `direct` first for every move, falling back to Accessibility.
     pub fn with_direct_moves(direct: Arc<dyn DirectMoves>) -> Self {
+        let opacity = CaptureOpacity::new(Arc::clone(&direct));
         Self {
             direct,
+            opacity,
             workers: HashMap::new(),
             last_applied: Arc::default(),
             applied: Arc::default(),
             switch_trace: Arc::default(),
             last_submitted: HashMap::new(),
         }
+    }
+
+    /// Returns a handle shared with background thumbnail capturers so hidden/translucent windows
+    /// can be temporarily revealed during `CGWindowListCreateImage` without racing window moves.
+    pub fn capture_opacity(&self) -> CaptureOpacity {
+        self.opacity.clone()
     }
 
     /// Forgets every submitted frame so the next placement pass re-sends all of them (when
@@ -432,8 +634,6 @@ impl WindowMover {
     /// the mover (called on clean daemon exit so no window is ever left invisible, translucent,
     /// shadowless, or mid-slide).
     pub fn restore_all_visuals(&self) {
-        let restore_opacity = self.direct.can_set_opacity();
-        let restore_shadow = self.direct.can_set_shadow();
         let transformed: Vec<CGWindowID> = self
             .applied
             .lock()
@@ -450,14 +650,10 @@ impl WindowMover {
                 }
             }
         }
-        if !restore_opacity && !restore_shadow {
-            return;
-        }
-        for &wid in self.last_submitted.keys() {
-            if restore_opacity {
-                self.direct.set_opacity(wid, 1.0);
-            }
-            if restore_shadow {
+        self.opacity
+            .restore_all_opaque(self.last_submitted.keys().copied());
+        if self.direct.can_set_shadow() {
+            for &wid in self.last_submitted.keys() {
                 self.direct.set_shadow(wid, true);
             }
         }
@@ -474,6 +670,7 @@ impl WindowMover {
             AppWorker::spawn(
                 pid,
                 Arc::clone(&self.direct),
+                self.opacity.clone(),
                 Arc::clone(&self.last_applied),
                 Arc::clone(&self.applied),
                 Arc::clone(&self.switch_trace),
@@ -522,6 +719,8 @@ impl WindowMover {
         options: MoveOptions,
     ) {
         let opacity = options.opacity.clamp(0.0, 1.0);
+        let desired_alpha = if options.off_screen { 0.0 } else { opacity };
+        self.opacity.record_desired(wid, desired_alpha);
         let shadow = options.shadow;
         let settling_slide = !options.is_animating && self.is_transformed(wid);
         let (frame_changed, size_changed, off_screen_changed, newly_visible, pending_resize) =
@@ -669,8 +868,7 @@ impl WindowMover {
         let mut new_shadow = None;
         let mut new_transformed = None;
         let ok = if req.off_screen {
-            if need_alpha && self.direct.can_set_opacity() && self.direct.set_opacity(req.wid, 0.0)
-            {
+            if need_alpha && self.opacity.apply_opacity(req.wid, 0.0) {
                 new_opacity = Some(0.0);
             }
             if req.frame_changed || prev.transformed {
@@ -705,10 +903,7 @@ impl WindowMover {
             let slid = placed_backing && self.direct.slide_window(req.wid, visual_x, visual_y);
             if slid {
                 new_transformed = Some(true);
-                if need_alpha
-                    && self.direct.can_set_opacity()
-                    && self.direct.set_opacity(req.wid, desired_alpha)
-                {
+                if need_alpha && self.opacity.apply_opacity(req.wid, desired_alpha) {
                     new_opacity = Some(desired_alpha);
                 }
                 if need_shadow
@@ -730,10 +925,7 @@ impl WindowMover {
                 true
             };
             if moved {
-                if need_alpha
-                    && self.direct.can_set_opacity()
-                    && self.direct.set_opacity(req.wid, desired_alpha)
-                {
+                if need_alpha && self.opacity.apply_opacity(req.wid, desired_alpha) {
                     new_opacity = Some(desired_alpha);
                 }
                 if need_shadow
@@ -786,6 +978,7 @@ impl WindowMover {
             prev.is_animating = false;
             prev.off_screen = false;
             prev.pending_resize = false;
+            self.opacity.record_desired(wid, prev.opacity);
         } else {
             self.last_submitted.insert(
                 wid,
@@ -798,6 +991,7 @@ impl WindowMover {
                     pending_resize: false,
                 },
             );
+            self.opacity.record_desired(wid, 1.0);
         }
     }
 
@@ -814,6 +1008,7 @@ impl WindowMover {
     /// Drops cached state for a destroyed window.
     pub fn forget_window(&mut self, wid: CGWindowID) {
         self.last_submitted.remove(&wid);
+        self.opacity.forget(wid);
         if let Ok(mut map) = self.last_applied.lock() {
             map.remove(&wid);
         }
@@ -1013,6 +1208,7 @@ fn worker_loop(
     pid: pid_t,
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     direct: Arc<dyn DirectMoves>,
+    opacity: CaptureOpacity,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
     applied: Arc<Mutex<AppliedVisuals>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
@@ -1081,8 +1277,15 @@ fn worker_loop(
                 if prev_state.transformed {
                     local.transformed.insert(req.wid);
                 }
-                let outcome =
-                    apply_move(pid, &app_el, direct.as_ref(), &req, ema_ax_ms, &mut local);
+                let outcome = apply_move(
+                    pid,
+                    &app_el,
+                    direct.as_ref(),
+                    &opacity,
+                    &req,
+                    ema_ax_ms,
+                    &mut local,
+                );
                 if let Ok(mut shared) = applied.lock() {
                     if let Some(&op) = local.opacity.get(&req.wid) {
                         shared.opacity.insert(req.wid, op);
@@ -1159,6 +1362,7 @@ fn apply_move(
     pid: pid_t,
     app_el: &AxElement,
     direct: &dyn DirectMoves,
+    opacity: &CaptureOpacity,
     req: &MoveRequest,
     ema_ax_ms: f64,
     applied: &mut AppliedVisuals,
@@ -1197,7 +1401,7 @@ fn apply_move(
     // Hiding a window: fade to alpha 0.0 *first*, then park its backing frame in the 1 px
     // bottom-right corner — zero flash, zero Slack edge sliver, zero AppKit snap-back.
     if req.off_screen {
-        if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 0.0) {
+        if need_alpha && opacity.apply_opacity(req.wid, 0.0) {
             applied.opacity.insert(req.wid, 0.0);
         }
         if req.frame_changed
@@ -1231,8 +1435,7 @@ fn apply_move(
             );
         }
         if ok {
-            if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, desired_alpha)
-            {
+            if need_alpha && opacity.apply_opacity(req.wid, desired_alpha) {
                 applied.opacity.insert(req.wid, desired_alpha);
             }
             if need_shadow && direct.can_set_shadow() && direct.set_shadow(req.wid, req.shadow) {
@@ -1323,11 +1526,7 @@ fn apply_move(
         applied.size.insert(req.wid, target_size);
     }
 
-    if !req.off_screen
-        && need_alpha
-        && direct.can_set_opacity()
-        && direct.set_opacity(req.wid, desired_alpha)
-    {
+    if !req.off_screen && need_alpha && opacity.apply_opacity(req.wid, desired_alpha) {
         applied.opacity.insert(req.wid, desired_alpha);
     }
     if need_shadow && direct.can_set_shadow() && direct.set_shadow(req.wid, req.shadow) {
@@ -1494,7 +1693,8 @@ mod tests {
 
     #[test]
     fn position_only_moves_use_direct_moves_and_skip_accessibility() {
-        let direct = FakeDirect::new(true);
+        let direct = Arc::new(FakeDirect::new(true));
+        let opacity = CaptureOpacity::new(Arc::clone(&direct) as Arc<dyn DirectMoves>);
         let mut applied = AppliedVisuals::default();
         applied.size.insert(
             7,
@@ -1506,21 +1706,22 @@ mod tests {
         let mut req = dummy_req(7, MovePriority::Visible, false, false, 1);
         req.target = CGRect::new(-1767.4, 54.6, 800.0, 600.0);
         let app = AxElement::system_wide();
-        let outcome = apply_move(1, &app, &direct, &req, 0.0, &mut applied);
+        let outcome = apply_move(1, &app, direct.as_ref(), &opacity, &req, 0.0, &mut applied);
         assert!(!outcome.used_ax);
         assert_eq!(*direct.moves.lock().unwrap(), vec![(7, -1767, 55)]);
     }
 
     #[test]
     fn off_screen_moves_use_direct_moves_even_when_size_changed() {
-        let direct = FakeDirect::new(true);
+        let direct = Arc::new(FakeDirect::new(true));
+        let opacity = CaptureOpacity::new(Arc::clone(&direct) as Arc<dyn DirectMoves>);
         let mut applied = AppliedVisuals::default();
         let mut req = dummy_req(9, MovePriority::Hidden, false, false, 1);
         req.size_changed = true;
         req.off_screen = true;
         req.target = CGRect::new(16.0, -1299.0, 1768.0, 1099.0);
         let app = AxElement::system_wide();
-        let outcome = apply_move(1, &app, &direct, &req, 0.0, &mut applied);
+        let outcome = apply_move(1, &app, direct.as_ref(), &opacity, &req, 0.0, &mut applied);
         assert!(!outcome.used_ax);
         assert!(!applied.size.contains_key(&9));
         assert_eq!(*direct.moves.lock().unwrap(), vec![(9, 16, -1299)]);
@@ -1529,7 +1730,8 @@ mod tests {
 
     #[test]
     fn window_discovered_off_screen_still_resizes_when_it_becomes_visible() {
-        let direct = FakeDirect::new(true);
+        let direct = Arc::new(FakeDirect::new(true));
+        let opacity = CaptureOpacity::new(Arc::clone(&direct) as Arc<dyn DirectMoves>);
         let mut applied = AppliedVisuals::default();
         let app = AxElement::system_wide();
 
@@ -1539,7 +1741,7 @@ mod tests {
         hide.off_screen = true;
         hide.off_screen_changed = true;
         hide.target = CGRect::new(1799.0, 1168.0, 876.0, 1099.0);
-        let out_hide = apply_move(1, &app, &direct, &hide, 0.0, &mut applied);
+        let out_hide = apply_move(1, &app, direct.as_ref(), &opacity, &hide, 0.0, &mut applied);
         assert!(!out_hide.used_ax);
         assert!(!applied.size.contains_key(&12));
 
@@ -1550,7 +1752,7 @@ mod tests {
         show.off_screen = false;
         show.off_screen_changed = true;
         show.target = CGRect::new(16.0, 54.0, 876.0, 1099.0);
-        let out_show = apply_move(1, &app, &direct, &show, 0.0, &mut applied);
+        let out_show = apply_move(1, &app, direct.as_ref(), &opacity, &show, 0.0, &mut applied);
         assert!(out_show.used_ax);
         assert_eq!(
             *direct.opacities.lock().unwrap(),
@@ -1588,7 +1790,8 @@ mod tests {
 
     #[test]
     fn visibility_transition_always_restores_opacity_even_if_flag_was_coalesced() {
-        let direct = FakeDirect::new(true);
+        let direct = Arc::new(FakeDirect::new(true));
+        let opacity = CaptureOpacity::new(Arc::clone(&direct) as Arc<dyn DirectMoves>);
         let mut applied = AppliedVisuals::default();
         applied.size.insert(
             5,
@@ -1604,7 +1807,7 @@ mod tests {
         hide.off_screen = true;
         hide.off_screen_changed = true;
         hide.target = CGRect::new(1799.0, 1168.0, 800.0, 600.0);
-        apply_move(1, &app, &direct, &hide, 0.0, &mut applied);
+        apply_move(1, &app, direct.as_ref(), &opacity, &hide, 0.0, &mut applied);
 
         // Next applied move is visible with `off_screen_changed = false` (as if frame 1 was
         // overwritten by frame 2 during a 120 fps scroll): opacity 1.0 MUST still be restored.
@@ -1612,21 +1815,30 @@ mod tests {
         show.off_screen = false;
         show.off_screen_changed = false;
         show.target = CGRect::new(16.0, 54.0, 800.0, 600.0);
-        apply_move(1, &app, &direct, &show, 0.0, &mut applied);
+        apply_move(1, &app, direct.as_ref(), &opacity, &show, 0.0, &mut applied);
 
         // Steady visible frame sends no redundant opacity call.
         let mut steady = dummy_req(5, MovePriority::Visible, true, false, 3);
         steady.off_screen = false;
         steady.off_screen_changed = false;
         steady.target = CGRect::new(20.0, 54.0, 800.0, 600.0);
-        apply_move(1, &app, &direct, &steady, 0.0, &mut applied);
+        apply_move(
+            1,
+            &app,
+            direct.as_ref(),
+            &opacity,
+            &steady,
+            0.0,
+            &mut applied,
+        );
 
         assert_eq!(*direct.opacities.lock().unwrap(), vec![(5, 0.0), (5, 1.0)]);
     }
 
     #[test]
     fn window_rule_opacity_and_shadow_apply_and_survive_off_screen_parking() {
-        let direct = FakeDirect::new(true);
+        let direct = Arc::new(FakeDirect::new(true));
+        let opacity = CaptureOpacity::new(Arc::clone(&direct) as Arc<dyn DirectMoves>);
         let mut applied = AppliedVisuals::default();
         applied.size.insert(
             21,
@@ -1642,7 +1854,15 @@ mod tests {
         styled.frame_changed = false;
         styled.opacity = 0.85;
         styled.shadow = false;
-        let out = apply_move(1, &app, &direct, &styled, 0.0, &mut applied);
+        let out = apply_move(
+            1,
+            &app,
+            direct.as_ref(),
+            &opacity,
+            &styled,
+            0.0,
+            &mut applied,
+        );
         assert!(!out.used_ax);
 
         // Park it off-screen: alpha drops to 0.0, shadow isn't touched unnecessarily.
@@ -1652,7 +1872,7 @@ mod tests {
         hide.opacity = 0.85;
         hide.shadow = false;
         hide.target = CGRect::new(1799.0, 1168.0, 800.0, 600.0);
-        apply_move(1, &app, &direct, &hide, 0.0, &mut applied);
+        apply_move(1, &app, direct.as_ref(), &opacity, &hide, 0.0, &mut applied);
 
         // Bring it back on-screen: restores rule opacity 0.85 (not 1.0!).
         let mut show = dummy_req(21, MovePriority::FocusedVisible, false, true, 3);
@@ -1660,14 +1880,22 @@ mod tests {
         show.off_screen_changed = true;
         show.opacity = 0.85;
         show.shadow = false;
-        apply_move(1, &app, &direct, &show, 0.0, &mut applied);
+        apply_move(1, &app, direct.as_ref(), &opacity, &show, 0.0, &mut applied);
 
         // Toggle opacity rule off (1.0) and re-enable shadow (true) without moving.
         let mut toggled = dummy_req(21, MovePriority::FocusedVisible, false, false, 4);
         toggled.frame_changed = false;
         toggled.opacity = 1.0;
         toggled.shadow = true;
-        apply_move(1, &app, &direct, &toggled, 0.0, &mut applied);
+        apply_move(
+            1,
+            &app,
+            direct.as_ref(),
+            &opacity,
+            &toggled,
+            0.0,
+            &mut applied,
+        );
 
         assert_eq!(
             *direct.opacities.lock().unwrap(),
@@ -1676,6 +1904,89 @@ mod tests {
         assert_eq!(
             *direct.shadows.lock().unwrap(),
             vec![(21, false), (21, true)]
+        );
+    }
+
+    #[test]
+    fn capture_opacity_reveals_parked_and_translucent_windows_and_restores_safely() {
+        let direct = Arc::new(FakeDirect::new(true));
+        let opacity = CaptureOpacity::new(Arc::clone(&direct) as Arc<dyn DirectMoves>);
+
+        // 1. Parked window (0.0): raised to 1.0 during capture, restored to 0.0 on drop.
+        opacity.record_desired(42, 0.0);
+        {
+            let guard = opacity.begin_capture(42, Some(0.0));
+            assert!(guard.revealed());
+            assert_eq!(*direct.opacities.lock().unwrap(), vec![(42, 1.0)]);
+        }
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(42, 1.0), (42, 0.0)]
+        );
+
+        // 2. Window revealed by mover mid-capture (e.g. Overview closed to focus it):
+        //    guard drop MUST NOT overwrite the reveal with 0.0.
+        direct.opacities.lock().unwrap().clear();
+        opacity.record_desired(42, 0.0);
+        {
+            let guard = opacity.begin_capture(42, Some(0.0));
+            assert!(guard.revealed());
+            opacity.record_desired(42, 1.0);
+            assert!(opacity.apply_opacity(42, 1.0));
+        }
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(42, 1.0), (42, 1.0)]
+        );
+
+        // 3. Delayed mover hide (0.0) arriving mid-capture is deferred until capture finishes.
+        direct.opacities.lock().unwrap().clear();
+        opacity.record_desired(55, 0.0);
+        {
+            let guard = opacity.begin_capture(55, Some(0.0));
+            assert!(guard.revealed());
+            assert!(opacity.apply_opacity(55, 0.0));
+            // Still at 1.0 while capture is in flight.
+            assert_eq!(*direct.opacities.lock().unwrap(), vec![(55, 1.0)]);
+        }
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(55, 1.0), (55, 0.0)]
+        );
+
+        // 4. Translucent window-rule opacity (0.85) is raised to 1.0 and restored to 0.85.
+        direct.opacities.lock().unwrap().clear();
+        opacity.record_desired(77, 0.85);
+        {
+            let guard = opacity.begin_capture(77, Some(0.85));
+            assert!(guard.revealed());
+        }
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(77, 1.0), (77, 0.85)]
+        );
+
+        // 5. Already-opaque visible window makes zero Dock plug-in calls.
+        direct.opacities.lock().unwrap().clear();
+        opacity.record_desired(88, 1.0);
+        {
+            let guard = opacity.begin_capture(88, Some(1.0));
+            assert!(!guard.revealed());
+        }
+        assert!(direct.opacities.lock().unwrap().is_empty());
+
+        // 6. Nested concurrent captures of the same window only restore when the last finishes.
+        direct.opacities.lock().unwrap().clear();
+        opacity.record_desired(99, 0.0);
+        let g1 = opacity.begin_capture(99, Some(0.0));
+        let g2 = opacity.begin_capture(99, Some(1.0));
+        assert!(g1.revealed() && g2.revealed());
+        drop(g1);
+        assert_eq!(*direct.opacities.lock().unwrap(), vec![(99, 1.0)]);
+        drop(g2);
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(99, 1.0), (99, 0.0)]
         );
     }
 

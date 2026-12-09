@@ -20,7 +20,8 @@ use crate::platform::ffi::{CGPoint, CGRect};
 use crate::platform::focus_ring::{DecoratedWindow, DecorationsOverlay, DecorationsStyle};
 use crate::platform::hotkey_overlay::HotkeyOverlay;
 use crate::platform::menubar::{MenuAction, MenuBarIndicator};
-use crate::platform::overview::OverviewOverlay;
+use crate::platform::mover::CaptureOpacity;
+use crate::platform::overview::{OverviewCardInfo, OverviewOverlay};
 use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
 use crate::platform::tab_indicator::{TabIndicatorOverlay, TabIndicatorStyle};
 use crate::platform::workspace_hud::{WorkspaceHud, WorkspaceHudInfo};
@@ -74,7 +75,12 @@ pub struct Overlays {
 }
 
 impl Overlays {
-    pub fn new(mtm: MainThreadMarker, config: &Config, flags: OverlayFlags) -> Self {
+    pub fn new(
+        mtm: MainThreadMarker,
+        config: &Config,
+        flags: OverlayFlags,
+        opacity: CaptureOpacity,
+    ) -> Self {
         let corner_radius = resolve_corner_radius(config);
         let ring_color = config
             .layout
@@ -100,9 +106,10 @@ impl Overlays {
                 ring_color,
                 config.layout.focus_ring.width,
                 corner_radius,
+                opacity.clone(),
             ),
             menubar: MenuBarIndicator::new(mtm, config.macos.menubar),
-            switcher: SwitcherOverlay::new(mtm),
+            switcher: SwitcherOverlay::new(mtm, opacity),
             switcher_drawn: None,
             hotkey: HotkeyOverlay::new(mtm),
             banner: {
@@ -243,13 +250,26 @@ impl Overlays {
             self.tab_indicator.hide();
             self.workspace_hud.hide();
             let display_list: Vec<Display> = displays.values().cloned().collect();
+            let mut all_ids = Vec::new();
+            let mut card_info = HashMap::new();
+            wm.layout.with_windows(|w, _, _, _| {
+                all_ids.push(w.id);
+                card_info.insert(
+                    w.id,
+                    OverviewCardInfo {
+                        pid: w.pid,
+                        title: w.title.clone(),
+                        app_id: (!w.app_id.is_empty()).then(|| w.app_id.clone()),
+                    },
+                );
+            });
             if !self.overview.is_open() {
-                let mut ids = Vec::new();
-                wm.layout.with_windows(|w, _, _, _| ids.push(w.id));
-                self.overview.open(&display_list, &ids);
+                let ordered = overview_capture_order(placements, &all_ids);
+                self.overview.open(&display_list, &ordered);
             }
             let workspaces = crate::ipc::ipc_workspaces(wm);
-            self.overview.sync(&display_list, placements, &workspaces);
+            self.overview
+                .sync(&display_list, placements, &workspaces, &card_info);
             return FrameSync {
                 overview_open: true,
                 just_closed_overview: false,
@@ -463,6 +483,31 @@ impl Overlays {
     }
 }
 
+/// Orders window IDs for Overview thumbnail capture: the active visible card first, then other
+/// visible Overview cards, then any remaining off-view layout windows (so scrolling inside
+/// Overview already has them queued).
+fn overview_capture_order(placements: &[WindowPlacement<u64>], all_ids: &[u64]) -> Vec<u64> {
+    let mut seen = HashSet::with_capacity(all_ids.len());
+    let mut ordered = Vec::with_capacity(all_ids.len());
+
+    for p in placements.iter().filter(|p| p.visible && p.is_active) {
+        if seen.insert(p.id) {
+            ordered.push(p.id);
+        }
+    }
+    for p in placements.iter().filter(|p| p.visible && !p.is_active) {
+        if seen.insert(p.id) {
+            ordered.push(p.id);
+        }
+    }
+    for &id in all_ids {
+        if seen.insert(id) {
+            ordered.push(id);
+        }
+    }
+    ordered
+}
+
 /// The line above the switcher naming its scope and the keys that change it.
 fn switcher_label(switcher: &Switcher) -> String {
     let scope = match switcher.scope() {
@@ -489,4 +534,41 @@ fn resolve_corner_radius(config: &Config) -> f64 {
         }
     }
     radius
+}
+
+#[cfg(test)]
+mod tests {
+    use makiwm_layout::geometry::Rectangle;
+    use makiwm_layout::WorkspaceId;
+
+    use super::*;
+
+    fn placement(id: u64, visible: bool, is_active: bool) -> WindowPlacement<u64> {
+        WindowPlacement {
+            id,
+            output_name: "A".into(),
+            workspace_id: WorkspaceId::specific(1),
+            rect: Rectangle::new((0.0, 0.0).into(), (400.0, 300.0).into()),
+            scale: 0.5,
+            visible,
+            is_active,
+            is_floating: false,
+            is_fullscreen: false,
+        }
+    }
+
+    #[test]
+    fn overview_capture_order_prioritizes_active_then_visible_then_remaining() {
+        let placements = vec![
+            placement(10, true, false),
+            placement(20, false, false),
+            placement(30, true, true),
+            placement(40, true, false),
+        ];
+        let all_ids = vec![10, 20, 30, 40, 50];
+        assert_eq!(
+            overview_capture_order(&placements, &all_ids),
+            vec![30, 10, 40, 20, 50]
+        );
+    }
 }

@@ -6,10 +6,11 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSRunningApplication, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGPoint as CfPoint, CGRect as CfRect, CGSize};
-use objc2_core_graphics::{CGColor, CGPath};
+use objc2_core_graphics::{CGColor, CGImage, CGPath};
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
     kCAAlignmentCenter, kCAAlignmentLeft, kCATruncationEnd, CAGradientLayer, CALayer, CAShapeLayer,
@@ -18,7 +19,7 @@ use objc2_quartz_core::{
 
 use niri_config::appearance::{Color, Gradient, GradientRelativeTo};
 
-use super::ffi::CGRect;
+use super::ffi::{pid_t, CGRect};
 use super::focus_ring::cg_to_ns_rect;
 
 /// Font for overlay text; present on every macOS install.
@@ -383,6 +384,16 @@ pub fn layer_size(layer: &CALayer) -> (f64, f64) {
 pub fn place(layer: &CALayer, x: f64, y: f64) {
     let (w, h) = layer_size(layer);
     layer.setFrame(local_rect(x, y, w, h));
+}
+
+/// Returns the application icon for `pid` as a `CGImage`, if the process is a running app.
+pub fn app_icon_for_pid(pid: pid_t) -> Option<Retained<CGImage>> {
+    if pid <= 0 {
+        return None;
+    }
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let icon = app.icon()?;
+    unsafe { icon.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) }
 }
 
 #[cfg(test)]

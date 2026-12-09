@@ -20,15 +20,27 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_graphics::CGColor;
+use objc2_core_graphics::{CGColor, CGImage};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use super::displays::Display;
-use super::ffi::{CGPoint, CGRect};
+use super::ffi::{pid_t, CGPoint, CGRect};
 use super::focus_ring::cg_to_ns_rect;
-use super::panel::{layer_size, local_rect, place, rect_layer, rgba, text_layer, Align, UI_FONT};
+use super::mover::CaptureOpacity;
+use super::panel::{
+    app_icon_for_pid, layer_size, local_rect, place, rect_layer, rgba, text_layer, Align, UI_FONT,
+};
 use super::thumbnails::{CapturedImage, ThumbnailCapturer};
+
+/// Window metadata used to render a fallback app icon + label on an Overview card before its live
+/// thumbnail arrives (or when Screen Recording is unavailable).
+#[derive(Debug, Clone)]
+pub struct OverviewCardInfo {
+    pub pid: pid_t,
+    pub title: String,
+    pub app_id: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct WorkspaceLabel {
@@ -52,8 +64,10 @@ struct OutputBackdrop {
 
 struct CardLayers {
     container: Retained<CALayer>,
+    placeholder: Retained<CALayer>,
     image: Retained<CALayer>,
     border: Retained<CALayer>,
+    has_thumbnail: bool,
 }
 
 /// Manages per-monitor Overview backdrop windows, captured thumbnails, hover state, workspace
@@ -69,6 +83,7 @@ pub struct OverviewOverlay {
     corner_radius: f64,
     backdrops: HashMap<String, OutputBackdrop>,
     thumbnails: HashMap<u64, CapturedImage>,
+    icons: HashMap<pid_t, Option<Retained<CGImage>>>,
     capturer: ThumbnailCapturer,
     /// Last rendered cards in global CG coordinates for click/hover/drag hit-testing.
     hit_cards: Vec<(u64, CGRect)>,
@@ -82,6 +97,7 @@ impl OverviewOverlay {
         ring_color: Color,
         ring_width: f64,
         corner_radius: f64,
+        opacity: CaptureOpacity,
     ) -> Self {
         Self {
             mtm,
@@ -93,7 +109,8 @@ impl OverviewOverlay {
             corner_radius: corner_radius.max(4.0),
             backdrops: HashMap::new(),
             thumbnails: HashMap::new(),
-            capturer: ThumbnailCapturer::new(),
+            icons: HashMap::new(),
+            capturer: ThumbnailCapturer::new(opacity),
             hit_cards: Vec::new(),
             hovered_id: None,
         }
@@ -165,12 +182,25 @@ impl OverviewOverlay {
         displays: &[Display],
         placements: &[WindowPlacement<u64>],
         workspaces: &[IpcWorkspace],
+        card_info: &HashMap<u64, OverviewCardInfo>,
     ) {
         if !self.open {
             return;
         }
         self.ensure_backdrops(displays);
         self.hit_cards.clear();
+
+        // Populate icon cache for any new PIDs before mutably borrowing backdrops.
+        for p in placements {
+            if !p.visible {
+                continue;
+            }
+            if let Some(info) = card_info.get(&p.id) {
+                self.icons
+                    .entry(info.pid)
+                    .or_insert_with(|| app_icon_for_pid(info.pid));
+            }
+        }
 
         let active_border = CGColor::new_srgb(
             self.ring_color.r as f64,
@@ -182,6 +212,7 @@ impl OverviewOverlay {
         let inactive_border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.14);
         let card_fallback_bg = CGColor::new_srgb(0.16, 0.17, 0.20, 0.96);
         let shadow_color = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
+        let placeholder_fg = rgba(1.0, 1.0, 1.0, 0.65);
         let hovered_id = self.hovered_id;
 
         // Track which card IDs remain present on each output so closed windows are removed.
@@ -211,6 +242,10 @@ impl OverviewOverlay {
             self.hit_cards
                 .push((p.id, CGRect::new(p.rect.loc.x, p.rect.loc.y, w, h)));
 
+            let info = card_info.get(&p.id);
+            let icon = info.and_then(|i| self.icons.get(&i.pid)?.as_ref());
+            let bd_scale = bd.scale;
+
             let card = bd.cards.entry(p.id).or_insert_with(|| {
                 let container = CALayer::new();
                 container.setBackgroundColor(Some(&card_fallback_bg));
@@ -219,12 +254,19 @@ impl OverviewOverlay {
                 container.setShadowRadius(14.0);
                 container.setMasksToBounds(false);
 
+                let placeholder = build_placeholder_layer(info, icon, &placeholder_fg, bd_scale, w);
+                container.addSublayer(&placeholder);
+
                 let image = CALayer::new();
                 image.setMasksToBounds(true);
                 image.setGeometryFlipped(false);
-                if let Some(cap) = self.thumbnails.get(&p.id) {
+                let has_thumbnail = if let Some(cap) = self.thumbnails.get(&p.id) {
                     set_image(&image, cap);
-                }
+                    placeholder.setHidden(true);
+                    true
+                } else {
+                    false
+                };
                 container.addSublayer(&image);
 
                 let border = CALayer::new();
@@ -234,8 +276,10 @@ impl OverviewOverlay {
                 bd.root_layer.addSublayer(&container);
                 CardLayers {
                     container,
+                    placeholder,
                     image,
                     border,
+                    has_thumbnail,
                 }
             });
 
@@ -250,6 +294,15 @@ impl OverviewOverlay {
 
             card.container.setFrame(cg_frame);
             card.container.setCornerRadius(radius);
+
+            if !card.has_thumbnail {
+                let (pw, ph) = layer_size(&card.placeholder);
+                place(
+                    &card.placeholder,
+                    ((w - pw) * 0.5).round(),
+                    ((h - ph) * 0.5).round(),
+                );
+            }
 
             card.image.setFrame(local_bounds);
             card.image.setCornerRadius(radius);
@@ -360,9 +413,11 @@ impl OverviewOverlay {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for (id, img) in new {
-            for bd in self.backdrops.values() {
-                if let Some(card) = bd.cards.get(&id) {
+            for bd in self.backdrops.values_mut() {
+                if let Some(card) = bd.cards.get_mut(&id) {
                     set_image(&card.image, &img);
+                    card.placeholder.setHidden(true);
+                    card.has_thumbnail = true;
                 }
             }
             self.thumbnails.insert(id, img);
@@ -387,6 +442,7 @@ impl OverviewOverlay {
         }
         CATransaction::commit();
         self.thumbnails.clear();
+        self.icons.clear();
         self.capturer.reset();
         self.hit_cards.clear();
         self.hovered_id = None;
@@ -528,6 +584,73 @@ fn set_image(layer: &CALayer, img: &CapturedImage) {
             layer.setContents(Some(obj));
         }
     }
+}
+
+/// Builds a compact centered placeholder layer (app icon + window/app title) shown inside an
+/// Overview card until its live thumbnail arrives.
+fn build_placeholder_layer(
+    info: Option<&OverviewCardInfo>,
+    icon: Option<&Retained<CGImage>>,
+    fg: &CGColor,
+    scale: f64,
+    card_w: f64,
+) -> Retained<CALayer> {
+    const ICON_SIZE: f64 = 40.0;
+    const GAP: f64 = 8.0;
+
+    let group = CALayer::new();
+    let label_text = info
+        .map(|i| {
+            if !i.title.is_empty() {
+                i.title.as_str()
+            } else {
+                i.app_id.as_deref().unwrap_or("")
+            }
+        })
+        .unwrap_or("");
+    let max_label_w = (card_w - 24.0).clamp(40.0, 260.0);
+    let label = (!label_text.is_empty()).then(|| {
+        text_layer(
+            label_text,
+            UI_FONT,
+            12.0,
+            fg,
+            scale,
+            Align::Center,
+            Some(max_label_w),
+        )
+    });
+
+    let (lw, lh) = label.as_ref().map(|l| layer_size(l)).unwrap_or((0.0, 0.0));
+    let has_icon = icon.is_some();
+    let total_w = if has_icon { lw.max(ICON_SIZE) } else { lw };
+    let total_h = match (has_icon, label.is_some()) {
+        (true, true) => ICON_SIZE + GAP + lh,
+        (true, false) => ICON_SIZE,
+        (false, true) => lh,
+        (false, false) => 0.0,
+    };
+    group.setFrame(local_rect(0.0, 0.0, total_w, total_h));
+
+    if let Some(cg_img) = icon {
+        let icon_layer = CALayer::new();
+        icon_layer.setFrame(local_rect(
+            ((total_w - ICON_SIZE) * 0.5).round(),
+            0.0,
+            ICON_SIZE,
+            ICON_SIZE,
+        ));
+        unsafe {
+            icon_layer.setContents(Some(&*(Retained::as_ptr(cg_img) as *const AnyObject)));
+        }
+        group.addSublayer(&icon_layer);
+    }
+    if let Some(label) = label {
+        let ly = if has_icon { ICON_SIZE + GAP } else { 0.0 };
+        place(&label, ((total_w - lw) * 0.5).round(), ly.round());
+        group.addSublayer(&label);
+    }
+    group
 }
 
 /// Computes display-local workspace label positions above each visible workspace strip in Overview.

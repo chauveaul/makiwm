@@ -10,12 +10,21 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
 use core_foundation_sys::base::{CFRelease, CFRetain};
 
 use super::ffi::{skylight, CGPoint, CGRect, CGWindowID};
+use super::mover::CaptureOpacity;
+use super::windows::window_alpha;
+
+/// Opacity at or above which WindowServer composites a window at full opacity in thumbnails.
+const OPAQUE_THRESHOLD: f32 = 0.99;
+/// Maximum time to wait for WindowServer to reflect `SLSSetWindowAlpha(1.0)` sent over the Dock
+/// plug-in socket before invoking `CGWindowListCreateImage`.
+const ALPHA_SYNC_TIMEOUT: Duration = Duration::from_millis(20);
+const ALPHA_SYNC_POLL: Duration = Duration::from_millis(1);
 
 /// Retained raw `CGImageRef` captured for a window thumbnail.
 pub(super) struct CapturedImage(pub(super) *const c_void);
@@ -46,11 +55,14 @@ pub(super) struct ThumbnailCapturer {
 }
 
 impl ThumbnailCapturer {
-    pub(super) fn new() -> Self {
-        Self::with_capture(capture)
+    pub(super) fn new(opacity: CaptureOpacity) -> Self {
+        Self::with_capture(move |id| capture_with_opacity(id, &opacity))
     }
 
-    fn with_capture(capture: fn(u64) -> Option<CapturedImage>) -> Self {
+    fn with_capture<F>(capture: F) -> Self
+    where
+        F: Fn(u64) -> Option<CapturedImage> + Send + 'static,
+    {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (result_tx, results) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
@@ -118,18 +130,114 @@ impl ThumbnailCapturer {
     }
 }
 
-/// Captures one window. Uses `CGWindowListCreateImage`, which captures whole windows even when
-/// makiwm has parked them off-screen, and falls back to SkyLight's `SLSHWCaptureWindowList`,
-/// which only captures the part of a window that is on screen. `None` when the window can't be
-/// captured (e.g. without Screen Recording permission).
-fn capture(id: u64) -> Option<CapturedImage> {
-    let sl = skylight();
+/// Polls `read_alpha` until WindowServer reports `>= OPAQUE_THRESHOLD` (or `timeout` elapses).
+///
+/// Acts as a cross-process barrier between Dock.app's `SLSSetWindowAlpha(1.0)` and makiwm's
+/// `CGWindowListCreateImage`: if WindowServer already committed the change, returns on the first
+/// check with zero sleep.
+fn wait_until_opaque(
+    wid: CGWindowID,
+    mut read_alpha: impl FnMut(CGWindowID) -> Option<f32>,
+    timeout: Duration,
+    poll: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if read_alpha(wid).is_some_and(|a| a >= OPAQUE_THRESHOLD) {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(poll.min(remaining));
+    }
+}
+
+/// Captures one window, temporarily raising its WindowServer opacity to `1.0` via `opacity` when
+/// it is hidden (`alpha = 0.0`, parked off-screen) or translucent (`window-rule { opacity ... }`).
+///
+/// Uses `CGWindowListCreateImage`, which captures whole windows even when makiwm has parked them
+/// off-screen, and falls back to SkyLight's `SLSHWCaptureWindowList`. Rejects fully transparent
+/// captures (all-zero alpha) so overlays keep their fallback placeholders instead of drawing
+/// blank cards.
+fn capture_with_opacity(id: u64, opacity: &CaptureOpacity) -> Option<CapturedImage> {
     let wid = id as CGWindowID;
-    sl.window_list_create_image
-        .map(|create| unsafe { capture_whole_window(create, wid) })
-        .filter(|img| !img.is_null())
-        .or_else(|| unsafe { capture_visible_part(sl, wid) })
+    let guard = opacity.begin_capture(wid, window_alpha(wid));
+    if guard.revealed() {
+        wait_until_opaque(wid, window_alpha, ALPHA_SYNC_TIMEOUT, ALPHA_SYNC_POLL);
+    }
+    capture_raw(wid)
+}
+
+fn capture_raw(wid: CGWindowID) -> Option<CapturedImage> {
+    let sl = skylight();
+    if let Some(create) = sl.window_list_create_image {
+        let img = unsafe { capture_whole_window(create, wid) };
+        if !img.is_null() {
+            if unsafe { image_is_transparent(img) } {
+                tracing::debug!(
+                    "CGWindowListCreateImage for window {wid} returned a fully transparent image"
+                );
+                unsafe { CFRelease(img) };
+            } else {
+                return Some(CapturedImage(img));
+            }
+        }
+    }
+    unsafe { capture_visible_part(sl, wid) }
+        .filter(|&img| {
+            if unsafe { image_is_transparent(img) } {
+                tracing::debug!(
+                    "SLSHWCaptureWindowList for window {wid} returned a fully transparent image"
+                );
+                unsafe { CFRelease(img) };
+                false
+            } else {
+                true
+            }
+        })
         .map(CapturedImage)
+}
+
+/// Returns `true` when every sampled pixel of `img` has zero alpha (e.g. a window captured while
+/// `SLSSetWindowAlpha` was `0.0`). Downsamples into a 16×16 RGBA grid (~0.05 ms) so any visible
+/// UI anywhere in the window produces non-zero alpha; fails open (`false`) if CoreGraphics can't
+/// allocate a scratch context.
+unsafe fn image_is_transparent(img: *const c_void) -> bool {
+    const SIDE: usize = 16;
+    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12) => [R, G, B, A].
+    const BITMAP_INFO_RGBA: u32 = 1 | (4 << 12);
+
+    if img.is_null() {
+        return true;
+    }
+    let mut buf = [0u8; SIDE * SIDE * 4];
+    unsafe {
+        let space = CGColorSpaceCreateDeviceRGB();
+        if space.is_null() {
+            return false;
+        }
+        let ctx = CGBitmapContextCreate(
+            buf.as_mut_ptr() as *mut c_void,
+            SIDE,
+            SIDE,
+            8,
+            SIDE * 4,
+            space,
+            BITMAP_INFO_RGBA,
+        );
+        if ctx.is_null() {
+            CGColorSpaceRelease(space);
+            return false;
+        }
+        CGContextDrawImage(ctx, CGRect::new(0.0, 0.0, SIDE as f64, SIDE as f64), img);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(space);
+    }
+    buf.chunks_exact(4).all(|px| px[3] == 0)
 }
 
 /// `CGWindowListCreateImage` for one window: its own bounds, without the shadow, at nominal
@@ -307,7 +415,7 @@ mod tests {
             .take(5)
             .map(u64::from)
             .collect();
-        let mut capturer = ThumbnailCapturer::new();
+        let mut capturer = ThumbnailCapturer::new(CaptureOpacity::noop());
         capturer.request(ids.iter().copied());
         let got = collect(&mut capturer, ids.len(), 3000);
         eprintln!("captured {} of {} windows", got.len(), ids.len());
@@ -320,5 +428,80 @@ mod tests {
         assert_eq!(rgb[0], 0.0);
         assert!((rgb[1] - 128.0 / 255.0).abs() < 1e-9);
         assert_eq!(rgb[2], 1.0);
+    }
+
+    #[test]
+    fn detects_fully_transparent_vs_opaque_cgimages() {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGBitmapContextCreateImage(ctx: *mut c_void) -> *const c_void;
+        }
+        const BITMAP_INFO_RGBA: u32 = 1 | (4 << 12);
+
+        let make_image = |rgba: [u8; 4]| -> *const c_void {
+            let mut pixels = vec![0u8; 32 * 32 * 4];
+            for px in pixels.chunks_exact_mut(4) {
+                px.copy_from_slice(&rgba);
+            }
+            unsafe {
+                let space = CGColorSpaceCreateDeviceRGB();
+                let ctx = CGBitmapContextCreate(
+                    pixels.as_mut_ptr() as *mut c_void,
+                    32,
+                    32,
+                    8,
+                    32 * 4,
+                    space,
+                    BITMAP_INFO_RGBA,
+                );
+                let img = CGBitmapContextCreateImage(ctx);
+                CGContextRelease(ctx);
+                CGColorSpaceRelease(space);
+                img
+            }
+        };
+
+        let blank = make_image([0, 0, 0, 0]);
+        let opaque = make_image([255, 40, 40, 255]);
+        unsafe {
+            assert!(image_is_transparent(blank));
+            assert!(!image_is_transparent(opaque));
+            CFRelease(blank);
+            CFRelease(opaque);
+        }
+    }
+
+    #[test]
+    fn wait_until_opaque_handles_immediate_delayed_and_timed_out_alpha() {
+        let mut calls = 0;
+        assert!(wait_until_opaque(
+            1,
+            |_| {
+                calls += 1;
+                Some(1.0)
+            },
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+        ));
+        assert_eq!(calls, 1);
+
+        let mut polls = 0;
+        assert!(wait_until_opaque(
+            1,
+            |_| {
+                polls += 1;
+                Some(if polls >= 3 { 1.0 } else { 0.0 })
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        ));
+        assert_eq!(polls, 3);
+
+        assert!(!wait_until_opaque(
+            1,
+            |_| Some(0.0),
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+        ));
     }
 }

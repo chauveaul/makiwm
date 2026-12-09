@@ -170,7 +170,8 @@ impl DaemonState {
             WindowMover::with_direct_moves(Arc::clone(&dock_plugin) as Arc<dyn DirectMoves>);
         let bind_matcher = Rc::new(RefCell::new(BindMatcher::for_config(&config)));
         let overlay_flags = OverlayFlags::new();
-        let overlays = (!dry_run).then(|| Overlays::new(mtm, &config, overlay_flags.clone()));
+        let overlays = (!dry_run)
+            .then(|| Overlays::new(mtm, &config, overlay_flags.clone(), mover.capture_opacity()));
 
         let mut state = Self {
             config,
@@ -1889,14 +1890,9 @@ impl DaemonState {
         self.drain_ipc();
         self.drain_gestures();
 
-        // Advance active animations first on every 120 fps tick, and defer periodic AX/Space
-        // housekeeping until animations settle so nothing can hitch mid-scroll.
-        let is_animating = self.has_active_animations();
-        if is_animating {
-            self.commit_and_sync(false);
-            return;
-        }
-
+        // Poll lightweight overlay timers and finished background thumbnails even mid-animation
+        // so Overview/Switcher previews pop in during the zoom animation instead of waiting for
+        // animations to settle.
         let overview_open = self.wm.layout.is_overview_open();
         if self
             .overlays
@@ -1904,6 +1900,14 @@ impl DaemonState {
             .is_some_and(|o| o.tick(overview_open))
         {
             self.sync_overlays();
+        }
+
+        // Advance active animations first on every 120 fps tick, and defer periodic AX/Space
+        // housekeeping until animations settle so nothing can hitch mid-scroll.
+        let is_animating = self.has_active_animations();
+        if is_animating {
+            self.commit_and_sync(false);
+            return;
         }
 
         if self.last_config_poll.elapsed() >= Duration::from_secs(1) {
