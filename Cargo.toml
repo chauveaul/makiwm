@@ -3,7 +3,7 @@ members = ["crates/niri-ipc", "crates/makiwm-config", "crates/makiwm-layout", "c
 resolver = "2"
 
 [workspace.package]
-version = "0.4.8"
+version = "0.4.9"
 description = "A niri-faithful scrollable-tiling window manager for macOS"
 authors = ["chauveaul"]
 license = "GPL-3.0-or-later"
