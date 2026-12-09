@@ -265,6 +265,59 @@ impl FocusSyncTracker {
     }
 }
 
+/// Whether `action` moves focus to a window or workspace of the layout. Run while a native
+/// full-screen app has focus, such an action takes the user back to the tiled desktop (MAKI-71),
+/// even when the layout's own focus doesn't change (it already sits on the window to go back to).
+pub fn leaves_native_fullscreen(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::FocusWindow(_)
+            | Action::FocusWindowInColumn(_)
+            | Action::FocusWindowPrevious(..)
+            | Action::FocusColumnLeft
+            | Action::FocusColumnLeftUnderMouse
+            | Action::FocusColumnRight
+            | Action::FocusColumnRightUnderMouse
+            | Action::FocusColumnFirst
+            | Action::FocusColumnLast
+            | Action::FocusColumnRightOrFirst
+            | Action::FocusColumnLeftOrLast
+            | Action::FocusColumn(_)
+            | Action::FocusWindowOrMonitorUp
+            | Action::FocusWindowOrMonitorDown
+            | Action::FocusColumnOrMonitorLeft
+            | Action::FocusColumnOrMonitorRight
+            | Action::FocusWindowDown
+            | Action::FocusWindowUp
+            | Action::FocusWindowDownOrColumnLeft
+            | Action::FocusWindowDownOrColumnRight
+            | Action::FocusWindowUpOrColumnLeft
+            | Action::FocusWindowUpOrColumnRight
+            | Action::FocusWindowOrWorkspaceDown
+            | Action::FocusWindowOrWorkspaceUp
+            | Action::FocusWindowTop
+            | Action::FocusWindowBottom
+            | Action::FocusWindowDownOrTop
+            | Action::FocusWindowUpOrBottom
+            | Action::FocusWorkspaceDown
+            | Action::FocusWorkspaceDownUnderMouse
+            | Action::FocusWorkspaceUp
+            | Action::FocusWorkspaceUpUnderMouse
+            | Action::FocusWorkspace(_)
+            | Action::FocusWorkspacePrevious
+            | Action::FocusMonitorLeft
+            | Action::FocusMonitorRight
+            | Action::FocusMonitorDown
+            | Action::FocusMonitorUp
+            | Action::FocusMonitorPrevious
+            | Action::FocusMonitorNext
+            | Action::FocusMonitor(_)
+            | Action::FocusFloating
+            | Action::FocusTiling
+            | Action::MruConfirm
+    )
+}
+
 /// Whether `focus-follows-mouse` may focus a window whose activation scrolls the view by
 /// `scroll_amount` (a fraction of the view width), given `max-scroll-amount`. As in niri.
 pub fn focus_follows_mouse_allows(
@@ -2878,5 +2931,33 @@ pub(crate) mod tests {
             "got y={}",
             p.rect.loc.y
         );
+    }
+
+    #[test]
+    fn focus_actions_leave_native_fullscreen_and_others_dont() {
+        for action in [
+            Action::FocusColumnLeft,
+            Action::FocusColumnRight,
+            Action::FocusWindowOrWorkspaceDown,
+            Action::FocusWindowOrWorkspaceUp,
+            Action::FocusWorkspace(WorkspaceReference::Index(3)),
+            Action::FocusWindow(7),
+            Action::MruConfirm,
+        ] {
+            assert!(leaves_native_fullscreen(&action), "{action:?}");
+        }
+        for action in [
+            Action::ConsumeOrExpelWindowLeft,
+            Action::FullscreenWindow,
+            Action::CloseWindow,
+            Action::MruAdvance {
+                direction: MruDirection::Forward,
+                scope: None,
+                filter: None,
+            },
+            Action::ShowHotkeyOverlay,
+        ] {
+            assert!(!leaves_native_fullscreen(&action), "{action:?}");
+        }
     }
 }

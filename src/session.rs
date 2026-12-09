@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use makiwm_layout::{ColumnWidth, LayoutElement};
+use makiwm_layout::{ColumnWidth, LayoutElement, WorkspaceId};
 use niri_config::binds::Action;
 use niri_config::{Config, WorkspaceReference};
 use niri_ipc::{ColumnDisplay, SizeChange};
@@ -408,6 +408,120 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         }
         placed
     }
+
+    /// Where window `id` sits in the layout, to put it back with [`Wm::return_to_spot`] after it
+    /// left the layout for a while (MAKI-71: a native full-screen app).
+    pub fn layout_spot(&self, id: u64) -> Option<LayoutSpot> {
+        let (mon, _, ws) = self
+            .layout
+            .workspaces()
+            .find(|(_, _, ws)| ws.has_window(&id))?;
+        let column = ws
+            .scrolling()
+            .columns()
+            .enumerate()
+            .find_map(|(index, col)| {
+                let row = col.tiles().position(|(t, _)| *t.window().id() == id)?;
+                Some(ColumnSpot {
+                    index,
+                    row,
+                    shared: col.tiles().count() > 1,
+                    width: match col.desired_width() {
+                        ColumnWidth::Proportion(p) => SavedWidth::Proportion(p),
+                        ColumnWidth::Fixed(px) => SavedWidth::Fixed(px),
+                    },
+                    full_width: col.is_full_width(),
+                    tabbed: col.display_mode() == ColumnDisplay::Tabbed,
+                })
+            });
+        Some(LayoutSpot {
+            output: mon?.output_name().clone(),
+            workspace: ws.id(),
+            column,
+        })
+    }
+
+    /// Moves window `id`, back in the layout, to `spot` and focuses it. Columns that came or went
+    /// meanwhile shift it; a workspace that's gone leaves it where it was added.
+    pub fn return_to_spot(&mut self, id: u64, spot: &LayoutSpot, config: &Config, now: Instant) {
+        if !self.layout.has_window(&id) {
+            return;
+        }
+        self.layout.activate_window(&id);
+        if self.layout.find_workspace_by_id(spot.workspace).is_some() {
+            if self.outputs.contains_key(&spot.output) {
+                self.dispatch(
+                    Action::MoveWindowToMonitor(spot.output.clone()),
+                    config,
+                    now,
+                );
+            }
+            self.dispatch(
+                Action::MoveWindowToWorkspace(WorkspaceReference::Id(spot.workspace.get()), true),
+                config,
+                now,
+            );
+        }
+        let Some(col) = &spot.column else {
+            return;
+        };
+        if col.shared {
+            // Its column is still there: put it right after, take it in at the bottom, then move
+            // it up to its row.
+            self.dispatch(Action::MoveColumnToIndex(col.index + 2, true), config, now);
+            self.dispatch(Action::ConsumeOrExpelWindowLeft, config, now);
+            let below = self
+                .layout
+                .workspaces()
+                .find(|(_, _, ws)| ws.has_window(&id))
+                .and_then(|(_, _, ws)| {
+                    ws.scrolling().columns().find_map(|c| {
+                        let row = c.tiles().position(|(t, _)| *t.window().id() == id)?;
+                        Some(row.saturating_sub(col.row))
+                    })
+                })
+                .unwrap_or(0);
+            for _ in 0..below {
+                self.dispatch(Action::MoveWindowUp(true), config, now);
+            }
+        } else {
+            self.dispatch(Action::MoveColumnToIndex(col.index + 1, true), config, now);
+            let change = match col.width {
+                SavedWidth::Proportion(p) => SizeChange::SetProportion(p * 100.),
+                SavedWidth::Fixed(px) => SizeChange::SetFixed(px.round() as i32),
+            };
+            self.dispatch(Action::SetColumnWidth(change), config, now);
+            if col.tabbed {
+                self.dispatch(Action::SetColumnDisplay(ColumnDisplay::Tabbed), config, now);
+            }
+            if col.full_width {
+                self.dispatch(Action::MaximizeColumn, config, now);
+            }
+        }
+        self.layout.activate_window(&id);
+    }
+}
+
+/// A window's place in the layout: see [`Wm::layout_spot`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutSpot {
+    output: String,
+    workspace: WorkspaceId,
+    /// `None` for a floating window.
+    column: Option<ColumnSpot>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ColumnSpot {
+    /// Column index on the workspace, from 0.
+    index: usize,
+    /// Position in the column, from the top.
+    row: usize,
+    /// Whether other windows share the column (it stays when this one leaves).
+    shared: bool,
+    width: SavedWidth,
+    full_width: bool,
+    tabbed: bool,
 }
 
 #[cfg(test)]
@@ -465,6 +579,60 @@ mod tests {
             h.open(id, app);
         }
         h
+    }
+
+    /// Takes `id` out of the layout and adds it again (on the active workspace, focused), the way
+    /// a window leaving and coming back from native full screen does.
+    fn take_out_and_back(h: &mut Harness, id: u64, app: &str) -> LayoutSpot {
+        let spot = h.wm.layout_spot(id).expect("window is in the layout");
+        h.wm.remove_window(id);
+        h.settle();
+        h.open(id, app);
+        spot
+    }
+
+    #[test]
+    fn window_returns_to_its_own_column() {
+        let mut h = arranged();
+        let before = (ids_by_workspace(&h), widths(&h));
+        let spot = take_out_and_back(&mut h, 4, "chat");
+        h.wm.layout.activate_window(&1);
+        h.settle();
+        h.wm.return_to_spot(4, &spot, &h.config, h.now);
+        h.settle();
+        assert_eq!((ids_by_workspace(&h), widths(&h)), before);
+        assert_eq!(h.focused(), Some(4));
+
+        let spot = take_out_and_back(&mut h, 1, "term");
+        h.wm.return_to_spot(1, &spot, &h.config, h.now);
+        h.settle();
+        assert_eq!((ids_by_workspace(&h), widths(&h)), before);
+        assert_eq!(h.focused(), Some(1));
+    }
+
+    #[test]
+    fn window_returns_to_its_row_in_a_shared_column() {
+        let mut h = arranged();
+        let before = ids_by_workspace(&h);
+        let spot = take_out_and_back(&mut h, 2, "web");
+        h.wm.return_to_spot(2, &spot, &h.config, h.now);
+        h.settle();
+        assert_eq!(ids_by_workspace(&h), before);
+        assert_eq!(h.focused(), Some(2));
+    }
+
+    #[test]
+    fn window_returns_to_its_workspace_from_another_one() {
+        let mut h = arranged();
+        let before = ids_by_workspace(&h);
+        let spot = h.wm.layout_spot(4).unwrap();
+        h.wm.remove_window(4);
+        h.run(Action::FocusWorkspaceDown);
+        h.open(4, "chat");
+        h.wm.return_to_spot(4, &spot, &h.config, h.now);
+        h.settle();
+        assert_eq!(ids_by_workspace(&h), before);
+        assert_eq!(h.focused(), Some(4));
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::platform::banner::BannerKind;
 use crate::platform::displays::{self, Display};
 use crate::platform::dock_plugin::{DirectMoves, DockPlugin};
 use crate::platform::event_tap::{EventTap, TapEvent};
-use crate::platform::ffi::{pid_t, CGPoint, CGRect, CGWindowID};
+use crate::platform::ffi::{kAXErrorSuccess, pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
 use crate::platform::gestures::TrackpadGestures;
 use crate::platform::keymap::BindMatcher;
@@ -41,7 +41,7 @@ use crate::platform::windows::{
 };
 use crate::platform::{RunLoopSource, RunLoopTimer};
 use crate::plugin_cmd::DockReloader;
-use crate::session::{self, LayoutSnapshot};
+use crate::session::{self, LayoutSnapshot, LayoutSpot};
 use crate::wm::{hit_placement, ExternalFocusAction, FocusSyncTracker, FocusTarget, Wm};
 
 enum PendingPick {
@@ -67,6 +67,12 @@ struct DaemonState {
     dry_run: bool,
     last_focused_wid: Option<u64>,
     native_fullscreen_focused: bool,
+    /// Where each window that went native full screen sat in the layout, to put it back there
+    /// when it returns (MAKI-71).
+    fullscreen_spots: HashMap<u64, LayoutSpot>,
+    /// A focus action pressed in a native full-screen app takes the app out of full screen
+    /// first; the actions wait here until its window is back in the layout (MAKI-71).
+    fullscreen_exit: Option<FullscreenExit>,
     focus_tracker: FocusSyncTracker,
     last_config_poll: Instant,
     last_vanished_check: Instant,
@@ -135,6 +141,8 @@ impl DaemonState {
             dry_run,
             last_focused_wid: None,
             native_fullscreen_focused: false,
+            fullscreen_spots: HashMap::new(),
+            fullscreen_exit: None,
             focus_tracker: FocusSyncTracker::default(),
             last_config_poll: Instant::now(),
             last_vanished_check: Instant::now(),
@@ -392,6 +400,11 @@ impl DaemonState {
             is_dialog
         );
         self.wm.adopt_window(mac_win, is_dialog, is_at_startup);
+        if let Some(spot) = self.fullscreen_spots.remove(&id) {
+            tracing::debug!("window {id} is back from native fullscreen: returning it to {spot:?}");
+            self.wm
+                .return_to_spot(id, &spot, &self.config, Instant::now());
+        }
     }
 
     /// Commits pending configures, advances animations, refreshes layout, and pushes placements
@@ -984,7 +997,14 @@ impl DaemonState {
             return;
         };
         let id = wid as u64;
+        if self.fullscreen_exit.as_ref().is_some_and(|e| e.id == id) {
+            self.poll_fullscreen_exit();
+            return;
+        }
         if element.is_native_fullscreen() {
+            if let Some(spot) = self.wm.layout_spot(id) {
+                self.fullscreen_spots.insert(id, spot);
+            }
             self.drop_window(id, "entered native fullscreen");
             self.refresh_native_fullscreen_focus();
             if self.native_fullscreen_focused {
@@ -1282,6 +1302,96 @@ impl DaemonState {
     }
 
     fn dispatch_action(&mut self, action: Action) {
+        if crate::wm::leaves_native_fullscreen(&action) && self.exit_native_fullscreen_for(&action)
+        {
+            return;
+        }
+        self.run_action(action);
+    }
+
+    /// Focus actions pressed in a native full-screen app (MAKI-71): takes the app out of full
+    /// screen and keeps `action` for when its window is back in the layout, at its old place,
+    /// so the action starts from there. Returns `false` when there's nothing to leave.
+    fn exit_native_fullscreen_for(&mut self, action: &Action) -> bool {
+        if let Some(exit) = &mut self.fullscreen_exit {
+            exit.actions.push(action.clone());
+            return true;
+        }
+        if !self.native_fullscreen_focused {
+            return false;
+        }
+        let Some(app) = AxElement::system_wide().element("AXFocusedApplication") else {
+            return false;
+        };
+        let (Some(pid), Some(win)) = (app.pid(), app.focused_window()) else {
+            return false;
+        };
+        let Some(wid) = win.window_id() else {
+            return false;
+        };
+        if !win.is_native_fullscreen() {
+            return false;
+        }
+        let err = win.set_bool("AXFullScreen", false);
+        if err != kAXErrorSuccess {
+            tracing::debug!("couldn't take window {wid} out of native fullscreen (AX error {err})");
+            return false;
+        }
+        tracing::debug!("taking window {wid} out of native fullscreen before {action:?}");
+        self.fullscreen_exit = Some(FullscreenExit {
+            id: wid as u64,
+            pid,
+            element: win,
+            actions: vec![action.clone()],
+            started: Instant::now(),
+            last_poll: Instant::now(),
+        });
+        true
+    }
+
+    /// Once the window taken out of native full screen is back in the layout (or after
+    /// [`FULLSCREEN_EXIT_TIMEOUT`]), focuses it and runs the actions that were waiting.
+    fn poll_fullscreen_exit(&mut self) {
+        let Some(exit) = &mut self.fullscreen_exit else {
+            return;
+        };
+        exit.last_poll = Instant::now();
+        let (id, pid, element) = (exit.id, exit.pid, exit.element.clone());
+        let timed_out = exit.started.elapsed() >= FULLSCREEN_EXIT_TIMEOUT;
+        if !self.wm.layout.has_window(&id) && !element.is_native_fullscreen() {
+            // While the app animates out of full screen its window can't be moved yet, and
+            // `inspect_window` turns it down; the next poll tries again.
+            let (app_id, app_name) = windows::app_info_for_pid(pid);
+            if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, element) {
+                if !w.is_minimized && !w.is_native_fullscreen {
+                    self.add_discovered_window(w, false);
+                }
+            }
+        }
+        let back = self.wm.layout.has_window(&id);
+        if !back && !timed_out {
+            return;
+        }
+        let Some(exit) = self.fullscreen_exit.take() else {
+            return;
+        };
+        if back {
+            tracing::debug!(
+                "window {id} left native fullscreen after {} ms",
+                exit.started.elapsed().as_millis()
+            );
+            self.wm.layout.activate_window(&id);
+            self.wm.set_focus_outside_layout(false);
+            self.set_native_fullscreen_focused(false);
+        } else {
+            tracing::debug!("window {id} didn't come back from native fullscreen in time");
+        }
+        for action in exit.actions {
+            self.run_action(action);
+        }
+    }
+
+    fn run_action(&mut self, action: Action) {
         tracing::debug!("action: {action:?}");
         // Refresh the layout clock *before* dispatching so animations created by this action
         // (such as workspace switches) stamp `start_time = now` instead of a stale cached time.
@@ -1605,6 +1715,14 @@ impl DaemonState {
                 self.check_other_spaces(false);
             }
             self.commit_and_sync(false);
+        }
+
+        if self
+            .fullscreen_exit
+            .as_ref()
+            .is_some_and(|e| e.last_poll.elapsed() >= FULLSCREEN_EXIT_POLL)
+        {
+            self.poll_fullscreen_exit();
         }
 
         if self.space_rescan_at.is_some_and(|at| Instant::now() >= at) {
@@ -2229,6 +2347,24 @@ fn warn_if_slow(started: Instant, what: impl FnOnce() -> String) {
         );
     }
 }
+
+/// A window taken out of native full screen by a focus action (MAKI-71): its actions wait for it.
+struct FullscreenExit {
+    id: u64,
+    pid: pid_t,
+    element: AxElement,
+    actions: Vec<Action>,
+    started: Instant,
+    last_poll: Instant,
+}
+
+/// How often to check whether a window taken out of native full screen is back, between the
+/// move notifications it sends.
+const FULLSCREEN_EXIT_POLL: Duration = Duration::from_millis(50);
+
+/// How long to wait for a window to come back from native full screen (macOS animates it for
+/// about a second) before running the waiting actions anyway.
+const FULLSCREEN_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// After a Space change, how long to wait for more before looking for new windows: swiping
 /// across desktops sends one notification per desktop, and each scan asks every app.
