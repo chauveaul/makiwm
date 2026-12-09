@@ -342,7 +342,12 @@ pub fn run_doctor(config_path: Option<PathBuf>, socket: Option<PathBuf>) -> Resu
     let cfg_path = resolve_config_path(config_path);
     match cfg_path.load().config {
         Ok(cfg) => {
-            let warnings = crate::compat::config_warnings(&cfg);
+            let caps =
+                crate::platform::dock_plugin::DockPlugin::probe_capabilities(cfg.macos.dock_plugin);
+            let warnings = crate::compat::config_warnings_with_plugin(
+                &cfg,
+                crate::compat::PluginFeatures::from_capabilities(caps),
+            );
             println!(
                 "  Status:      valid ({} binds, mod={:?}, menubar={}, restore-layout={}, restart-on-crash={})",
                 cfg.binds.0.len(),

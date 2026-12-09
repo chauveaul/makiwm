@@ -561,6 +561,8 @@ impl DaemonState {
                     priority,
                     is_animating,
                     off_screen,
+                    opacity: win.effective_opacity(),
+                    shadow: win.effective_shadow(),
                     visible_rect: Some(visible_rect),
                 },
             ));
@@ -1377,13 +1379,22 @@ impl DaemonState {
         }
     }
 
+    fn plugin_features(&self) -> crate::compat::PluginFeatures {
+        crate::compat::PluginFeatures {
+            opacity: self.dock_plugin.can_set_opacity(),
+            shadow: self.dock_plugin.can_set_shadow(),
+        }
+    }
+
     fn toggle_window_rule_opacity(&mut self, id: u64) {
         if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
             win.toggle_opacity_rule();
-            tracing::debug!(
-                "toggle-window-rule-opacity toggled for window {id}, but macOS gives makiwm no \
-                 way to change another app's window opacity"
-            );
+            if !self.dock_plugin.can_set_opacity() {
+                tracing::debug!(
+                    "toggle-window-rule-opacity toggled for window {id}, \
+                     but window opacity needs makiwm's Dock plug-in (`sudo makiwm plugin load`)"
+                );
+            }
         }
     }
 
@@ -1402,15 +1413,19 @@ impl DaemonState {
 
     fn apply_reloaded_config(&mut self, cfg: Config) {
         tracing::info!("reloading configuration");
-        log_config_warnings(&cfg);
-        if let Some(ref mut overlays) = self.overlays {
-            overlays.apply_config(&cfg);
-            overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg);
-        }
         *self.bind_matcher.borrow_mut() = BindMatcher::for_config(&cfg);
         let plugin_enabled = cfg.macos.dock_plugin && !self.dry_run;
+        if !plugin_enabled {
+            self.mover.restore_all_visuals();
+        }
         self.dock_plugin.set_enabled(plugin_enabled);
         self.dock_reloader.set_enabled(plugin_enabled);
+        let features = self.plugin_features();
+        log_config_warnings(&cfg, features);
+        if let Some(ref mut overlays) = self.overlays {
+            overlays.apply_config(&cfg);
+            overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg, features);
+        }
         self.wm.apply_config(&cfg, self.direct_moves_active);
         if let Some(ref g) = self.gestures {
             g.set_natural_scroll(cfg.input.touchpad.natural_scroll);
@@ -2003,7 +2018,6 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
 
     let cfg_path = resolve_config_path(config_path);
     let (config, watcher) = ConfigWatcher::load(cfg_path, false)?;
-    log_config_warnings(&config);
     println!(
         "  Mod key:                 {:?}",
         config.input.mod_key.unwrap_or(ModKey::Alt)
@@ -2015,6 +2029,11 @@ pub fn run_dry_run(config_path: Option<PathBuf>) -> Result<()> {
     );
 
     let state = DaemonState::new(config, watcher, ipc::default_socket_path(), true, mtm);
+    let dry_caps = DockPlugin::probe_capabilities(state.config.macos.dock_plugin);
+    log_config_warnings(
+        &state.config,
+        crate::compat::PluginFeatures::from_capabilities(dry_caps),
+    );
 
     println!("\nDisplays ({}):", state.displays.len());
     for disp in state.displays.values() {
@@ -2088,7 +2107,6 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
 
     let cfg_path = resolve_config_path(config_path);
     let (config, config_watcher) = ConfigWatcher::load(cfg_path, true)?;
-    log_config_warnings(&config);
     let fps = config.macos.animation_fps.max(1) as f64;
     let socket_path = socket_override.unwrap_or_else(ipc::default_socket_path);
 
@@ -2099,6 +2117,10 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         false,
         mtm,
     )));
+    {
+        let st = state.borrow();
+        log_config_warnings(&st.config, st.plugin_features());
+    }
 
     // 1. Install CFRunLoop wake source for low-latency IPC & multitouch gesture dispatch.
     let state_ipc = Rc::clone(&state);
@@ -2179,8 +2201,8 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
 
 /// Logs each bind or config section makiwm will ignore, so a config brought over from niri
 /// doesn't fail silently.
-fn log_config_warnings(config: &Config) {
-    for warning in crate::compat::config_warnings(config) {
+fn log_config_warnings(config: &Config, plugin: crate::compat::PluginFeatures) {
+    for warning in crate::compat::config_warnings_with_plugin(config, plugin) {
         tracing::warn!("config: {warning}");
     }
 }

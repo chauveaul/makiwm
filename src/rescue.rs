@@ -233,6 +233,9 @@ pub fn restore_windows(mtm: MainThreadMarker) -> usize {
         if plugin.can_set_opacity() {
             plugin.set_opacity(w.wid, 1.0);
         }
+        if plugin.can_set_shadow() {
+            plugin.set_shadow(w.wid, true);
+        }
         let Some(target) = rescue_target(w.frame, &screens, safe, moved) else {
             continue;
         };

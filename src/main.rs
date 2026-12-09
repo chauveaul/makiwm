@@ -55,7 +55,13 @@ fn main() -> Result<()> {
             let res = path.load();
             match res.config {
                 Ok(config) => {
-                    let warnings = compat::config_warnings(&config);
+                    let caps = platform::dock_plugin::DockPlugin::probe_capabilities(
+                        config.macos.dock_plugin,
+                    );
+                    let warnings = compat::config_warnings_with_plugin(
+                        &config,
+                        compat::PluginFeatures::from_capabilities(caps),
+                    );
                     if warnings.is_empty() {
                         println!("makiwm: config is valid.");
                     } else {

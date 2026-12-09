@@ -35,11 +35,13 @@
 #define CAP_MOVE (1u << 0)
 #define CAP_MOVE_TO_SPACE (1u << 1)
 #define CAP_OPACITY (1u << 2)
+#define CAP_SHADOW (1u << 3)
 
 #define OP_HANDSHAKE 0x01
 #define OP_MOVE_WINDOW 0x10
 #define OP_MOVE_WINDOW_TO_SPACE 0x11
 #define OP_SET_OPACITY 0x12
+#define OP_SET_SHADOW 0x13
 
 // RESP_* names (not R_*) avoid clashing with the POSIX R_OK macro from <unistd.h>.
 #define RESP_HANDSHAKE 0x81
@@ -70,6 +72,8 @@ extern int SLSMoveWindow(int cid, uint32_t wid, mk_point *point);
 extern int SLSMoveWindowWithGroup(int cid, uint32_t wid, mk_point *point);
 extern void SLSMoveWindowsToManagedSpace(int cid, CFArrayRef window_list, uint64_t sid);
 extern int SLSSetWindowAlpha(int cid, uint32_t wid, float alpha);
+extern int SLSSetWindowTags(int cid, uint32_t wid, const uint64_t *tags, int maxTagSize);
+extern int SLSClearWindowTags(int cid, uint32_t wid, const uint64_t *tags, int maxTagSize);
 extern int SLSGetWindowTransform(int cid, uint32_t wid, mk_affine *out);
 extern int SLSSetWindowTransform(int cid, uint32_t wid, mk_affine transform);
 
@@ -124,6 +128,20 @@ static int set_opacity(uint32_t wid, float opacity) {
     }
     return SLSSetWindowAlpha(SLSMainConnectionID(), wid, opacity) == 0;
 }
+
+// Turns another app's native WindowServer drop shadow on or off via the Dock's connection.
+// Bit 35 (1 << 3 in the upper 32-bit word of the 64-bit tag mask) disables the window shadow;
+// clearing it restores the default shadow.
+static int set_shadow(uint32_t wid, int shadow) {
+    if (wid == 0) {
+        return 0;
+    }
+    uint64_t tag = 1ULL << 35;
+    int cid = SLSMainConnectionID();
+    int err = shadow ? SLSClearWindowTags(cid, wid, &tag, 64)
+                     : SLSSetWindowTags(cid, wid, &tag, 64);
+    return err == 0;
+}
 #else
 // Self-test build: record the calls instead of calling SkyLight.
 #include <stdio.h>
@@ -141,6 +159,12 @@ static int move_window_to_space(uint32_t wid, uint64_t space_id) {
 
 static int set_opacity(uint32_t wid, float opacity) {
     printf("STUB opacity wid=%u alpha=%.3f\n", wid, opacity);
+    fflush(stdout);
+    return 1;
+}
+
+static int set_shadow(uint32_t wid, int shadow) {
+    printf("STUB shadow wid=%u shadow=%d\n", wid, shadow);
     fflush(stdout);
     return 1;
 }
@@ -213,7 +237,7 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
         case OP_HANDSHAKE:
             resp[0] = RESP_HANDSHAKE;
             wr_u16(resp + 1, PROTOCOL_VERSION);
-            wr_u32(resp + 3, CAP_MOVE | CAP_MOVE_TO_SPACE | CAP_OPACITY);
+            wr_u32(resp + 3, CAP_MOVE | CAP_MOVE_TO_SPACE | CAP_OPACITY | CAP_SHADOW);
             return write_frame(fd, resp, 7);
         case OP_MOVE_WINDOW:
             // opcode + u32 wid + i32 x + i32 y = 13 bytes
@@ -275,8 +299,26 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
                 }
                 return write_frame(fd, resp, 1);
             }
+        case OP_SET_SHADOW:
+            // opcode + u32 wid + u8 shadow = 6 bytes
+            if (len != 6 || body[5] > 1) {
+                resp[0] = RESP_ERROR;
+                resp[1] = ERR_BAD_REQUEST;
+                return write_frame(fd, resp, 2);
+            }
+            {
+                uint32_t wid = rd_u32(body + 1);
+                int shadow = body[5] != 0;
+                resp[0] = RESP_OK;
+                if (!set_shadow(wid, shadow)) {
+                    resp[0] = RESP_ERROR;
+                    resp[1] = ERR_FAILED;
+                    return write_frame(fd, resp, 2);
+                }
+                return write_frame(fd, resp, 1);
+            }
         default:
-            // Shadow and order are later subtasks.
+            // Order is a later subtask.
             resp[0] = RESP_ERROR;
             resp[1] = ERR_UNSUPPORTED;
             return write_frame(fd, resp, 2);

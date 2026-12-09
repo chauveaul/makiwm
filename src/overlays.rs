@@ -401,9 +401,10 @@ impl Overlays {
         displays: &HashMap<String, Display>,
         old_cfg: &Config,
         new_cfg: &Config,
+        plugin: crate::compat::PluginFeatures,
     ) {
-        let ignored = crate::compat::config_warnings(new_cfg).len();
-        let ignored_before = crate::compat::config_warnings(old_cfg).len();
+        let ignored = crate::compat::config_warnings_with_plugin(new_cfg, plugin).len();
+        let ignored_before = crate::compat::config_warnings_with_plugin(old_cfg, plugin).len();
         if ignored > ignored_before {
             let title = format!(
                 "Config reloaded; {ignored} setting(s) don't work on macOS and are ignored"

@@ -153,6 +153,10 @@ pub struct MoveOptions {
     pub is_animating: bool,
     /// True when the physical target rect is parked off-screen/hidden.
     pub off_screen: bool,
+    /// Effective opacity when visible (`0.0..=1.0`, from `window-rule { opacity ... }`).
+    pub opacity: f32,
+    /// Effective drop-shadow state when visible (`false` for `window-rule { shadow { off; }; }`).
+    pub shadow: bool,
     /// Display visible frame (below menu bar / above Dock), used as a safe on-screen origin when
     /// resizing a window via Accessibility before placing it at a partially off-screen scroll X.
     pub visible_rect: Option<CGRect>,
@@ -164,6 +168,8 @@ pub struct MoveRequest {
     pub element: AxElement,
     pub target: CGRect,
     pub visible_rect: Option<CGRect>,
+    pub opacity: f32,
+    pub shadow: bool,
     pub frame_changed: bool,
     pub size_changed: bool,
     pub off_screen_changed: bool,
@@ -354,6 +360,8 @@ impl Drop for AppWorker {
 #[derive(Debug, Clone, Copy)]
 struct SubmittedState {
     rect: CGRect,
+    opacity: f32,
+    shadow: bool,
     is_animating: bool,
     off_screen: bool,
     /// True when a size change was skipped because the window was off-screen; forces
@@ -397,14 +405,21 @@ impl WindowMover {
         self.last_submitted.clear();
     }
 
-    /// Restores opacity (1.0) on every window tracked by the mover (called on clean daemon exit
-    /// so no window is ever left invisible).
+    /// Restores opacity (1.0) and shadows (on) on every window tracked by the mover (called on
+    /// clean daemon exit so no window is ever left invisible, translucent, or shadowless).
     pub fn restore_all_visuals(&self) {
-        if !self.direct.can_set_opacity() {
+        let restore_opacity = self.direct.can_set_opacity();
+        let restore_shadow = self.direct.can_set_shadow();
+        if !restore_opacity && !restore_shadow {
             return;
         }
         for &wid in self.last_submitted.keys() {
-            self.direct.set_opacity(wid, 1.0);
+            if restore_opacity {
+                self.direct.set_opacity(wid, 1.0);
+            }
+            if restore_shadow {
+                self.direct.set_shadow(wid, true);
+            }
         }
     }
 
@@ -459,16 +474,25 @@ impl WindowMover {
         target: CGRect,
         options: MoveOptions,
     ) {
+        let opacity = options.opacity.clamp(0.0, 1.0);
+        let shadow = options.shadow;
         let (frame_changed, size_changed, off_screen_changed, newly_visible, pending_resize) =
             match self.last_submitted.get_mut(&wid) {
                 Some(prev) => {
                     let frame_changed = !rects_close(prev.rect, target);
                     let off_screen_changed = prev.off_screen != options.off_screen;
                     let newly_visible = prev.off_screen && !options.off_screen;
+                    let opacity_changed = (prev.opacity - opacity).abs() > 0.001;
+                    let shadow_changed = prev.shadow != shadow;
                     let size_diff = (prev.rect.size.width - target.size.width).abs() > 0.5
                         || (prev.rect.size.height - target.size.height).abs() > 0.5;
                     let size_changed = size_diff || (!options.off_screen && prev.pending_resize);
-                    if !frame_changed && !off_screen_changed && !size_changed {
+                    if !frame_changed
+                        && !off_screen_changed
+                        && !size_changed
+                        && !opacity_changed
+                        && !shadow_changed
+                    {
                         let settled_now = prev.is_animating && !options.is_animating;
                         prev.is_animating = options.is_animating;
                         if settled_now {
@@ -506,6 +530,8 @@ impl WindowMover {
             wid,
             SubmittedState {
                 rect: target,
+                opacity,
+                shadow,
                 is_animating: options.is_animating,
                 off_screen: options.off_screen,
                 pending_resize,
@@ -517,6 +543,8 @@ impl WindowMover {
             element,
             target,
             visible_rect: options.visible_rect,
+            opacity,
+            shadow,
             frame_changed,
             size_changed,
             off_screen_changed,
@@ -544,6 +572,8 @@ impl WindowMover {
                 wid,
                 SubmittedState {
                     rect,
+                    opacity: 1.0,
+                    shadow: true,
                     is_animating: false,
                     off_screen: false,
                     pending_resize: false,
@@ -672,6 +702,19 @@ struct MoveOutcome {
     elapsed_ms: f64,
 }
 
+#[derive(Default)]
+struct AppliedVisuals {
+    /// Actual last WindowServer alpha applied per window (0.0 when parked off-screen, or the
+    /// window's effective rule opacity when visible).
+    opacity: HashMap<CGWindowID, f32>,
+    /// Actual last drop-shadow state applied per window (macOS default is `true`).
+    shadow: HashMap<CGWindowID, bool>,
+    /// Actual last AX size applied per window. Off-screen windows skip AX resizes while parked
+    /// in the corner, so when they become visible we always resize them if their applied size
+    /// doesn't match `target.size`.
+    size: HashMap<CGWindowID, CGSize>,
+}
+
 fn worker_loop(
     pid: pid_t,
     state: Arc<(Mutex<WorkerState>, Condvar)>,
@@ -684,13 +727,7 @@ fn worker_loop(
     let mut ema_ax_ms: f64 = 0.0;
     let mut last_ax_ms: f64 = 0.0;
     let mut last_ax_at: Option<Instant> = None;
-    // Tracks the actual last hidden-alpha state applied on the Dock plug-in per window so a
-    // visible window can never remain stuck at alpha 0.0 even across coalesced moves or retries.
-    let mut applied_hidden: HashMap<CGWindowID, bool> = HashMap::new();
-    // Tracks the actual last size applied via Accessibility per window. Off-screen windows skip
-    // AX resizes while parked in the corner, so when they become visible we always resize them
-    // if their applied size doesn't match `target.size`.
-    let mut applied_size: HashMap<CGWindowID, CGSize> = HashMap::new();
+    let mut applied = AppliedVisuals::default();
 
     loop {
         let job = {
@@ -731,15 +768,8 @@ fn worker_loop(
                 if let Ok(mut map) = last_applied.lock() {
                     map.insert(req.wid, (req.target, Instant::now()));
                 }
-                let outcome = apply_move(
-                    pid,
-                    &app_el,
-                    direct.as_ref(),
-                    &req,
-                    ema_ax_ms,
-                    &mut applied_hidden,
-                    &mut applied_size,
-                );
+                let outcome =
+                    apply_move(pid, &app_el, direct.as_ref(), &req, ema_ax_ms, &mut applied);
                 if outcome.used_ax {
                     last_ax_ms = outcome.elapsed_ms;
                     ema_ax_ms = if ema_ax_ms == 0.0 {
@@ -794,8 +824,7 @@ fn apply_move(
     direct: &dyn DirectMoves,
     req: &MoveRequest,
     ema_ax_ms: f64,
-    applied_hidden: &mut HashMap<CGWindowID, bool>,
-    applied_size: &mut HashMap<CGWindowID, CGSize>,
+    applied: &mut AppliedVisuals,
 ) -> MoveOutcome {
     let t0 = Instant::now();
     let target = req.target;
@@ -803,15 +832,26 @@ fn apply_move(
         width: target.size.width.round().max(1.0),
         height: target.size.height.round().max(1.0),
     };
-    let need_alpha =
-        req.off_screen_changed || applied_hidden.get(&req.wid).copied() != Some(req.off_screen);
+    let desired_alpha = if req.off_screen {
+        0.0
+    } else {
+        req.opacity.clamp(0.0, 1.0)
+    };
+    let need_alpha = req.off_screen_changed
+        || applied
+            .opacity
+            .get(&req.wid)
+            .is_none_or(|&prev| (prev - desired_alpha).abs() > 0.001);
+    let need_shadow =
+        !req.off_screen && applied.shadow.get(&req.wid).copied().unwrap_or(true) != req.shadow;
     let need_size = !req.off_screen
         && (req.size_changed
-            || applied_size
+            || applied
+                .size
                 .get(&req.wid)
                 .is_none_or(|&prev| !sizes_close(prev, target_size)));
 
-    if !req.frame_changed && !need_alpha && !need_size {
+    if !req.frame_changed && !need_alpha && !need_shadow && !need_size {
         return MoveOutcome {
             used_ax: false,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -822,7 +862,7 @@ fn apply_move(
     // bottom-right corner — zero flash, zero Slack edge sliver, zero AppKit snap-back.
     if req.off_screen {
         if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 0.0) {
-            applied_hidden.insert(req.wid, true);
+            applied.opacity.insert(req.wid, 0.0);
         }
         if req.frame_changed
             && direct.move_window(
@@ -844,8 +884,7 @@ fn apply_move(
         }
     }
 
-    // Visible position-only move: skip Accessibility completely, then restore alpha = 1.0 if
-    // the window was previously hidden (or alpha wasn't confirmed yet).
+    // Visible position/opacity/shadow-only move: skip Accessibility completely.
     if !need_size && direct.is_active() {
         let mut ok = true;
         if req.frame_changed {
@@ -856,8 +895,12 @@ fn apply_move(
             );
         }
         if ok {
-            if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 1.0) {
-                applied_hidden.insert(req.wid, false);
+            if need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, desired_alpha)
+            {
+                applied.opacity.insert(req.wid, desired_alpha);
+            }
+            if need_shadow && direct.can_set_shadow() && direct.set_shadow(req.wid, req.shadow) {
+                applied.shadow.insert(req.wid, req.shadow);
             }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             tracing::debug!(
@@ -928,12 +971,18 @@ fn apply_move(
     }
 
     if need_size && size_ok {
-        applied_size.insert(req.wid, target_size);
+        applied.size.insert(req.wid, target_size);
     }
 
-    if !req.off_screen && need_alpha && direct.can_set_opacity() && direct.set_opacity(req.wid, 1.0)
+    if !req.off_screen
+        && need_alpha
+        && direct.can_set_opacity()
+        && direct.set_opacity(req.wid, desired_alpha)
     {
-        applied_hidden.insert(req.wid, false);
+        applied.opacity.insert(req.wid, desired_alpha);
+    }
+    if need_shadow && direct.can_set_shadow() && direct.set_shadow(req.wid, req.shadow) {
+        applied.shadow.insert(req.wid, req.shadow);
     }
 
     let mut eui_ms = eui_disable_ms;
@@ -1015,11 +1064,12 @@ mod tests {
         assert!(off);
     }
 
-    /// Records direct moves and opacity changes; succeeds only while `active`.
+    /// Records direct moves, opacity, and shadow changes; succeeds only while `active`.
     struct FakeDirect {
         active: bool,
         moves: Mutex<Vec<(CGWindowID, i32, i32)>>,
         opacities: Mutex<Vec<(CGWindowID, f32)>>,
+        shadows: Mutex<Vec<(CGWindowID, bool)>>,
     }
 
     impl FakeDirect {
@@ -1028,6 +1078,7 @@ mod tests {
                 active,
                 moves: Mutex::new(Vec::new()),
                 opacities: Mutex::new(Vec::new()),
+                shadows: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1054,31 +1105,34 @@ mod tests {
             }
             self.active
         }
+
+        fn can_set_shadow(&self) -> bool {
+            self.active
+        }
+
+        fn set_shadow(&self, wid: CGWindowID, shadow: bool) -> bool {
+            if self.active {
+                self.shadows.lock().unwrap().push((wid, shadow));
+            }
+            self.active
+        }
     }
 
     #[test]
     fn position_only_moves_use_direct_moves_and_skip_accessibility() {
         let direct = FakeDirect::new(true);
-        let mut applied_hidden = HashMap::new();
-        let mut applied_size = HashMap::from([(
+        let mut applied = AppliedVisuals::default();
+        applied.size.insert(
             7,
             CGSize {
                 width: 800.0,
                 height: 600.0,
             },
-        )]);
+        );
         let mut req = dummy_req(7, MovePriority::Visible, false, false, 1);
         req.target = CGRect::new(-1767.4, 54.6, 800.0, 600.0);
         let app = AxElement::system_wide();
-        let outcome = apply_move(
-            1,
-            &app,
-            &direct,
-            &req,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        let outcome = apply_move(1, &app, &direct, &req, 0.0, &mut applied);
         assert!(!outcome.used_ax);
         assert_eq!(*direct.moves.lock().unwrap(), vec![(7, -1767, 55)]);
     }
@@ -1086,24 +1140,15 @@ mod tests {
     #[test]
     fn off_screen_moves_use_direct_moves_even_when_size_changed() {
         let direct = FakeDirect::new(true);
-        let mut applied_hidden = HashMap::new();
-        let mut applied_size = HashMap::new();
+        let mut applied = AppliedVisuals::default();
         let mut req = dummy_req(9, MovePriority::Hidden, false, false, 1);
         req.size_changed = true;
         req.off_screen = true;
         req.target = CGRect::new(16.0, -1299.0, 1768.0, 1099.0);
         let app = AxElement::system_wide();
-        let outcome = apply_move(
-            1,
-            &app,
-            &direct,
-            &req,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        let outcome = apply_move(1, &app, &direct, &req, 0.0, &mut applied);
         assert!(!outcome.used_ax);
-        assert!(!applied_size.contains_key(&9));
+        assert!(!applied.size.contains_key(&9));
         assert_eq!(*direct.moves.lock().unwrap(), vec![(9, 16, -1299)]);
         assert_eq!(*direct.opacities.lock().unwrap(), vec![(9, 0.0)]);
     }
@@ -1111,8 +1156,7 @@ mod tests {
     #[test]
     fn window_discovered_off_screen_still_resizes_when_it_becomes_visible() {
         let direct = FakeDirect::new(true);
-        let mut applied_hidden = HashMap::new();
-        let mut applied_size = HashMap::new();
+        let mut applied = AppliedVisuals::default();
         let app = AxElement::system_wide();
 
         // First move: parked off-screen with desired size 876x1099 -> direct move only, no AX resize.
@@ -1121,34 +1165,18 @@ mod tests {
         hide.off_screen = true;
         hide.off_screen_changed = true;
         hide.target = CGRect::new(1799.0, 1168.0, 876.0, 1099.0);
-        let out_hide = apply_move(
-            1,
-            &app,
-            &direct,
-            &hide,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        let out_hide = apply_move(1, &app, &direct, &hide, 0.0, &mut applied);
         assert!(!out_hide.used_ax);
-        assert!(!applied_size.contains_key(&12));
+        assert!(!applied.size.contains_key(&12));
 
         // Later scroll brings window 12 on-screen with the same target size (even if `size_changed`
-        // were false): `applied_size` never recorded 876x1099, so it MUST run the AX resize path.
+        // were false): `applied.size` never recorded 876x1099, so it MUST run the AX resize path.
         let mut show = dummy_req(12, MovePriority::Visible, true, true, 2);
         show.size_changed = false;
         show.off_screen = false;
         show.off_screen_changed = true;
         show.target = CGRect::new(16.0, 54.0, 876.0, 1099.0);
-        let out_show = apply_move(
-            1,
-            &app,
-            &direct,
-            &show,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        let out_show = apply_move(1, &app, &direct, &show, 0.0, &mut applied);
         assert!(out_show.used_ax);
         assert_eq!(
             *direct.opacities.lock().unwrap(),
@@ -1187,14 +1215,14 @@ mod tests {
     #[test]
     fn visibility_transition_always_restores_opacity_even_if_flag_was_coalesced() {
         let direct = FakeDirect::new(true);
-        let mut applied_hidden = HashMap::new();
-        let mut applied_size = HashMap::from([(
+        let mut applied = AppliedVisuals::default();
+        applied.size.insert(
             5,
             CGSize {
                 width: 800.0,
                 height: 600.0,
             },
-        )]);
+        );
         let app = AxElement::system_wide();
 
         // Hide window 5.
@@ -1202,15 +1230,7 @@ mod tests {
         hide.off_screen = true;
         hide.off_screen_changed = true;
         hide.target = CGRect::new(1799.0, 1168.0, 800.0, 600.0);
-        apply_move(
-            1,
-            &app,
-            &direct,
-            &hide,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        apply_move(1, &app, &direct, &hide, 0.0, &mut applied);
 
         // Next applied move is visible with `off_screen_changed = false` (as if frame 1 was
         // overwritten by frame 2 during a 120 fps scroll): opacity 1.0 MUST still be restored.
@@ -1218,32 +1238,71 @@ mod tests {
         show.off_screen = false;
         show.off_screen_changed = false;
         show.target = CGRect::new(16.0, 54.0, 800.0, 600.0);
-        apply_move(
-            1,
-            &app,
-            &direct,
-            &show,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        apply_move(1, &app, &direct, &show, 0.0, &mut applied);
 
         // Steady visible frame sends no redundant opacity call.
         let mut steady = dummy_req(5, MovePriority::Visible, true, false, 3);
         steady.off_screen = false;
         steady.off_screen_changed = false;
         steady.target = CGRect::new(20.0, 54.0, 800.0, 600.0);
-        apply_move(
-            1,
-            &app,
-            &direct,
-            &steady,
-            0.0,
-            &mut applied_hidden,
-            &mut applied_size,
-        );
+        apply_move(1, &app, &direct, &steady, 0.0, &mut applied);
 
         assert_eq!(*direct.opacities.lock().unwrap(), vec![(5, 0.0), (5, 1.0)]);
+    }
+
+    #[test]
+    fn window_rule_opacity_and_shadow_apply_and_survive_off_screen_parking() {
+        let direct = FakeDirect::new(true);
+        let mut applied = AppliedVisuals::default();
+        applied.size.insert(
+            21,
+            CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        let app = AxElement::system_wide();
+
+        // Apply opacity 0.85 and shadow off on a visible window without moving it.
+        let mut styled = dummy_req(21, MovePriority::FocusedVisible, false, false, 1);
+        styled.frame_changed = false;
+        styled.opacity = 0.85;
+        styled.shadow = false;
+        let out = apply_move(1, &app, &direct, &styled, 0.0, &mut applied);
+        assert!(!out.used_ax);
+
+        // Park it off-screen: alpha drops to 0.0, shadow isn't touched unnecessarily.
+        let mut hide = dummy_req(21, MovePriority::Hidden, false, false, 2);
+        hide.off_screen = true;
+        hide.off_screen_changed = true;
+        hide.opacity = 0.85;
+        hide.shadow = false;
+        hide.target = CGRect::new(1799.0, 1168.0, 800.0, 600.0);
+        apply_move(1, &app, &direct, &hide, 0.0, &mut applied);
+
+        // Bring it back on-screen: restores rule opacity 0.85 (not 1.0!).
+        let mut show = dummy_req(21, MovePriority::FocusedVisible, false, true, 3);
+        show.off_screen = false;
+        show.off_screen_changed = true;
+        show.opacity = 0.85;
+        show.shadow = false;
+        apply_move(1, &app, &direct, &show, 0.0, &mut applied);
+
+        // Toggle opacity rule off (1.0) and re-enable shadow (true) without moving.
+        let mut toggled = dummy_req(21, MovePriority::FocusedVisible, false, false, 4);
+        toggled.frame_changed = false;
+        toggled.opacity = 1.0;
+        toggled.shadow = true;
+        apply_move(1, &app, &direct, &toggled, 0.0, &mut applied);
+
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(21, 0.85), (21, 0.0), (21, 0.85), (21, 1.0)]
+        );
+        assert_eq!(
+            *direct.shadows.lock().unwrap(),
+            vec![(21, false), (21, true)]
+        );
     }
 
     #[test]
@@ -1360,6 +1419,8 @@ mod tests {
             element: AxElement::system_wide(),
             target: CGRect::new(0.0, 0.0, 800.0, 600.0),
             visible_rect: None,
+            opacity: 1.0,
+            shadow: true,
             frame_changed: true,
             size_changed: false,
             off_screen_changed: false,
@@ -1462,6 +1523,8 @@ mod tests {
                 priority: MovePriority::FocusedVisible,
                 is_animating: false,
                 off_screen: false,
+                opacity: 1.0,
+                shadow: true,
                 visible_rect: None,
             },
         );

@@ -56,6 +56,16 @@ pub trait DirectMoves: Send + Sync {
     fn set_opacity(&self, _wid: CGWindowID, _opacity: f32) -> bool {
         false
     }
+
+    /// Whether the loaded plug-in can toggle window shadows (`SLSSetWindowTags`/`SLSClearWindowTags`).
+    fn can_set_shadow(&self) -> bool {
+        false
+    }
+
+    /// Turns window `wid`'s drop shadow on or off. Returns `false` if unavailable or rejected.
+    fn set_shadow(&self, _wid: CGWindowID, _shadow: bool) -> bool {
+        false
+    }
 }
 
 /// No direct moves: Accessibility only.
@@ -131,6 +141,7 @@ pub struct DockPlugin {
     active: AtomicBool,
     can_move_to_space: AtomicBool,
     can_set_opacity: AtomicBool,
+    can_set_shadow: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -151,6 +162,7 @@ impl DockPlugin {
             active: AtomicBool::new(false),
             can_move_to_space: AtomicBool::new(false),
             can_set_opacity: AtomicBool::new(false),
+            can_set_shadow: AtomicBool::new(false),
             state: Mutex::new(State {
                 conn: None,
                 info: None,
@@ -161,6 +173,16 @@ impl DockPlugin {
 
     pub fn socket_path(&self) -> &Path {
         &self.path
+    }
+
+    /// Performs a one-shot handshake to read the loaded plug-in's capabilities, or
+    /// `Capabilities::default()` when disabled or not loaded.
+    pub fn probe_capabilities(enabled: bool) -> Capabilities {
+        let client = Self::new(enabled);
+        client
+            .probe()
+            .map(|info| info.capabilities)
+            .unwrap_or_default()
     }
 
     /// Applies `macos { dock-plugin }`. Turning it off drops the connection at once.
@@ -287,6 +309,10 @@ impl DockPlugin {
             info.capabilities.contains(Capabilities::OPACITY),
             Ordering::Relaxed,
         );
+        self.can_set_shadow.store(
+            info.capabilities.contains(Capabilities::SHADOW),
+            Ordering::Relaxed,
+        );
         self.active.store(true, Ordering::Relaxed);
         Ok(info)
     }
@@ -312,6 +338,7 @@ impl DockPlugin {
         let was_active = self.active.swap(false, Ordering::Relaxed);
         self.can_move_to_space.store(false, Ordering::Relaxed);
         self.can_set_opacity.store(false, Ordering::Relaxed);
+        self.can_set_shadow.store(false, Ordering::Relaxed);
         if let Ok(mut state) = self.state.lock() {
             state.conn = None;
             state.info = None;
@@ -358,6 +385,20 @@ impl DirectMoves for DockPlugin {
         }
         matches!(
             self.request(&Request::SetOpacity { wid, opacity }),
+            Some(Response::Ok)
+        )
+    }
+
+    fn can_set_shadow(&self) -> bool {
+        self.is_active() && self.can_set_shadow.load(Ordering::Relaxed)
+    }
+
+    fn set_shadow(&self, wid: CGWindowID, shadow: bool) -> bool {
+        if !self.can_set_shadow() {
+            return false;
+        }
+        matches!(
+            self.request(&Request::SetShadow { wid, shadow }),
             Some(Response::Ok)
         )
     }
@@ -612,6 +653,59 @@ mod tests {
         plugin.probe().unwrap();
         assert!(!plugin.can_move_to_space());
         assert!(!plugin.move_window_to_space(121, 7));
+        plugin.set_enabled(false);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn set_opacity_and_shadow_require_capabilities_and_send_requests() {
+        let (dir, server) = fake_plugin(
+            Response::Handshake {
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: Capabilities::MOVE
+                    .union(Capabilities::OPACITY)
+                    .union(Capabilities::SHADOW),
+            },
+            |_| Response::Ok,
+        );
+        let plugin = DockPlugin::with_socket(dir.path().join("dock.sock"), true);
+        plugin.probe().unwrap();
+        assert!(plugin.can_set_opacity());
+        assert!(plugin.can_set_shadow());
+        assert!(plugin.set_opacity(42, 0.85));
+        assert!(plugin.set_shadow(42, false));
+        assert!(plugin.set_shadow(42, true));
+        plugin.set_enabled(false);
+        assert!(!plugin.can_set_opacity());
+        assert!(!plugin.can_set_shadow());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                Request::Handshake {
+                    protocol_version: PROTOCOL_VERSION
+                },
+                Request::SetOpacity {
+                    wid: 42,
+                    opacity: 0.85
+                },
+                Request::SetShadow {
+                    wid: 42,
+                    shadow: false
+                },
+                Request::SetShadow {
+                    wid: 42,
+                    shadow: true
+                },
+            ]
+        );
+
+        let (dir, server) = fake_plugin(good_handshake(), |_| Response::Ok);
+        let plugin = DockPlugin::with_socket(dir.path().join("dock.sock"), true);
+        plugin.probe().unwrap();
+        assert!(!plugin.can_set_opacity());
+        assert!(!plugin.can_set_shadow());
+        assert!(!plugin.set_opacity(42, 0.5));
+        assert!(!plugin.set_shadow(42, false));
         plugin.set_enabled(false);
         server.join().unwrap();
     }

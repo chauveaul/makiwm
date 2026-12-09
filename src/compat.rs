@@ -4,8 +4,25 @@
 //! daemon's dispatch ignores those; this module says which they are and why, so `makiwm validate`
 //! and config (re)loads can tell the user instead of the bind silently doing nothing.
 
+use makiwm_dock_ipc::Capabilities;
 use niri_config::binds::{Action, Bind, BoundAction, Key, Modifiers, Trigger};
 use niri_config::Config;
+
+/// Dock plug-in capabilities relevant to macOS feature availability warnings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginFeatures {
+    pub opacity: bool,
+    pub shadow: bool,
+}
+
+impl PluginFeatures {
+    pub const fn from_capabilities(caps: Capabilities) -> Self {
+        Self {
+            opacity: caps.contains(Capabilities::OPACITY),
+            shadow: caps.contains(Capabilities::SHADOW),
+        }
+    }
+}
 
 /// Why makiwm doesn't run an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +45,11 @@ impl Unsupported {
 /// to its catch-all arm (or can't take effect on macOS), and every action that falls through to
 /// it should be listed here.
 pub fn action_support(action: &Action) -> Option<Unsupported> {
+    action_support_with_plugin(action, PluginFeatures::default())
+}
+
+/// Like [`action_support`], taking which Dock plug-in features are currently active.
+pub fn action_support_with_plugin(action: &Action, plugin: PluginFeatures) -> Option<Unsupported> {
     use Unsupported::*;
     let reason = match action {
         Action::Screenshot(..)
@@ -65,6 +87,9 @@ pub fn action_support(action: &Action) -> Option<Unsupported> {
         | Action::TestAction => Unavailable("makiwm doesn't composite the screen itself"),
 
         Action::ToggleWindowRuleOpacity | Action::ToggleWindowRuleOpacityById(_) => {
+            if plugin.opacity {
+                return None;
+            }
             Unavailable(NO_WINDOW_OPACITY)
         }
 
@@ -73,8 +98,15 @@ pub fn action_support(action: &Action) -> Option<Unsupported> {
     Some(reason)
 }
 
-/// One warning line per bind or config section makiwm will ignore, in config order.
+/// One warning line per bind or config section makiwm will ignore when no Dock plug-in is loaded.
+#[cfg(test)]
 pub fn config_warnings(config: &Config) -> Vec<String> {
+    config_warnings_with_plugin(config, PluginFeatures::default())
+}
+
+/// Like [`config_warnings`], suppressing opacity/shadow warnings when the Dock plug-in provides
+/// those capabilities.
+pub fn config_warnings_with_plugin(config: &Config, plugin: PluginFeatures) -> Vec<String> {
     let mut warnings = Vec::new();
     if config.macos.scripting_addition {
         warnings.push(
@@ -84,15 +116,15 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
         );
     }
     for bind in &config.binds.0 {
-        bind_warnings(bind, "binds", &mut warnings);
+        bind_warnings(bind, "binds", plugin, &mut warnings);
     }
-    if config.window_rules.iter().any(|r| r.opacity.is_some()) {
+    if !plugin.opacity && config.window_rules.iter().any(|r| r.opacity.is_some()) {
         warnings.push(format!(
             "window-rule opacity: {}",
             Unsupported::Unavailable(NO_WINDOW_OPACITY).describe()
         ));
     }
-    if config.window_rules.iter().any(|r| r.shadow.off) {
+    if !plugin.shadow && config.window_rules.iter().any(|r| r.shadow.off) {
         warnings.push(format!(
             "window-rule shadow off: {}",
             Unsupported::Unavailable(NO_WINDOW_SHADOW).describe()
@@ -115,10 +147,10 @@ pub fn config_warnings(config: &Config) -> Vec<String> {
 }
 
 /// macOS only lets the Dock change another app's window opacity or shadow.
-const NO_WINDOW_OPACITY: &str = "macOS gives makiwm no way to change another app's window opacity";
-const NO_WINDOW_SHADOW: &str = "macOS gives makiwm no way to remove another app's window shadow";
+const NO_WINDOW_OPACITY: &str = "needs makiwm's Dock plug-in (`sudo makiwm plugin load`)";
+const NO_WINDOW_SHADOW: &str = "needs makiwm's Dock plug-in (`sudo makiwm plugin load`)";
 
-fn bind_warnings(bind: &Bind, section: &str, out: &mut Vec<String>) {
+fn bind_warnings(bind: &Bind, section: &str, plugin: PluginFeatures, out: &mut Vec<String>) {
     let key = format_key(&bind.key);
     if matches!(
         bind.key.trigger,
@@ -135,7 +167,7 @@ fn bind_warnings(bind: &Bind, section: &str, out: &mut Vec<String>) {
         BoundAction::Both { press, release } => &[press, release],
     };
     for action in actions {
-        if let Some(reason) = action_support(action) {
+        if let Some(reason) = action_support_with_plugin(action, plugin) {
             out.push(format!(
                 "{section} {key} {{ {}; }}: {}",
                 action_name(action),
@@ -258,7 +290,7 @@ mod tests {
         assert!(warnings[0].starts_with("binds Print { screenshot; }: not available on macOS"));
         assert_eq!(
             warnings[1],
-            "binds Mod+Shift+Slash { toggle-window-rule-opacity; }: not available on macOS: macOS gives makiwm no way to change another app's window opacity"
+            "binds Mod+Shift+Slash { toggle-window-rule-opacity; }: not available on macOS: needs makiwm's Dock plug-in (`sudo makiwm plugin load`)"
         );
         assert!(warnings[2].starts_with("binds Ctrl+Alt+F2 { change-vt; }"));
     }
@@ -279,10 +311,31 @@ mod tests {
             config_warnings(&cfg),
             vec![
                 "macos scripting-addition: removed, it has no effect: makiwm no longer uses yabai's Dock scripting addition",
-                "binds Mod+O { toggle-window-rule-opacity; }: not available on macOS: macOS gives makiwm no way to change another app's window opacity",
-                "window-rule opacity: not available on macOS: macOS gives makiwm no way to change another app's window opacity",
-                "window-rule shadow off: not available on macOS: macOS gives makiwm no way to remove another app's window shadow",
+                "binds Mod+O { toggle-window-rule-opacity; }: not available on macOS: needs makiwm's Dock plug-in (`sudo makiwm plugin load`)",
+                "window-rule opacity: not available on macOS: needs makiwm's Dock plug-in (`sudo makiwm plugin load`)",
+                "window-rule shadow off: not available on macOS: needs makiwm's Dock plug-in (`sudo makiwm plugin load`)",
             ]
+        );
+
+        let with_plugin = parse(
+            r#"
+            binds {
+                Mod+O { toggle-window-rule-opacity; }
+            }
+            window-rule { opacity 0.9; shadow { off; }; }
+            "#,
+        );
+        let full = PluginFeatures {
+            opacity: true,
+            shadow: true,
+        };
+        assert_eq!(
+            config_warnings_with_plugin(&with_plugin, full),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            action_support_with_plugin(&Action::ToggleWindowRuleOpacity, full),
+            None
         );
     }
 
