@@ -46,6 +46,8 @@ impl Capabilities {
     pub const SHADOW: Self = Self(1 << 3);
     /// Order a window above another one.
     pub const ORDER: Self = Self(1 << 4);
+    /// Visually slide a window via WindowServer transform without moving its AppKit backing frame.
+    pub const SLIDE: Self = Self(1 << 5);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -71,6 +73,10 @@ pub enum Request {
     SetShadow { wid: u32, shadow: bool },
     /// Order window `wid` directly above `relative_to`.
     OrderAbove { wid: u32, relative_to: u32 },
+    /// Visually slide window `wid`'s top-left corner to `(x, y)` via WindowServer transform
+    /// without moving its AppKit backing frame (used for smooth 120 fps animations past the menu
+    /// bar / screen edges without AppKit snap-back or clamping).
+    SlideWindow { wid: u32, x: i32, y: i32 },
 }
 
 /// The plug-in's answer to one request.
@@ -157,6 +163,7 @@ mod op {
     pub const SET_OPACITY: u8 = 0x12;
     pub const SET_SHADOW: u8 = 0x13;
     pub const ORDER_ABOVE: u8 = 0x14;
+    pub const SLIDE_WINDOW: u8 = 0x15;
 
     pub const R_HANDSHAKE: u8 = 0x81;
     pub const R_OK: u8 = 0x82;
@@ -198,6 +205,12 @@ impl Request {
                 body.extend_from_slice(&wid.to_le_bytes());
                 body.extend_from_slice(&relative_to.to_le_bytes());
             }
+            Self::SlideWindow { wid, x, y } => {
+                body.push(op::SLIDE_WINDOW);
+                body.extend_from_slice(&wid.to_le_bytes());
+                body.extend_from_slice(&x.to_le_bytes());
+                body.extend_from_slice(&y.to_le_bytes());
+            }
         }
         frame(body)
     }
@@ -233,6 +246,11 @@ impl Request {
             op::ORDER_ABOVE => Self::OrderAbove {
                 wid: r.u32()?,
                 relative_to: r.u32()?,
+            },
+            op::SLIDE_WINDOW => Self::SlideWindow {
+                wid: r.u32()?,
+                x: r.i32()?,
+                y: r.i32()?,
             },
             other => return Err(DecodeError::UnknownOpcode(other)),
         };

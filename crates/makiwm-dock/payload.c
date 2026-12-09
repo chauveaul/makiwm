@@ -36,12 +36,14 @@
 #define CAP_MOVE_TO_SPACE (1u << 1)
 #define CAP_OPACITY (1u << 2)
 #define CAP_SHADOW (1u << 3)
+#define CAP_SLIDE (1u << 5)
 
 #define OP_HANDSHAKE 0x01
 #define OP_MOVE_WINDOW 0x10
 #define OP_MOVE_WINDOW_TO_SPACE 0x11
 #define OP_SET_OPACITY 0x12
 #define OP_SET_SHADOW 0x13
+#define OP_SLIDE_WINDOW 0x15
 
 // RESP_* names (not R_*) avoid clashing with the POSIX R_OK macro from <unistd.h>.
 #define RESP_HANDSHAKE 0x81
@@ -142,6 +144,19 @@ static int set_shadow(uint32_t wid, int shadow) {
                      : SLSSetWindowTags(cid, wid, &tag, 64);
     return err == 0;
 }
+
+// Visually slides a window's top-left corner to (x, y) in global screen coordinates using a
+// WindowServer transform without moving its AppKit backing bounds. This lets animations glide
+// cleanly above the menu bar and past screen edges at 120 fps with zero AppKit snap-back, zero
+// 32 px bottom strip, and zero AXMoved feedback. Calling move_window(wid, x, y) on settle moves
+// backing bounds to (x, y) and resets the transform to exact identity (-x, -y).
+static int slide_window(uint32_t wid, int32_t x, int32_t y) {
+    if (wid == 0) {
+        return 0;
+    }
+    mk_affine t = {1.0, 0.0, 0.0, 1.0, -(double)x, -(double)y};
+    return SLSSetWindowTransform(SLSMainConnectionID(), wid, t) == 0;
+}
 #else
 // Self-test build: record the calls instead of calling SkyLight.
 #include <stdio.h>
@@ -165,6 +180,12 @@ static int set_opacity(uint32_t wid, float opacity) {
 
 static int set_shadow(uint32_t wid, int shadow) {
     printf("STUB shadow wid=%u shadow=%d\n", wid, shadow);
+    fflush(stdout);
+    return 1;
+}
+
+static int slide_window(uint32_t wid, int32_t x, int32_t y) {
+    printf("STUB slide wid=%u x=%d y=%d\n", wid, x, y);
     fflush(stdout);
     return 1;
 }
@@ -237,7 +258,7 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
         case OP_HANDSHAKE:
             resp[0] = RESP_HANDSHAKE;
             wr_u16(resp + 1, PROTOCOL_VERSION);
-            wr_u32(resp + 3, CAP_MOVE | CAP_MOVE_TO_SPACE | CAP_OPACITY | CAP_SHADOW);
+            wr_u32(resp + 3, CAP_MOVE | CAP_MOVE_TO_SPACE | CAP_OPACITY | CAP_SHADOW | CAP_SLIDE);
             return write_frame(fd, resp, 7);
         case OP_MOVE_WINDOW:
             // opcode + u32 wid + i32 x + i32 y = 13 bytes
@@ -311,6 +332,25 @@ static int handle_body(int fd, const uint8_t *body, uint32_t len) {
                 int shadow = body[5] != 0;
                 resp[0] = RESP_OK;
                 if (!set_shadow(wid, shadow)) {
+                    resp[0] = RESP_ERROR;
+                    resp[1] = ERR_FAILED;
+                    return write_frame(fd, resp, 2);
+                }
+                return write_frame(fd, resp, 1);
+            }
+        case OP_SLIDE_WINDOW:
+            // opcode + u32 wid + i32 x + i32 y = 13 bytes
+            if (len != 13) {
+                resp[0] = RESP_ERROR;
+                resp[1] = ERR_BAD_REQUEST;
+                return write_frame(fd, resp, 2);
+            }
+            {
+                uint32_t wid = rd_u32(body + 1);
+                int32_t x = rd_i32(body + 5);
+                int32_t y = rd_i32(body + 9);
+                resp[0] = RESP_OK;
+                if (!slide_window(wid, x, y)) {
                     resp[0] = RESP_ERROR;
                     resp[1] = ERR_FAILED;
                     return write_frame(fd, resp, 2);

@@ -39,6 +39,7 @@ use crate::platform::mover::{
 use crate::platform::windows::{
     self, DiscoveredWindow, OtherSpacesTracker, WindowEvent, WindowWatcher,
 };
+use crate::platform::workspace_hud::WorkspaceHudInfo;
 use crate::platform::{RunLoopSource, RunLoopTimer};
 use crate::plugin_cmd::DockReloader;
 use crate::session::{self, LayoutSnapshot, LayoutSpot};
@@ -47,6 +48,43 @@ use crate::wm::{hit_placement, ExternalFocusAction, FocusSyncTracker, FocusTarge
 enum PendingPick {
     Window(std::sync::mpsc::Sender<Reply>),
     Color(std::sync::mpsc::Sender<Reply>),
+}
+
+/// Subtle vertical follow-through animation applied to a window/column carried across workspaces
+/// (`Mod+Shift+J`/`K`), since niri's layout cancels the viewport slide `(+H)` with the column's
+/// own `(-H)` offset.
+#[derive(Debug, Clone, Copy)]
+struct CarriedWindowSlide {
+    window_id: u64,
+    start_offset_y: f64,
+    started_at: Instant,
+    duration: Duration,
+}
+
+impl CarriedWindowSlide {
+    const OFFSET_PX: f64 = 160.0;
+    const DURATION: Duration = Duration::from_millis(220);
+
+    fn new(window_id: u64, direction: i8) -> Self {
+        Self {
+            window_id,
+            start_offset_y: f64::from(direction) * Self::OFFSET_PX,
+            started_at: Instant::now(),
+            duration: Self::DURATION,
+        }
+    }
+
+    /// Remaining Y offset using cubic ease-out (`(1 - t)^3`), or `None` once settled.
+    fn current_offset(&self, now: Instant) -> Option<f64> {
+        let t = now.saturating_duration_since(self.started_at).as_secs_f64()
+            / self.duration.as_secs_f64();
+        if t >= 1.0 {
+            None
+        } else {
+            let rem = 1.0 - t;
+            Some(self.start_offset_y * rem * rem * rem)
+        }
+    }
 }
 
 struct DaemonState {
@@ -81,6 +119,11 @@ struct DaemonState {
     /// Windows taken out of the layout because macOS has them on another desktop (window id →
     /// pid). They come back as new columns once they're on the shown desktop again.
     set_aside: HashMap<u64, pid_t>,
+    /// Windows that left the layout for native macOS fullscreen, mapped to their owning PID so we
+    /// keep polling for their return even if `AXPosition` stays temporarily locked past
+    /// `SPACE_RESCAN_DELAY` (their previous spot is held in `fullscreen_spots`).
+    native_fullscreen_windows: HashMap<u64, pid_t>,
+    last_fs_poll: Instant,
     layout_path: Option<PathBuf>,
     saved_layout: Option<LayoutSnapshot>,
     last_layout_save: Instant,
@@ -100,6 +143,9 @@ struct DaemonState {
     pending_pick: Option<PendingPick>,
     last_placements: Vec<WindowPlacement<u64>>,
     last_active_workspaces: HashMap<String, WorkspaceId>,
+    last_active_workspace_idx: HashMap<String, usize>,
+    carried_slide: Option<CarriedWindowSlide>,
+    pending_hud_move: Option<i8>,
     native_mouse_dragging: bool,
     /// When to look for new windows after the active Space changed; pushed back by each
     /// further change so a swipe across desktops scans once.
@@ -149,6 +195,8 @@ impl DaemonState {
             missing_windows: HashSet::new(),
             other_spaces: OtherSpacesTracker::default(),
             set_aside: HashMap::new(),
+            native_fullscreen_windows: HashMap::new(),
+            last_fs_poll: Instant::now(),
             layout_path: session::default_path(),
             saved_layout: None,
             last_layout_save: Instant::now(),
@@ -165,6 +213,9 @@ impl DaemonState {
             pending_pick: None,
             last_placements: Vec::new(),
             last_active_workspaces: HashMap::new(),
+            last_active_workspace_idx: HashMap::new(),
+            carried_slide: None,
+            pending_hud_move: None,
             native_mouse_dragging: false,
             space_rescan_at: None,
         };
@@ -309,7 +360,8 @@ impl DaemonState {
         let direct = self.dock_plugin.is_active();
         if direct != self.direct_moves_active {
             self.direct_moves_active = direct;
-            self.wm.apply_config(&self.config, direct);
+            self.wm
+                .apply_config(&self.config, self.dock_plugin.can_slide());
         }
         // When the Dock plug-in can move windows between Spaces (MAKI-69), gather windows from
         // other regular desktops onto the shown desktop *before* the initial scan so they join
@@ -391,6 +443,7 @@ impl DaemonState {
         }
         let is_dialog = w.kind == WindowKind::Dialog;
         let mac_win = MacWindow::from_discovered(w, &self.config, is_at_startup);
+        let wid = mac_win.wid;
         tracing::debug!(
             "adding window id={} pid={} app={:?} title={:?} dialog={}",
             id,
@@ -400,11 +453,17 @@ impl DaemonState {
             is_dialog
         );
         self.wm.adopt_window(mac_win, is_dialog, is_at_startup);
+        self.native_fullscreen_windows.remove(&id);
         if let Some(spot) = self.fullscreen_spots.remove(&id) {
             tracing::debug!("window {id} is back from native fullscreen: returning it to {spot:?}");
             self.wm
                 .return_to_spot(id, &spot, &self.config, Instant::now());
+            self.mover.invalidate_window(wid);
         }
+    }
+
+    fn has_active_animations(&self) -> bool {
+        self.wm.layout.are_animations_ongoing(None) || self.carried_slide.is_some()
     }
 
     /// Commits pending configures, advances animations, refreshes layout, and pushes placements
@@ -426,7 +485,18 @@ impl DaemonState {
 
         self.commit_pending_windows();
 
-        let placements = self.wm.layout.window_placements();
+        let mut placements = self.wm.layout.window_placements();
+        if let Some(slide) = self.carried_slide {
+            if let Some(offset_y) = slide.current_offset(Instant::now()) {
+                for p in &mut placements {
+                    if p.id == slide.window_id && p.visible {
+                        p.rect.loc.y += offset_y;
+                    }
+                }
+            } else {
+                self.carried_slide = None;
+            }
+        }
         self.last_placements = placements.clone();
 
         if self.dry_run {
@@ -452,10 +522,10 @@ impl DaemonState {
             return;
         }
 
-        self.apply_placements(&placements);
+        let workspace_switched = self.apply_placements(&placements);
 
-        if sync_os_focus || frame_sync.just_closed_overview {
-            self.sync_focus_to_macos();
+        if sync_os_focus || frame_sync.just_closed_overview || workspace_switched {
+            self.sync_focus_to_macos(workspace_switched);
         }
         self.sync_menubar_and_events();
     }
@@ -488,30 +558,65 @@ impl DaemonState {
         }
     }
 
-    fn apply_placements(&mut self, placements: &[WindowPlacement<u64>]) {
+    fn apply_placements(&mut self, placements: &[WindowPlacement<u64>]) -> bool {
         let peek = self.config.macos.off_screen_peek.max(1) as f64;
         let hide_corner = self.config.macos.hide_corner;
-        let is_animating = self.wm.layout.are_animations_ongoing(None);
+        let is_animating = self.has_active_animations();
 
         let mut active_ws_ids = HashSet::new();
         let mut active_ws_by_output = HashMap::new();
+        let mut active_ws_idx_by_output = HashMap::new();
         let mut switched_outputs = Vec::new();
+        let mut hud_updates: Vec<(String, WorkspaceHudInfo)> = Vec::new();
+        let moved_hint = self.pending_hud_move.take();
         for mon in self.wm.layout.monitors() {
             let name = mon.output().name();
-            let ws_id = mon.active_workspace_ref().id();
+            let ws_ref = mon.active_workspace_ref();
+            let ws_id = ws_ref.id();
+            let ws_idx = mon.active_workspace_idx();
+            let ws_total = mon.workspaces_render_geo().count();
+            let ws_name = ws_ref.name().cloned();
             active_ws_ids.insert(ws_id);
             if self
                 .last_active_workspaces
                 .get(&name)
                 .is_some_and(|prev| *prev != ws_id)
             {
+                let prev_idx = self.last_active_workspace_idx.get(&name).copied();
+                let direction = match moved_hint {
+                    Some(d) if d != 0 => d,
+                    _ => prev_idx
+                        .map(|old| (ws_idx as i32 - old as i32).signum() as i8)
+                        .unwrap_or(0),
+                };
                 switched_outputs.push(name.clone());
+                hud_updates.push((
+                    name.clone(),
+                    WorkspaceHudInfo {
+                        active_idx: ws_idx,
+                        total: ws_total,
+                        name: ws_name,
+                        direction,
+                        moved_window: moved_hint.is_some(),
+                    },
+                ));
             }
-            active_ws_by_output.insert(name, ws_id);
+            active_ws_by_output.insert(name.clone(), ws_id);
+            active_ws_idx_by_output.insert(name, ws_idx);
         }
         self.last_active_workspaces = active_ws_by_output;
+        self.last_active_workspace_idx = active_ws_idx_by_output;
 
-        if !switched_outputs.is_empty() {
+        if let Some(ref mut overlays) = self.overlays {
+            for (out_name, info) in &hud_updates {
+                if let Some(disp) = self.displays.get(out_name) {
+                    overlays.show_workspace_hud(disp, info);
+                }
+            }
+        }
+
+        let workspace_switched = !switched_outputs.is_empty();
+        if workspace_switched {
             self.wake_incoming_workspaces(&switched_outputs);
         }
 
@@ -556,6 +661,7 @@ impl DaemonState {
                     hide_corner,
                     at_rest: !is_animating,
                     direct_moves: self.direct_moves_active,
+                    can_slide: self.dock_plugin.can_slide(),
                 },
             );
             let priority = if on_active_ws && !off_screen && p.is_active {
@@ -588,6 +694,7 @@ impl DaemonState {
         for (pid, wid, element, rect, opts) in targets {
             self.mover.set_frame(pid, wid, element, rect, opts);
         }
+        workspace_switched
     }
 
     /// Wakes and raises on-view windows of newly active workspaces at `t = 0` of a switch.
@@ -651,8 +758,15 @@ impl DaemonState {
         if !incoming_wids.is_empty() {
             self.mover.begin_workspace_switch(incoming_wids);
         }
-        for (pid, wid, el) in to_raise {
-            self.mover.raise_window_ax(pid, wid, el);
+        // Only raise unfocused sibling windows in Accessibility-only mode (to lift them above a
+        // menu-bar-clamped outgoing workspace). With direct moves, outgoing workspaces hide/slide
+        // cleanly via SkyLight, and calling `AXRaise` on an unfocused sibling can cause macOS to
+        // emit `FocusedWindowChanged` for that sibling and steal focus from a window just moved
+        // onto the workspace (`Mod+Shift+J` / `Mod+Shift+K`).
+        if !self.direct_moves_active {
+            for (pid, wid, el) in to_raise {
+                self.mover.raise_window_ax(pid, wid, el);
+            }
         }
     }
 
@@ -686,11 +800,12 @@ impl DaemonState {
         }
     }
 
-    fn sync_focus_to_macos(&mut self) {
+    fn sync_focus_to_macos(&mut self, force_refocus: bool) {
         let focused_id = self.wm.layout.focus_window_id().copied();
-        // A window picked while focus was outside the layout may already be the layout's
-        // focus; it still has to be focused in macOS.
-        let refocus = self.wm.take_refocus_request();
+        // A window picked while focus was outside the layout (or carried onto a new workspace by
+        // `move-column-to-workspace-down/up`) may already be the layout's focus; it still has to
+        // be focused/raised in macOS.
+        let refocus = self.wm.take_refocus_request() || force_refocus;
         if focused_id == self.last_focused_wid && !refocus {
             return;
         }
@@ -847,23 +962,28 @@ impl DaemonState {
                 if let Some(ref mut watcher) = self.watcher {
                     watcher.unwatch_app(pid);
                 }
+                self.native_fullscreen_windows
+                    .retain(|_, owner| *owner != pid);
                 self.remove_windows_for_pid(pid, "its app quit");
                 self.mover.remove_app(pid);
                 self.commit_and_sync(true);
             }
             WindowEvent::AppActivated(pid) => {
-                // Query the activated app once (with a short timeout if it's known unresponsive)
-                // instead of doing a separate system-wide `AXFocusedApplication` lookup first —
-                // two back-to-back 500 ms AX timeouts stalled the main thread for >1 s and tripped
-                // `CGEventTap` timeout disconnects.
-                let app_el = AxElement::application(pid);
-                if self
-                    .watcher
-                    .as_ref()
-                    .is_some_and(|w| w.is_unresponsive(pid))
-                {
-                    app_el.set_timeout(0.05);
+                // If makiwm itself just focused `pid`, skip the synchronous `AXFocusedWindow`
+                // round trip on the main thread: busy browsers/Electron apps (e.g. Zen/Firefox)
+                // can take 150–500 ms to answer AX right during our 120 fps scroll animation,
+                // freezing the entire animation until it has already elapsed.
+                if self.focus_tracker.pending_pid(Instant::now()) == Some(pid) {
+                    self.set_native_fullscreen_focused(false);
+                    if let Some(ref overlays) = self.overlays {
+                        overlays.reassert_decorations_order();
+                    }
+                    return;
                 }
+                // For genuinely external activations (user click / Cmd+Tab), cap the AX timeout
+                // to 50 ms so an unresponsive app can never stall animations or trip the event tap.
+                let app_el = AxElement::application(pid);
+                app_el.set_timeout(0.05);
                 match app_el.focused_window() {
                     Some(win_el) => {
                         let is_fs = win_el.is_native_fullscreen();
@@ -924,11 +1044,22 @@ impl DaemonState {
                     } else {
                         "closed (matched by its element)"
                     };
+                    self.native_fullscreen_windows.remove(&id);
                     self.drop_window(id, reason);
                     self.commit_and_sync(true);
                 }
             }
             WindowEvent::FocusedWindowChanged { pid, element } => {
+                if self.focus_tracker.pending_pid(Instant::now()) == Some(pid)
+                    && self.wm.layout.are_animations_ongoing(None)
+                {
+                    self.set_native_fullscreen_focused(false);
+                    if let Some(ref overlays) = self.overlays {
+                        overlays.reassert_decorations_order();
+                    }
+                    return;
+                }
+                element.set_timeout(0.05);
                 let is_fs = element.is_native_fullscreen();
                 self.set_native_fullscreen_focused(is_fs);
                 self.focus_external_window("FocusedWindowChanged", pid, element);
@@ -937,6 +1068,12 @@ impl DaemonState {
                 }
             }
             WindowEvent::TitleChanged { element, .. } => {
+                // Never block an active 120 fps animation waiting on an app's title query; cap
+                // idle title lookups to 30 ms so busy apps can't stall the main thread.
+                if self.wm.layout.are_animations_ongoing(None) {
+                    return;
+                }
+                element.set_timeout(0.03);
                 if let Some(wid) = element.window_id() {
                     let id = wid as u64;
                     let new_title = element.title().unwrap_or_default();
@@ -1001,11 +1138,32 @@ impl DaemonState {
             self.poll_fullscreen_exit();
             return;
         }
+        let managed = self
+            .wm
+            .layout
+            .find_window_and_output(&id)
+            .map(|(w, _)| (w.pid, w.is_floating.get()));
+
+        // Skip echo notifications on tiled windows *before* querying `AXFullScreen`: every
+        // 120 fps animation frame produces `AXMoved` echoes, and calling `is_native_fullscreen()`
+        // synchronously on a busy browser/Electron app stalled the main thread for up to 477 ms.
+        if let Some((_, false)) = managed {
+            if self.mover.is_recent_self_move(wid) {
+                return;
+            }
+        }
+
+        element.set_timeout(0.05);
         if element.is_native_fullscreen() {
             if let Some(spot) = self.wm.layout_spot(id) {
                 self.fullscreen_spots.insert(id, spot);
             }
-            self.drop_window(id, "entered native fullscreen");
+            if let Some((pid, _)) = managed {
+                self.native_fullscreen_windows.insert(id, pid);
+                self.drop_window(id, "entered native fullscreen");
+            } else if let Some(pid) = element.pid() {
+                self.native_fullscreen_windows.entry(id).or_insert(pid);
+            }
             self.refresh_native_fullscreen_focus();
             if self.native_fullscreen_focused {
                 // Focus stays on the window that just left the layout, and macOS sends no new
@@ -1020,17 +1178,22 @@ impl DaemonState {
         if self.wm.active_drag.is_some() {
             return;
         }
-        let Some((found, is_floating)) = self
-            .wm
-            .layout
-            .find_window_and_output(&id)
-            .map(|(w, _)| (true, w.is_floating.get()))
-        else {
+        let Some((_, is_floating)) = managed else {
+            // Re-adopt a window returning from native fullscreen as soon as it settles and
+            // unlocks `AXPosition` (Firefox/Zen keep `AXPosition` non-settable during their
+            // exit animation, so `rescan_after_space_change` at 150 ms can miss it).
+            if let Some(&pid) = self.native_fullscreen_windows.get(&id) {
+                let (app_id, app_name) = windows::app_info_for_pid(pid);
+                if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, element) {
+                    if !w.is_minimized && !w.is_native_fullscreen {
+                        self.add_discovered_window(w, false);
+                        self.set_native_fullscreen_focused(false);
+                        self.commit_and_sync(true);
+                    }
+                }
+            }
             return;
         };
-        if !found {
-            return;
-        }
 
         if is_floating {
             let Some(frame) = element.frame() else {
@@ -1043,9 +1206,6 @@ impl DaemonState {
             return;
         }
 
-        if self.mover.is_recent_self_move(wid) {
-            return;
-        }
         // Snap manually dragged/zoomed tiled windows back into their column.
         self.mover.invalidate_window(wid);
         let placements = self.last_placements.clone();
@@ -1397,7 +1557,50 @@ impl DaemonState {
         // (such as workspace switches) stamp `start_time = now` instead of a stale cached time.
         self.clock.clear();
 
+        let move_ws_dir: Option<i8> = match &action {
+            Action::MoveColumnToWorkspaceDown(_)
+            | Action::MoveWindowToWorkspaceDown(_)
+            | Action::MoveWindowDownOrToWorkspaceDown
+            | Action::MoveWorkspaceDown => Some(1),
+            Action::MoveColumnToWorkspaceUp(_)
+            | Action::MoveWindowToWorkspaceUp(_)
+            | Action::MoveWindowUpOrToWorkspaceUp
+            | Action::MoveWorkspaceUp => Some(-1),
+            Action::MoveColumnToWorkspace(_, _) | Action::MoveWindowToWorkspace(_, _) => Some(0),
+            _ => None,
+        };
+        let pre_focus = self.wm.layout.focus_window_id().copied();
+        let pre_ws = self
+            .wm
+            .layout
+            .active_monitor_ref()
+            .map(|m| (m.active_workspace_ref().id(), m.active_workspace_idx()));
+
         let Some(action) = self.wm.dispatch(action, &self.config, Instant::now()) else {
+            if let Some(hint_dir) = move_ws_dir {
+                let post_ws = self
+                    .wm
+                    .layout
+                    .active_monitor_ref()
+                    .map(|m| (m.active_workspace_ref().id(), m.active_workspace_idx()));
+                if let (Some((old_id, old_idx)), Some((new_id, new_idx))) = (pre_ws, post_ws) {
+                    if old_id != new_id {
+                        let dir = if hint_dir != 0 {
+                            hint_dir
+                        } else {
+                            (new_idx as i32 - old_idx as i32).signum() as i8
+                        };
+                        self.pending_hud_move = Some(dir);
+                        if self.dock_plugin.can_slide() && dir != 0 {
+                            if let Some(id) = pre_focus {
+                                if self.wm.layout.focus_window_id().copied() == Some(id) {
+                                    self.carried_slide = Some(CarriedWindowSlide::new(id, dir));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.commit_and_sync(true);
             return;
         };
@@ -1536,7 +1739,7 @@ impl DaemonState {
             overlays.apply_config(&cfg);
             overlays.show_config_reloaded(&self.wm, &self.displays, &self.config, &cfg, features);
         }
-        self.wm.apply_config(&cfg, self.direct_moves_active);
+        self.wm.apply_config(&cfg, self.dock_plugin.can_slide());
         if let Some(ref g) = self.gestures {
             g.set_natural_scroll(cfg.input.touchpad.natural_scroll);
         }
@@ -1686,6 +1889,14 @@ impl DaemonState {
         self.drain_ipc();
         self.drain_gestures();
 
+        // Advance active animations first on every 120 fps tick, and defer periodic AX/Space
+        // housekeeping until animations settle so nothing can hitch mid-scroll.
+        let is_animating = self.has_active_animations();
+        if is_animating {
+            self.commit_and_sync(false);
+            return;
+        }
+
         let overview_open = self.wm.layout.is_overview_open();
         if self
             .overlays
@@ -1709,7 +1920,8 @@ impl DaemonState {
         }
         if direct != self.direct_moves_active {
             self.direct_moves_active = direct;
-            self.wm.apply_config(&self.config, direct);
+            self.wm
+                .apply_config(&self.config, self.dock_plugin.can_slide());
             self.mover.invalidate_all();
             if direct {
                 self.check_other_spaces(false);
@@ -1728,6 +1940,14 @@ impl DaemonState {
         if self.space_rescan_at.is_some_and(|at| Instant::now() >= at) {
             self.space_rescan_at = None;
             self.rescan_after_space_change();
+        }
+
+        if self.ax_ready
+            && !self.native_fullscreen_windows.is_empty()
+            && self.last_fs_poll.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_fs_poll = Instant::now();
+            self.poll_returning_fullscreen_windows();
         }
 
         if self
@@ -1775,9 +1995,61 @@ impl DaemonState {
         if self.native_mouse_dragging {
             self.poll_floating_drag_bounds();
         }
+    }
 
-        if self.wm.layout.are_animations_ongoing(None) {
-            self.commit_and_sync(false);
+    /// Retries adopting windows that previously left the layout for native macOS fullscreen once
+    /// they return to the active desktop Space. Firefox/Zen keep `AXPosition` non-settable during
+    /// their ~600 ms fullscreen exit animation, so polling every 250 ms ensures they are never
+    /// left unmanaged behind other apps after the initial 150 ms `SpaceChanged` rescan misses.
+    fn poll_returning_fullscreen_windows(&mut self) {
+        if !windows::shown_spaces_are_desktops() {
+            return;
+        }
+        let existing = windows::existing_window_ids();
+        let mut ready_pids: Vec<pid_t> = Vec::new();
+        let mut gone: Vec<u64> = Vec::new();
+        for (&id, &pid) in &self.native_fullscreen_windows {
+            let wid = id as CGWindowID;
+            if self.wm.layout.has_window(&id) {
+                gone.push(id);
+                continue;
+            }
+            if existing.as_ref().is_some_and(|ids| !ids.contains(&wid)) {
+                gone.push(id);
+                continue;
+            }
+            if !windows::is_window_on_other_space(wid) {
+                ready_pids.push(pid);
+            }
+        }
+        for id in gone {
+            self.native_fullscreen_windows.remove(&id);
+        }
+        if ready_pids.is_empty() {
+            return;
+        }
+        ready_pids.sort_unstable();
+        ready_pids.dedup();
+        let mut adopted = false;
+        for pid in ready_pids {
+            let (app_id, app_name) = windows::app_info_for_pid(pid);
+            let Some(found) = windows::enumerate_app_windows(pid, &app_id, &app_name) else {
+                continue;
+            };
+            for w in found {
+                let id = w.wid as u64;
+                if self.native_fullscreen_windows.contains_key(&id)
+                    && !w.is_minimized
+                    && !w.is_native_fullscreen
+                {
+                    self.add_discovered_window(w, false);
+                    adopted = true;
+                }
+            }
+        }
+        if adopted {
+            self.set_native_fullscreen_focused(false);
+            self.commit_and_sync(true);
         }
     }
 

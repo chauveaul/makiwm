@@ -237,6 +237,14 @@ pub fn restore_windows(mtm: MainThreadMarker) -> usize {
             plugin.set_shadow(w.wid, true);
         }
         let Some(target) = rescue_target(w.frame, &screens, safe, moved) else {
+            // Heal any lingering animation transform back to exact identity (-x, -y).
+            if plugin.is_active() {
+                plugin.move_window(
+                    w.wid,
+                    w.frame.origin.x.round() as i32,
+                    w.frame.origin.y.round() as i32,
+                );
+            }
             continue;
         };
         // Size first so the position isn't clamped against the old size, then position, then

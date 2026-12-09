@@ -66,6 +66,19 @@ pub trait DirectMoves: Send + Sync {
     fn set_shadow(&self, _wid: CGWindowID, _shadow: bool) -> bool {
         false
     }
+
+    /// Whether the loaded plug-in supports visual transform sliding (`SLSSetWindowTransform`)
+    /// for smooth 120 fps animations past the menu bar and screen edges.
+    fn can_slide(&self) -> bool {
+        false
+    }
+
+    /// Visually slides window `wid`'s top-left corner to `(x, y)` via WindowServer transform
+    /// without moving its AppKit backing bounds. Call [`DirectMoves::move_window`] when the
+    /// animation settles to commit backing bounds and reset the transform to identity.
+    fn slide_window(&self, _wid: CGWindowID, _x: i32, _y: i32) -> bool {
+        false
+    }
 }
 
 /// No direct moves: Accessibility only.
@@ -142,6 +155,7 @@ pub struct DockPlugin {
     can_move_to_space: AtomicBool,
     can_set_opacity: AtomicBool,
     can_set_shadow: AtomicBool,
+    can_slide: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -163,6 +177,7 @@ impl DockPlugin {
             can_move_to_space: AtomicBool::new(false),
             can_set_opacity: AtomicBool::new(false),
             can_set_shadow: AtomicBool::new(false),
+            can_slide: AtomicBool::new(false),
             state: Mutex::new(State {
                 conn: None,
                 info: None,
@@ -313,6 +328,10 @@ impl DockPlugin {
             info.capabilities.contains(Capabilities::SHADOW),
             Ordering::Relaxed,
         );
+        self.can_slide.store(
+            info.capabilities.contains(Capabilities::SLIDE),
+            Ordering::Relaxed,
+        );
         self.active.store(true, Ordering::Relaxed);
         Ok(info)
     }
@@ -339,6 +358,7 @@ impl DockPlugin {
         self.can_move_to_space.store(false, Ordering::Relaxed);
         self.can_set_opacity.store(false, Ordering::Relaxed);
         self.can_set_shadow.store(false, Ordering::Relaxed);
+        self.can_slide.store(false, Ordering::Relaxed);
         if let Ok(mut state) = self.state.lock() {
             state.conn = None;
             state.info = None;
@@ -399,6 +419,20 @@ impl DirectMoves for DockPlugin {
         }
         matches!(
             self.request(&Request::SetShadow { wid, shadow }),
+            Some(Response::Ok)
+        )
+    }
+
+    fn can_slide(&self) -> bool {
+        self.is_active() && self.can_slide.load(Ordering::Relaxed)
+    }
+
+    fn slide_window(&self, wid: CGWindowID, x: i32, y: i32) -> bool {
+        if !self.can_slide() {
+            return false;
+        }
+        matches!(
+            self.request(&Request::SlideWindow { wid, x, y }),
             Some(Response::Ok)
         )
     }

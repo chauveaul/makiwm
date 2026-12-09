@@ -194,6 +194,14 @@ impl FocusSyncTracker {
         self.empty_guard = prev_window_id.map(|id| (id, now));
     }
 
+    /// Returns the PID of an in-flight makiwm focus request if still within `PENDING_TIMEOUT`.
+    pub fn pending_pid(&self, now: Instant) -> Option<i32> {
+        self.pending
+            .as_ref()
+            .filter(|p| now.saturating_duration_since(p.requested_at) < Self::PENDING_TIMEOUT)
+            .map(|p| p.target.pid)
+    }
+
     /// Evaluates an incoming macOS focus notification against makiwm's authoritative focus state.
     pub fn on_external_focus(
         &mut self,
@@ -2275,7 +2283,7 @@ pub(crate) mod tests {
         // (mode, direct window moves, switch animated)
         let cases = [
             ("auto", false, false),
-            ("auto", true, false),
+            ("auto", true, true),
             ("animated", false, true),
             ("instant", true, false),
         ];

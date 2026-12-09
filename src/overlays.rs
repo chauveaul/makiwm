@@ -23,6 +23,7 @@ use crate::platform::menubar::{MenuAction, MenuBarIndicator};
 use crate::platform::overview::OverviewOverlay;
 use crate::platform::switcher::{SwitcherCard, SwitcherOverlay, SwitcherStyle};
 use crate::platform::tab_indicator::{TabIndicatorOverlay, TabIndicatorStyle};
+use crate::platform::workspace_hud::{WorkspaceHud, WorkspaceHudInfo};
 use crate::wm::Wm;
 
 /// Shared booleans read by `CGEventTap` to route mouse/key input while modal overlays are open.
@@ -68,6 +69,7 @@ pub struct Overlays {
     switcher_drawn: Option<SwitcherDrawn>,
     hotkey: HotkeyOverlay,
     banner: Banner,
+    workspace_hud: WorkspaceHud,
     config_error_shown: bool,
 }
 
@@ -108,6 +110,7 @@ impl Overlays {
                 banner.set_position(config.macos.banner_position);
                 banner
             },
+            workspace_hud: WorkspaceHud::new(mtm),
             config_error_shown: false,
         }
     }
@@ -238,6 +241,7 @@ impl Overlays {
         if overview_open {
             self.decorations.hide();
             self.tab_indicator.hide();
+            self.workspace_hud.hide();
             let display_list: Vec<Display> = displays.values().cloned().collect();
             if !self.overview.is_open() {
                 let mut ids = Vec::new();
@@ -417,10 +421,17 @@ impl Overlays {
         self.config_error_shown = false;
     }
 
-    /// Advances banner timeout and drains background thumbnail captures.
+    pub fn show_workspace_hud(&mut self, display: &Display, info: &WorkspaceHudInfo) {
+        if !self.overview.is_open() {
+            self.workspace_hud.show(display, info);
+        }
+    }
+
+    /// Advances banner and workspace HUD timeouts and drains background thumbnail captures.
     /// Returns `true` if newly arrived switcher thumbnails require a switcher redraw.
     pub fn tick(&mut self, overview_open: bool) -> bool {
         self.banner.tick();
+        self.workspace_hud.tick();
         if overview_open && self.overview.is_open() {
             self.overview.poll_thumbnails();
         }

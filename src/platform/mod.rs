@@ -21,15 +21,28 @@ pub mod switcher;
 pub mod tab_indicator;
 pub mod thumbnails;
 pub mod windows;
+pub mod workspace_hud;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 
 /// Initializes AppKit as a background accessory app (no Dock icon, no menu bar) so transparent
-/// overlay windows (focus ring, overview) and SkyLight window capture work cleanly.
+/// overlay windows (focus ring, overview) and SkyLight window capture work cleanly, and disables
+/// macOS App Nap so 120 fps animation timers are never throttled while running in the background.
 pub fn init_app(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let info = NSProcessInfo::processInfo();
+    let reason = NSString::from_str("makiwm window management and 120 fps animations");
+    let activity = info.beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+            | NSActivityOptions::LatencyCritical,
+        &reason,
+    );
+    // Retain the activity token for the process lifetime so App Nap stays disabled.
+    std::mem::forget(activity);
 }
 
 use std::ffi::c_void;
@@ -46,6 +59,7 @@ use core_foundation_sys::runloop::{
 
 unsafe extern "C" {
     fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFRunLoopTimerSetTolerance(timer: CFRunLoopTimerRef, tolerance: f64);
 }
 
 /// Repeating timer attached to the current `CFRunLoop` (drives animation ticks and IPC polling).
@@ -79,6 +93,7 @@ impl RunLoopTimer {
             )
         };
         unsafe {
+            CFRunLoopTimerSetTolerance(timer, 0.0);
             CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopCommonModes);
         }
 

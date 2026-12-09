@@ -42,6 +42,9 @@ pub struct PlacementContext {
     /// clamping, so hidden windows park fully off screen and visible ones go exactly where the
     /// layout puts them.
     pub direct_moves: bool,
+    /// True when the loaded Dock plug-in supports visual transform slides (`CAP_SLIDE`), allowing
+    /// animated frames to glide cleanly above the menu bar (`y < vis_top`) without AppKit snap-back.
+    pub can_slide: bool,
 }
 
 /// Computes the physical target rectangle and whether a window is off-screen/hidden on macOS.
@@ -129,7 +132,15 @@ fn park_directly(rect: CGRect, visible: bool, ctx: PlacementContext) -> (CGRect,
         return (CGRect::new(corner_x, corner_y, w, h), true);
     }
 
-    let y = rect.origin.y.max(vis_top);
+    // During an active animation with transform slides (`can_slide`), preserve the exact
+    // unclamped Y (including above the menu bar) so workspaces glide smoothly off/onto the top
+    // edge. At rest (or without transform slides), clamp Y to `vis_top` so AppKit never snaps
+    // backing bounds back down.
+    let y = if ctx.can_slide && !ctx.at_rest {
+        rect.origin.y
+    } else {
+        rect.origin.y.max(vis_top)
+    };
     (CGRect::new(rect.origin.x, y, w, h), false)
 }
 
@@ -288,6 +299,7 @@ impl AppWorker {
         pid: pid_t,
         direct: Arc<dyn DirectMoves>,
         last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
+        applied: Arc<Mutex<AppliedVisuals>>,
         switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
     ) -> Self {
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
@@ -296,7 +308,7 @@ impl AppWorker {
         let handle = thread::Builder::new()
             .name(format!("makiwm-mover-{pid}"))
             .spawn(move || {
-                worker_loop(pid, state_bg, direct, last_applied, switch_trace);
+                worker_loop(pid, state_bg, direct, last_applied, applied, switch_trace);
             })
             .ok();
 
@@ -319,6 +331,15 @@ impl AppWorker {
         }
         guard.pending.insert(req.wid, req);
         cvar.notify_one();
+    }
+
+    /// Drops any queued (not yet started) move for `wid` after a fresher synchronous direct move
+    /// has already been applied on the main thread.
+    fn cancel_pending_move(&self, wid: CGWindowID) {
+        let (lock, _) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending.remove(&wid);
+        }
     }
 
     fn enqueue_action(&self, action: FocusAction) {
@@ -375,6 +396,7 @@ pub struct WindowMover {
     direct: Arc<dyn DirectMoves>,
     workers: HashMap<pid_t, AppWorker>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
+    applied: Arc<Mutex<AppliedVisuals>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
     /// Last submitted target frame, opacity, shadow, animation, and off-screen state per window so
     /// we don't re-send identical updates on every tick and can detect off-screen → visible wakes.
@@ -394,6 +416,7 @@ impl WindowMover {
             direct,
             workers: HashMap::new(),
             last_applied: Arc::default(),
+            applied: Arc::default(),
             switch_trace: Arc::default(),
             last_submitted: HashMap::new(),
         }
@@ -405,11 +428,28 @@ impl WindowMover {
         self.last_submitted.clear();
     }
 
-    /// Restores opacity (1.0) and shadows (on) on every window tracked by the mover (called on
-    /// clean daemon exit so no window is ever left invisible, translucent, or shadowless).
+    /// Restores opacity (1.0), shadows (on), and identity transforms on every window tracked by
+    /// the mover (called on clean daemon exit so no window is ever left invisible, translucent,
+    /// shadowless, or mid-slide).
     pub fn restore_all_visuals(&self) {
         let restore_opacity = self.direct.can_set_opacity();
         let restore_shadow = self.direct.can_set_shadow();
+        let transformed: Vec<CGWindowID> = self
+            .applied
+            .lock()
+            .map(|a| a.transformed.iter().copied().collect())
+            .unwrap_or_default();
+        if self.direct.is_active() {
+            for wid in transformed {
+                if let Some(sub) = self.last_submitted.get(&wid) {
+                    self.direct.move_window(
+                        wid,
+                        sub.rect.origin.x.round() as i32,
+                        sub.rect.origin.y.max(38.0).round() as i32,
+                    );
+                }
+            }
+        }
         if !restore_opacity && !restore_shadow {
             return;
         }
@@ -423,12 +463,19 @@ impl WindowMover {
         }
     }
 
+    fn is_transformed(&self, wid: CGWindowID) -> bool {
+        self.applied
+            .lock()
+            .is_ok_and(|a| a.transformed.contains(&wid))
+    }
+
     fn worker_for(&mut self, pid: pid_t) -> &AppWorker {
         self.workers.entry(pid).or_insert_with(|| {
             AppWorker::spawn(
                 pid,
                 Arc::clone(&self.direct),
                 Arc::clone(&self.last_applied),
+                Arc::clone(&self.applied),
                 Arc::clone(&self.switch_trace),
             )
         })
@@ -476,6 +523,7 @@ impl WindowMover {
     ) {
         let opacity = options.opacity.clamp(0.0, 1.0);
         let shadow = options.shadow;
+        let settling_slide = !options.is_animating && self.is_transformed(wid);
         let (frame_changed, size_changed, off_screen_changed, newly_visible, pending_resize) =
             match self.last_submitted.get_mut(&wid) {
                 Some(prev) => {
@@ -492,6 +540,7 @@ impl WindowMover {
                         && !size_changed
                         && !opacity_changed
                         && !shadow_changed
+                        && !settling_slide
                     {
                         let settled_now = prev.is_animating && !options.is_animating;
                         prev.is_animating = options.is_animating;
@@ -538,7 +587,7 @@ impl WindowMover {
             },
         );
 
-        self.worker_for(pid).enqueue(MoveRequest {
+        let req = MoveRequest {
             wid,
             element,
             target,
@@ -553,7 +602,177 @@ impl WindowMover {
             off_screen: options.off_screen,
             newly_visible,
             seq: 0,
-        });
+        };
+
+        // Fast path: pure SkyLight direct moves (position/opacity/shadow without an AX resize)
+        // take ~0.04 ms over the local Dock socket and never touch the target app. Running them
+        // synchronously here keeps 120 fps animations frame-locked with the white focus ring,
+        // prevents `AXRaise`/`AXMain` on a slow app's worker thread from starving animation
+        // frames, and ensures a newly focused window is already on-screen & opaque before
+        // `sync_focus_to_macos()` runs.
+        if self.try_apply_direct_sync(pid, &req) {
+            return;
+        }
+
+        self.worker_for(pid).enqueue(req);
+    }
+
+    fn try_apply_direct_sync(&self, pid: pid_t, req: &MoveRequest) -> bool {
+        if !self.direct.is_active() {
+            return false;
+        }
+        let target_size = CGSize {
+            width: req.target.size.width.round().max(1.0),
+            height: req.target.size.height.round().max(1.0),
+        };
+        let desired_alpha = if req.off_screen {
+            0.0
+        } else {
+            req.opacity.clamp(0.0, 1.0)
+        };
+        let prev = self
+            .applied
+            .lock()
+            .map(|a| a.snapshot(req.wid))
+            .unwrap_or_default();
+        let need_size = !req.off_screen && prev.size.is_none_or(|s| !sizes_close(s, target_size));
+        if need_size {
+            return false;
+        }
+        let need_alpha = req.off_screen_changed
+            || prev
+                .opacity
+                .is_none_or(|p| (p - desired_alpha).abs() > 0.001);
+        let need_shadow = !req.off_screen && prev.shadow.unwrap_or(true) != req.shadow;
+        let need_commit_backing = (!req.is_animating || req.off_screen) && prev.transformed;
+
+        if !req.frame_changed && !need_alpha && !need_shadow && !need_commit_backing {
+            record_switch_progress(
+                &self.switch_trace,
+                req.wid,
+                req.off_screen,
+                !req.is_animating,
+            );
+            return true;
+        }
+
+        if let Some(worker) = self.workers.get(&pid) {
+            worker.cancel_pending_move(req.wid);
+        }
+        if let Ok(mut map) = self.last_applied.lock() {
+            map.insert(req.wid, (req.target, Instant::now()));
+        }
+
+        let visual_x = req.target.origin.x.round() as i32;
+        let visual_y = req.target.origin.y.round() as i32;
+        let mut new_opacity = None;
+        let mut new_shadow = None;
+        let mut new_transformed = None;
+        let ok = if req.off_screen {
+            if need_alpha && self.direct.can_set_opacity() && self.direct.set_opacity(req.wid, 0.0)
+            {
+                new_opacity = Some(0.0);
+            }
+            if req.frame_changed || prev.transformed {
+                let moved = self.direct.move_window(req.wid, visual_x, visual_y);
+                if moved {
+                    new_transformed = Some(false);
+                }
+                moved
+            } else {
+                true
+            }
+        } else if req.is_animating && self.direct.can_slide() {
+            // While animating, keep backing bounds safely on-screen and drive every 120 fps frame
+            // via WindowServer transform (`slide_window`) so windows glide above the menu bar and
+            // past screen edges with zero AppKit snap-back, zero 32 px bottom strip, and zero
+            // `AXMoved` echoes.
+            let was_hidden = prev.opacity.is_none_or(|p| p <= 0.001);
+            let mut placed_backing = true;
+            if was_hidden {
+                let safe = safe_ax_resize_origin(
+                    CGPoint {
+                        x: req.target.origin.x.round(),
+                        y: req.target.origin.y.round(),
+                    },
+                    target_size,
+                    req.visible_rect,
+                );
+                placed_backing = self
+                    .direct
+                    .move_window(req.wid, safe.x as i32, safe.y as i32);
+            }
+            let slid = placed_backing && self.direct.slide_window(req.wid, visual_x, visual_y);
+            if slid {
+                new_transformed = Some(true);
+                if need_alpha
+                    && self.direct.can_set_opacity()
+                    && self.direct.set_opacity(req.wid, desired_alpha)
+                {
+                    new_opacity = Some(desired_alpha);
+                }
+                if need_shadow
+                    && self.direct.can_set_shadow()
+                    && self.direct.set_shadow(req.wid, req.shadow)
+                {
+                    new_shadow = Some(req.shadow);
+                }
+            }
+            slid
+        } else {
+            let moved = if req.frame_changed || prev.transformed {
+                let m = self.direct.move_window(req.wid, visual_x, visual_y);
+                if m {
+                    new_transformed = Some(false);
+                }
+                m
+            } else {
+                true
+            };
+            if moved {
+                if need_alpha
+                    && self.direct.can_set_opacity()
+                    && self.direct.set_opacity(req.wid, desired_alpha)
+                {
+                    new_opacity = Some(desired_alpha);
+                }
+                if need_shadow
+                    && self.direct.can_set_shadow()
+                    && self.direct.set_shadow(req.wid, req.shadow)
+                {
+                    new_shadow = Some(req.shadow);
+                }
+            }
+            moved
+        };
+
+        if let Ok(mut applied) = self.applied.lock() {
+            if let Some(alpha) = new_opacity {
+                applied.opacity.insert(req.wid, alpha);
+            }
+            if let Some(shadow) = new_shadow {
+                applied.shadow.insert(req.wid, shadow);
+            }
+            if let Some(is_transformed) = new_transformed {
+                if is_transformed {
+                    applied.transformed.insert(req.wid);
+                } else {
+                    applied.transformed.remove(&req.wid);
+                }
+            }
+        }
+        if let Ok(mut map) = self.last_applied.lock() {
+            map.insert(req.wid, (req.target, Instant::now()));
+        }
+        if ok {
+            record_switch_progress(
+                &self.switch_trace,
+                req.wid,
+                req.off_screen,
+                !req.is_animating,
+            );
+        }
+        ok
     }
 
     /// Records that `wid` was moved or resized externally (e.g. a floating window dragged by its
@@ -583,10 +802,13 @@ impl WindowMover {
     }
 
     /// Clears the cached last-submitted rect for `wid` so the next `set_frame` call forces an
-    /// immediate move/resize (used to snap tiled windows back after unauthorized manual drags or
-    /// titlebar double-click zooms).
+    /// immediate move/resize (used to snap tiled windows back after unauthorized manual drags,
+    /// titlebar double-click zooms, or native fullscreen exits).
     pub fn invalidate_window(&mut self, wid: CGWindowID) {
         self.last_submitted.remove(&wid);
+        if let Ok(mut applied) = self.applied.lock() {
+            applied.size.remove(&wid);
+        }
     }
 
     /// Drops cached state for a destroyed window.
@@ -594,6 +816,9 @@ impl WindowMover {
         self.last_submitted.remove(&wid);
         if let Ok(mut map) = self.last_applied.lock() {
             map.remove(&wid);
+        }
+        if let Ok(mut applied) = self.applied.lock() {
+            applied.remove(wid);
         }
     }
 
@@ -702,6 +927,14 @@ struct MoveOutcome {
     elapsed_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct AppliedWindowState {
+    opacity: Option<f32>,
+    shadow: Option<bool>,
+    size: Option<CGSize>,
+    transformed: bool,
+}
+
 #[derive(Default)]
 struct AppliedVisuals {
     /// Actual last WindowServer alpha applied per window (0.0 when parked off-screen, or the
@@ -713,6 +946,67 @@ struct AppliedVisuals {
     /// in the corner, so when they become visible we always resize them if their applied size
     /// doesn't match `target.size`.
     size: HashMap<CGWindowID, CGSize>,
+    /// Windows currently rendered at an animation offset via `slide_window` whose backing bounds
+    /// must be committed via `move_window` once the animation settles.
+    transformed: HashSet<CGWindowID>,
+}
+
+impl AppliedVisuals {
+    fn snapshot(&self, wid: CGWindowID) -> AppliedWindowState {
+        AppliedWindowState {
+            opacity: self.opacity.get(&wid).copied(),
+            shadow: self.shadow.get(&wid).copied(),
+            size: self.size.get(&wid).copied(),
+            transformed: self.transformed.contains(&wid),
+        }
+    }
+
+    fn remove(&mut self, wid: CGWindowID) {
+        self.opacity.remove(&wid);
+        self.shadow.remove(&wid);
+        self.size.remove(&wid);
+        self.transformed.remove(&wid);
+    }
+}
+
+/// Picks the next job for an `AppWorker`. Pending **visible** moves run before focus/raise actions
+/// so `AXMain`/`AXRaise` never runs while a waking window is still parked off-screen at alpha 0.0
+/// (and a slow `AXRaise` never starves animation moves behind it).
+fn pick_next_worker_job(
+    guard: &mut WorkerState,
+    last_ax_ms: f64,
+    ema_ax_ms: f64,
+    last_ax_at: Option<Instant>,
+) -> Result<Option<WorkerJob>, Duration> {
+    if let Some(wid) = peek_next_move_wid(&guard.pending) {
+        let req = &guard.pending[&wid];
+        if !req.off_screen {
+            let cooldown = adaptive_cooldown(last_ax_ms, ema_ax_ms, req);
+            if !cooldown.is_zero() {
+                if let Some(prev_at) = last_ax_at {
+                    if let Some(remaining) = cooldown.checked_sub(prev_at.elapsed()) {
+                        return Err(remaining);
+                    }
+                }
+            }
+            return Ok(pop_next_move(&mut guard.pending).map(WorkerJob::Move));
+        }
+    }
+    if let Some(action) = guard.actions.pop_front() {
+        return Ok(Some(WorkerJob::Action(action)));
+    }
+    if let Some(wid) = peek_next_move_wid(&guard.pending) {
+        let cooldown = adaptive_cooldown(last_ax_ms, ema_ax_ms, &guard.pending[&wid]);
+        if !cooldown.is_zero() {
+            if let Some(prev_at) = last_ax_at {
+                if let Some(remaining) = cooldown.checked_sub(prev_at.elapsed()) {
+                    return Err(remaining);
+                }
+            }
+        }
+        return Ok(pop_next_move(&mut guard.pending).map(WorkerJob::Move));
+    }
+    Ok(None)
 }
 
 fn worker_loop(
@@ -720,6 +1014,7 @@ fn worker_loop(
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     direct: Arc<dyn DirectMoves>,
     last_applied: Arc<Mutex<HashMap<CGWindowID, (CGRect, Instant)>>>,
+    applied: Arc<Mutex<AppliedVisuals>>,
     switch_trace: Arc<Mutex<Option<WorkspaceSwitchTrace>>>,
 ) {
     let app_el = AxElement::application(pid);
@@ -727,7 +1022,7 @@ fn worker_loop(
     let mut ema_ax_ms: f64 = 0.0;
     let mut last_ax_ms: f64 = 0.0;
     let mut last_ax_at: Option<Instant> = None;
-    let mut applied = AppliedVisuals::default();
+    let mut recently_revealed: Option<CGWindowID> = None;
 
     loop {
         let job = {
@@ -736,29 +1031,30 @@ fn worker_loop(
                 if guard.shutdown {
                     return;
                 }
-                if let Some(action) = guard.actions.pop_front() {
-                    break WorkerJob::Action(action);
-                }
-                if let Some(wid) = peek_next_move_wid(&guard.pending) {
-                    let cooldown = adaptive_cooldown(last_ax_ms, ema_ax_ms, &guard.pending[&wid]);
-                    if !cooldown.is_zero() {
-                        if let Some(prev_at) = last_ax_at {
-                            if let Some(remaining) = cooldown.checked_sub(prev_at.elapsed()) {
-                                let (g, _) = cvar.wait_timeout(guard, remaining).unwrap();
-                                guard = g;
-                                continue;
-                            }
-                        }
+                match pick_next_worker_job(&mut guard, last_ax_ms, ema_ax_ms, last_ax_at) {
+                    Ok(Some(job)) => break job,
+                    Err(remaining) => {
+                        let (g, _) = cvar.wait_timeout(guard, remaining).unwrap();
+                        guard = g;
                     }
-                    let req = pop_next_move(&mut guard.pending).unwrap();
-                    break WorkerJob::Move(req);
+                    Ok(None) => {
+                        guard = cvar.wait(guard).unwrap();
+                    }
                 }
-                guard = cvar.wait(guard).unwrap();
             }
         };
 
         match job {
-            WorkerJob::Action(action) => apply_focus_action(pid, action),
+            WorkerJob::Action(action) => {
+                let reassert_front = matches!(
+                    action,
+                    FocusAction::Focus { wid, .. } if recently_revealed == Some(wid)
+                );
+                if reassert_front {
+                    recently_revealed = None;
+                }
+                apply_focus_action(pid, action, reassert_front);
+            }
             WorkerJob::Move(req) => {
                 // Stamp `last_applied` *before* moving so an `AXMoved` notification delivered by
                 // WindowServer while `apply_move` is still waiting on the socket reply is never
@@ -768,8 +1064,44 @@ fn worker_loop(
                 if let Ok(mut map) = last_applied.lock() {
                     map.insert(req.wid, (req.target, Instant::now()));
                 }
+                let prev_state = applied
+                    .lock()
+                    .map(|a| a.snapshot(req.wid))
+                    .unwrap_or_default();
+                let mut local = AppliedVisuals::default();
+                if let Some(op) = prev_state.opacity {
+                    local.opacity.insert(req.wid, op);
+                }
+                if let Some(sh) = prev_state.shadow {
+                    local.shadow.insert(req.wid, sh);
+                }
+                if let Some(sz) = prev_state.size {
+                    local.size.insert(req.wid, sz);
+                }
+                if prev_state.transformed {
+                    local.transformed.insert(req.wid);
+                }
                 let outcome =
-                    apply_move(pid, &app_el, direct.as_ref(), &req, ema_ax_ms, &mut applied);
+                    apply_move(pid, &app_el, direct.as_ref(), &req, ema_ax_ms, &mut local);
+                if let Ok(mut shared) = applied.lock() {
+                    if let Some(&op) = local.opacity.get(&req.wid) {
+                        shared.opacity.insert(req.wid, op);
+                    }
+                    if let Some(&sh) = local.shadow.get(&req.wid) {
+                        shared.shadow.insert(req.wid, sh);
+                    }
+                    if let Some(&sz) = local.size.get(&req.wid) {
+                        shared.size.insert(req.wid, sz);
+                    }
+                    if local.transformed.contains(&req.wid) {
+                        shared.transformed.insert(req.wid);
+                    } else {
+                        shared.transformed.remove(&req.wid);
+                    }
+                }
+                if req.newly_visible && !req.off_screen {
+                    recently_revealed = Some(req.wid);
+                }
                 if outcome.used_ax {
                     last_ax_ms = outcome.elapsed_ms;
                     ema_ax_ms = if ema_ax_ms == 0.0 {
@@ -791,7 +1123,7 @@ fn worker_loop(
     }
 }
 
-fn apply_focus_action(pid: pid_t, action: FocusAction) {
+fn apply_focus_action(pid: pid_t, action: FocusAction, reassert_front: bool) {
     let t0 = Instant::now();
     match action {
         FocusAction::Focus {
@@ -799,12 +1131,17 @@ fn apply_focus_action(pid: pid_t, action: FocusAction) {
             element,
             raise,
         } => {
+            if reassert_front {
+                // Window just finished moving on-screen & revealing alpha = 1.0 on this worker;
+                // re-assert SkyLight front/key now that it is visible so macOS/Firefox accepts it.
+                let _ = super::focus::focus_window_fast(pid, wid, raise);
+            }
             let _ = element.set_bool("AXMain", true);
             if raise {
                 element.perform("AXRaise");
             }
             tracing::debug!(
-                "ax focus pid={pid} wid={wid} raise={raise} total={:.2}ms",
+                "ax focus pid={pid} wid={wid} raise={raise} reassert={reassert_front} total={:.2}ms",
                 t0.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -845,11 +1182,10 @@ fn apply_move(
     let need_shadow =
         !req.off_screen && applied.shadow.get(&req.wid).copied().unwrap_or(true) != req.shadow;
     let need_size = !req.off_screen
-        && (req.size_changed
-            || applied
-                .size
-                .get(&req.wid)
-                .is_none_or(|&prev| !sizes_close(prev, target_size)));
+        && applied
+            .size
+            .get(&req.wid)
+            .is_none_or(|&prev| !sizes_close(prev, target_size));
 
     if !req.frame_changed && !need_alpha && !need_shadow && !need_size {
         return MoveOutcome {
@@ -955,7 +1291,20 @@ fn apply_move(
     }
 
     let t_pos = Instant::now();
-    let direct_used = direct.move_window(req.wid, pos.x as i32, pos.y as i32);
+    let direct_used = if !req.off_screen && req.is_animating && direct.can_slide() {
+        let moved = direct.move_window(req.wid, ax_pos.x as i32, ax_pos.y as i32);
+        let slid = moved && direct.slide_window(req.wid, pos.x as i32, pos.y as i32);
+        if slid {
+            applied.transformed.insert(req.wid);
+        }
+        slid
+    } else {
+        let moved = direct.move_window(req.wid, pos.x as i32, pos.y as i32);
+        if moved {
+            applied.transformed.remove(&req.wid);
+        }
+        moved
+    };
     if !direct_used {
         req.element.set_position(pos);
     }
@@ -1028,6 +1377,7 @@ mod tests {
             hide_corner,
             at_rest: false,
             direct_moves: false,
+            can_slide: false,
         }
     }
 
@@ -1064,10 +1414,12 @@ mod tests {
         assert!(off);
     }
 
-    /// Records direct moves, opacity, and shadow changes; succeeds only while `active`.
+    /// Records direct moves, slides, opacity, and shadow changes; succeeds only while `active`.
     struct FakeDirect {
         active: bool,
+        can_slide: bool,
         moves: Mutex<Vec<(CGWindowID, i32, i32)>>,
+        slides: Mutex<Vec<(CGWindowID, i32, i32)>>,
         opacities: Mutex<Vec<(CGWindowID, f32)>>,
         shadows: Mutex<Vec<(CGWindowID, bool)>>,
     }
@@ -1076,9 +1428,18 @@ mod tests {
         fn new(active: bool) -> Self {
             Self {
                 active,
+                can_slide: false,
                 moves: Mutex::new(Vec::new()),
+                slides: Mutex::new(Vec::new()),
                 opacities: Mutex::new(Vec::new()),
                 shadows: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_slide() -> Self {
+            Self {
+                can_slide: true,
+                ..Self::new(true)
             }
         }
     }
@@ -1115,6 +1476,19 @@ mod tests {
                 self.shadows.lock().unwrap().push((wid, shadow));
             }
             self.active
+        }
+
+        fn can_slide(&self) -> bool {
+            self.active && self.can_slide
+        }
+
+        fn slide_window(&self, wid: CGWindowID, x: i32, y: i32) -> bool {
+            if self.active && self.can_slide {
+                self.slides.lock().unwrap().push((wid, x, y));
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -1540,5 +1914,178 @@ mod tests {
             .insert(42, (applied, Instant::now()));
         assert!(mover.is_self_move_echo(42, CGRect::new(100.2, 99.8, 500.0, 400.0)));
         assert!(!mover.is_self_move_echo(42, dragged));
+    }
+
+    #[test]
+    fn direct_position_moves_run_synchronously_without_spawning_worker() {
+        let direct = Arc::new(FakeDirect::new(true));
+        let mut mover = WindowMover::with_direct_moves(direct.clone());
+        // Seed window 77 as already sized to 800x600.
+        mover.applied.lock().unwrap().size.insert(
+            77,
+            CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        // Park off-screen -> runs synchronously, zero worker thread spawned.
+        mover.set_frame(
+            555,
+            77,
+            AxElement::system_wide(),
+            CGRect::new(1799.0, 1168.0, 800.0, 600.0),
+            MoveOptions {
+                priority: MovePriority::Hidden,
+                is_animating: false,
+                off_screen: true,
+                opacity: 1.0,
+                shadow: true,
+                visible_rect: None,
+            },
+        );
+        // Slide back on-screen at the same size -> runs synchronously, already visible & opaque
+        // before `sync_focus_to_macos()` runs!
+        mover.set_frame(
+            555,
+            77,
+            AxElement::system_wide(),
+            CGRect::new(16.0, 54.0, 800.0, 600.0),
+            MoveOptions {
+                priority: MovePriority::FocusedVisible,
+                is_animating: true,
+                off_screen: false,
+                opacity: 0.9,
+                shadow: false,
+                visible_rect: None,
+            },
+        );
+        assert!(mover.workers.is_empty());
+        assert_eq!(
+            *direct.moves.lock().unwrap(),
+            vec![(77, 1799, 1168), (77, 16, 54)]
+        );
+        assert_eq!(
+            *direct.opacities.lock().unwrap(),
+            vec![(77, 0.0), (77, 0.9)]
+        );
+        assert_eq!(*direct.shadows.lock().unwrap(), vec![(77, false)]);
+    }
+
+    #[test]
+    fn worker_runs_visible_moves_before_focus_actions_and_focus_before_hidden_moves() {
+        let mut state = WorkerState::default();
+        state
+            .pending
+            .insert(1, dummy_req(1, MovePriority::Hidden, false, false, 1));
+        state
+            .pending
+            .insert(2, dummy_req(2, MovePriority::FocusedVisible, true, true, 2));
+        state.actions.push_back(FocusAction::Focus {
+            wid: 2,
+            element: AxElement::system_wide(),
+            raise: true,
+        });
+
+        // 1. Visible waking move runs FIRST so the window is on-screen & opaque before AXRaise.
+        let first = pick_next_worker_job(&mut state, 0.0, 0.0, None).unwrap();
+        assert!(matches!(first, Some(WorkerJob::Move(r)) if r.wid == 2));
+
+        // 2. Focus action runs SECOND (before hidden outgoing moves).
+        let second = pick_next_worker_job(&mut state, 0.0, 0.0, None).unwrap();
+        assert!(matches!(
+            second,
+            Some(WorkerJob::Action(FocusAction::Focus { wid: 2, .. }))
+        ));
+
+        // 3. Hidden outgoing move runs LAST.
+        let third = pick_next_worker_job(&mut state, 0.0, 0.0, None).unwrap();
+        assert!(matches!(third, Some(WorkerJob::Move(r)) if r.wid == 1));
+    }
+
+    #[test]
+    fn slide_window_animates_above_menu_bar_and_commits_backing_on_settle() {
+        let direct = Arc::new(FakeDirect::with_slide());
+        let mut mover = WindowMover::with_direct_moves(direct.clone());
+        let vis = CGRect::new(0.0, 38.0, 1800.0, 1131.0);
+        mover.applied.lock().unwrap().size.insert(
+            99,
+            CGSize {
+                width: 1768.0,
+                height: 1099.0,
+            },
+        );
+        // Start parked off-screen at the corner.
+        mover.set_frame(
+            42,
+            99,
+            AxElement::system_wide(),
+            CGRect::new(1799.0, 1168.0, 1768.0, 1099.0),
+            MoveOptions {
+                priority: MovePriority::Hidden,
+                is_animating: false,
+                off_screen: true,
+                opacity: 1.0,
+                shadow: true,
+                visible_rect: Some(vis),
+            },
+        );
+        // Mid-animation frame sliding down from above the menu bar (y = -400):
+        // places backing bounds safely on-screen ONCE (at y=38), then slides visually to (16, -400).
+        mover.set_frame(
+            42,
+            99,
+            AxElement::system_wide(),
+            CGRect::new(16.0, -400.0, 1768.0, 1099.0),
+            MoveOptions {
+                priority: MovePriority::FocusedVisible,
+                is_animating: true,
+                off_screen: false,
+                opacity: 1.0,
+                shadow: true,
+                visible_rect: Some(vis),
+            },
+        );
+        // Next animation frame at (16, 54): pure slide, zero backing move.
+        mover.set_frame(
+            42,
+            99,
+            AxElement::system_wide(),
+            CGRect::new(16.0, 54.0, 1768.0, 1099.0),
+            MoveOptions {
+                priority: MovePriority::FocusedVisible,
+                is_animating: true,
+                off_screen: false,
+                opacity: 1.0,
+                shadow: true,
+                visible_rect: Some(vis),
+            },
+        );
+        // Settled frame at the exact same (16, 54): MUST commit backing bounds via move_window
+        // and clear `transformed` even though `rect` didn't change!
+        mover.set_frame(
+            42,
+            99,
+            AxElement::system_wide(),
+            CGRect::new(16.0, 54.0, 1768.0, 1099.0),
+            MoveOptions {
+                priority: MovePriority::FocusedVisible,
+                is_animating: false,
+                off_screen: false,
+                opacity: 1.0,
+                shadow: true,
+                visible_rect: Some(vis),
+            },
+        );
+
+        assert!(mover.workers.is_empty());
+        assert!(!mover.is_transformed(99));
+        assert_eq!(
+            *direct.moves.lock().unwrap(),
+            vec![(99, 1799, 1168), (99, 16, 38), (99, 16, 54)]
+        );
+        assert_eq!(
+            *direct.slides.lock().unwrap(),
+            vec![(99, 16, -400), (99, 16, 54)]
+        );
     }
 }
