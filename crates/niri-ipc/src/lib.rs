@@ -119,6 +119,29 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// makiwm: reserve space along an output's edges for a bar, like a layer-shell surface's
+    /// exclusive zone. Windows tile inside what's left.
+    ///
+    /// Each value is the distance in logical points from that edge of the output (not from the
+    /// menu bar). It overlaps the menu bar and Dock insets rather than adding to them. The
+    /// reservation belongs to the connection: send it again to change it, zeros to drop it, or
+    /// close the connection and makiwm forgets it.
+    SetExclusiveZone {
+        /// Output name, as in [`Request::Outputs`].
+        output: String,
+        /// Reserved space at the top edge.
+        #[serde(default)]
+        top: f64,
+        /// Reserved space at the right edge.
+        #[serde(default)]
+        right: f64,
+        /// Reserved space at the bottom edge.
+        #[serde(default)]
+        bottom: f64,
+        /// Reserved space at the left edge.
+        #[serde(default)]
+        left: f64,
+    },
 }
 
 /// Reply from niri to client.

@@ -97,6 +97,16 @@ By default, **`Mod` is mapped to Option (`Alt`)** so native macOS `Cmd` shortcut
 | `makiwm msg event-stream` | Stream live `niri-ipc` events (`WorkspacesChanged`, `WindowsChanged`, `WindowFocusChanged`, `OverviewOpenedOrClosed`) |
 | `makiwm msg action <action>` | Trigger any niri action (e.g. `focus-column-right`, `set-column-width +10%`, `adjust-column-seam +5%`, `toggle-overview`) |
 
+### Status bars: reserving space
+
+A bar can keep windows from tiling under it, the way a layer-shell exclusive zone does on Wayland. On its IPC connection it sends, per output:
+
+```json
+{"SetExclusiveZone": {"output": "Built-in Retina Display", "top": 46}}
+```
+
+`top`, `right`, `bottom` and `left` are distances in points from that edge of the output (any you leave out are 0). They overlap the menu bar and Dock insets rather than adding to them, and `layout { struts { } }` and `gaps` still apply inside what's left. The reservation lasts as long as the connection: resend to change it, send zeros to drop it, and makiwm releases it when the bar disconnects or crashes. [noren](https://github.com/chauveaul/Noren) does this for every bar with `"exclusive": true` (its default).
+
 ## Configuration
 
 makiwm reads `$MAKIWM_CONFIG`, or `~/.config/makiwm/config.kdl` by default, using standard niri KDL syntax plus an optional top-level `macos { }` block:

@@ -2,6 +2,7 @@ mod cli;
 mod compat;
 mod config_loader;
 mod daemon;
+mod exclusive_zone;
 mod hotkeys;
 mod ipc;
 mod logging;

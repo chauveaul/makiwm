@@ -20,7 +20,8 @@ use niri_ipc::{Event as IpcEvent, PickedColor, Reply, Request, Response};
 use objc2::MainThreadMarker;
 
 use crate::config_loader::{resolve_config_path, ConfigWatcher};
-use crate::ipc::{self, IpcEventTracker, IpcServer, MAKIWM_SOCKET_ENV};
+use crate::exclusive_zone::{Zone, Zones};
+use crate::ipc::{self, IpcEventTracker, IpcMessage, IpcServer, MAKIWM_SOCKET_ENV};
 use crate::mac_window::MacWindow;
 use crate::overlays::{OverlayFlags, Overlays};
 use crate::platform::ax::{self, AxElement, WindowKind};
@@ -135,6 +136,8 @@ struct DaemonState {
     ax_ready: bool,
     ipc_server: Option<IpcServer>,
     ipc_events: IpcEventTracker,
+    /// Space bars reserve along output edges (`SetExclusiveZone`), per IPC client.
+    exclusive_zones: Zones,
     gestures: Option<TrackpadGestures>,
     watcher: Option<WindowWatcher>,
     event_tap: Option<EventTap>,
@@ -206,6 +209,7 @@ impl DaemonState {
             ax_ready: ax::is_trusted(false),
             ipc_server: None,
             ipc_events: IpcEventTracker::default(),
+            exclusive_zones: Zones::default(),
             gestures: None,
             watcher: None,
             event_tap: None,
@@ -290,7 +294,11 @@ impl DaemonState {
 
         for disp in current {
             let geo = cg_rect_to_logical(disp.frame);
-            let work = cg_rect_to_logical(disp.visible_frame);
+            let work = cg_rect_to_logical(self.exclusive_zones.work_area(
+                &disp.name,
+                disp.frame,
+                disp.visible_frame,
+            ));
             if let (Some(old_disp), Some(out)) = (
                 self.displays.get_mut(&disp.name),
                 self.wm.outputs.get(&disp.name),
@@ -1866,7 +1874,17 @@ impl DaemonState {
             Some(ref srv) => std::iter::from_fn(|| srv.try_recv()).collect(),
             None => return,
         };
-        for req in pending {
+        for msg in pending {
+            let req = match msg {
+                IpcMessage::Request(req) => req,
+                IpcMessage::Closed(client) => {
+                    if self.exclusive_zones.drop_client(client) {
+                        tracing::info!("IPC client {client} closed; releasing its exclusive zones");
+                        self.apply_exclusive_zones();
+                    }
+                    continue;
+                }
+            };
             if let Some(sub_tx) = req.event_stream_tx {
                 let _ = req.reply_tx.send(Ok(Response::Handled));
                 let initial = ipc::initial_stream_events(&self.wm);
@@ -1877,12 +1895,57 @@ impl DaemonState {
                 match req.request {
                     Request::PickWindow => self.start_pick(PendingPick::Window(req.reply_tx)),
                     Request::PickColor => self.start_pick(PendingPick::Color(req.reply_tx)),
+                    Request::SetExclusiveZone {
+                        output,
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    } => {
+                        let reply = if self.displays.contains_key(&output) {
+                            let zone = Zone::new(top, right, bottom, left);
+                            if self.exclusive_zones.set(req.client, &output, zone) {
+                                tracing::info!(
+                                    "IPC client {} reserves {zone:?} on {output:?}",
+                                    req.client
+                                );
+                                self.apply_exclusive_zones();
+                            }
+                            Ok(Response::Handled)
+                        } else {
+                            Err(format!("no output named {output:?}"))
+                        };
+                        let _ = req.reply_tx.send(reply);
+                    }
                     other => {
                         let reply = self.handle_ipc_request(other);
                         let _ = req.reply_tx.send(reply);
                     }
                 }
             }
+        }
+    }
+
+    /// Recomputes every output's working area after a reservation changed, and re-tiles.
+    fn apply_exclusive_zones(&mut self) {
+        let mut changed = false;
+        for disp in self.displays.values() {
+            let Some(out) = self.wm.outputs.get(&disp.name) else {
+                continue;
+            };
+            let work = cg_rect_to_logical(self.exclusive_zones.work_area(
+                &disp.name,
+                disp.frame,
+                disp.visible_frame,
+            ));
+            if out.working_area() != work {
+                out.set_working_area(work);
+                self.wm.layout.update_output_size(out);
+                changed = true;
+            }
+        }
+        if changed {
+            self.commit_and_sync(false);
         }
     }
 

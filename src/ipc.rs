@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -48,13 +49,23 @@ pub struct IncomingRequest {
     pub reply_tx: Sender<Reply>,
     /// Populated only for `Request::EventStream`: initial snapshot events to send immediately.
     pub event_stream_tx: Option<Sender<String>>,
+    /// The connection it came on, for state that lives as long as the client
+    /// (`Request::SetExclusiveZone`).
+    pub client: u64,
+}
+
+/// What the socket threads hand the daemon's main loop.
+pub enum IpcMessage {
+    Request(IncomingRequest),
+    /// A client hung up: drop whatever it held.
+    Closed(u64),
 }
 
 /// Background Unix socket server forwarding decoded `Request`s onto the daemon's main loop
 /// and broadcasting `niri_ipc::Event` JSON lines to all active `EventStream` subscribers.
 pub struct IpcServer {
     path: PathBuf,
-    rx: Receiver<IncomingRequest>,
+    rx: Receiver<IpcMessage>,
     subscribers: Arc<Mutex<Vec<Sender<String>>>>,
 }
 
@@ -81,12 +92,19 @@ impl IpcServer {
             .name("makiwm-ipc-accept".into())
             .spawn(move || {
                 tracing::info!("IPC listening on {}", sock_path.display());
+                let next_client = AtomicU64::new(1);
                 for stream in listener.incoming() {
                     match stream {
                         Ok(stream) => {
                             let tx = tx.clone();
                             let waker = waker.clone();
-                            thread::spawn(move || handle_client(stream, tx, waker));
+                            let client = next_client.fetch_add(1, Ordering::Relaxed);
+                            thread::spawn(move || {
+                                handle_client(stream, client, &tx, &waker);
+                                if tx.send(IpcMessage::Closed(client)).is_ok() {
+                                    waker.wake();
+                                }
+                            });
                         }
                         Err(err) => {
                             tracing::debug!("IPC accept error: {err}");
@@ -107,8 +125,8 @@ impl IpcServer {
         &self.path
     }
 
-    /// Drains all queued IPC requests without blocking.
-    pub fn try_recv(&self) -> Option<IncomingRequest> {
+    /// Drains all queued IPC messages without blocking.
+    pub fn try_recv(&self) -> Option<IpcMessage> {
         self.rx.try_recv().ok()
     }
 
@@ -149,7 +167,7 @@ impl Drop for IpcServer {
     }
 }
 
-fn handle_client(stream: UnixStream, tx: Sender<IncomingRequest>, waker: RunLoopWaker) {
+fn handle_client(stream: UnixStream, client: u64, tx: &Sender<IpcMessage>, waker: &RunLoopWaker) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -181,11 +199,12 @@ fn handle_client(stream: UnixStream, tx: Sender<IncomingRequest>, waker: RunLoop
             let (reply_tx, reply_rx) = mpsc::channel();
             let (ev_tx, ev_rx) = mpsc::channel::<String>();
             if tx
-                .send(IncomingRequest {
+                .send(IpcMessage::Request(IncomingRequest {
                     request,
                     reply_tx,
                     event_stream_tx: Some(ev_tx),
-                })
+                    client,
+                }))
                 .is_err()
             {
                 break;
@@ -215,11 +234,12 @@ fn handle_client(stream: UnixStream, tx: Sender<IncomingRequest>, waker: RunLoop
 
         let (reply_tx, reply_rx) = mpsc::channel();
         if tx
-            .send(IncomingRequest {
+            .send(IpcMessage::Request(IncomingRequest {
                 request,
                 reply_tx,
                 event_stream_tx: None,
-            })
+                client,
+            }))
             .is_err()
         {
             break;
@@ -399,7 +419,9 @@ pub fn handle_query_request<W: LayoutElement<Id = u64> + WindowInfo>(
         )),
         Request::Layers => Ok(Response::Layers(Vec::new())),
         Request::Casts => Ok(Response::Casts(Vec::new())),
-        Request::Action(_) | Request::EventStream => return None,
+        Request::Action(_) | Request::EventStream | Request::SetExclusiveZone { .. } => {
+            return None
+        }
         other => Err(format!("request not supported on macOS yet: {other:?}")),
     };
     Some(reply)
