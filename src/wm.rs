@@ -18,8 +18,9 @@ use niri_config::binds::Action;
 use niri_config::window_rule::Match;
 use niri_config::{Config, MruDirection, MruFilter, MruScope, PresetSize, WorkspaceReference};
 
-use crate::mru::{sort_by_recency, FocusHistory, Switcher, SwitcherEntry};
+use crate::mru::{sort_by_recency, AwayReason, FocusHistory, Switcher, SwitcherEntry};
 use crate::platform::gestures::GestureEvent;
+use crate::session::LayoutSpot;
 
 /// Inputs to `compute_window_rules`, free of macOS types so rules can be unit-tested.
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +106,18 @@ pub enum ActiveDrag {
         start_x: f64,
         start_y: f64,
     },
+}
+
+/// A window out of the layout that the switcher still offers: see [`Wm::set_away`].
+#[derive(Debug, Clone)]
+pub struct AwayWindow {
+    pub reason: AwayReason,
+    pub pid: i32,
+    pub app_id: Option<String>,
+    pub title: String,
+    pub size: Size<i32, Logical>,
+    /// Where it sat in the layout, to put it back there when it returns.
+    pub spot: Option<LayoutSpot>,
 }
 
 /// Snapshot of a window's identity and placement used by [`FocusSyncTracker`].
@@ -517,6 +530,12 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
     /// A window was picked while focus was outside the layout, so the platform must focus it
     /// even if it's already the layout's focused window.
     refocus_requested: bool,
+    /// While focus is outside the layout: the window macOS focused, if makiwm knows it.
+    outside_window: Option<u64>,
+    /// Windows out of the layout that the switcher still offers (MAKI-57).
+    pub away: HashMap<u64, AwayWindow>,
+    /// A window picked in the switcher that's away: the platform brings it back.
+    restore_requested: Option<u64>,
     pub hotkey_overlay_open: bool,
     pub active_drag: Option<ActiveDrag>,
 }
@@ -547,6 +566,9 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             last_switcher_scope: MruScope::All,
             focus_outside_layout: false,
             refocus_requested: false,
+            outside_window: None,
+            away: HashMap::new(),
+            restore_requested: None,
             hotkey_overlay_open: !config.hotkey_overlay.skip_at_startup,
             active_drag: None,
         }
@@ -898,9 +920,63 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             .remove_window(&id, makiwm_layout::Transaction::new());
         self.focus_history.forget(id);
         self.urgent.remove(&id);
+        self.away.remove(&id);
+        if self.outside_window == Some(id) {
+            self.outside_window = None;
+        }
         if let Some(switcher) = &mut self.switcher {
             switcher.remove(id);
         }
+    }
+
+    /// Takes window `id` out of the layout for a reason it comes back from (minimized, hidden,
+    /// full screen), keeping it in the switcher and in the recent-use order, and remembering
+    /// where it sat (MAKI-57). Returns `false` if it wasn't in the layout.
+    pub fn set_away(&mut self, id: u64, reason: AwayReason) -> bool {
+        let spot = self.layout_spot(id);
+        let Some((win, _)) = self.layout.find_window_and_output(&id) else {
+            return false;
+        };
+        let away = AwayWindow {
+            reason,
+            pid: win.pid().unwrap_or_default(),
+            app_id: win.app_id().map(str::to_owned),
+            title: win.title().to_owned(),
+            size: win.size(),
+            spot,
+        };
+        self.layout
+            .remove_window(&id, makiwm_layout::Transaction::new());
+        self.urgent.remove(&id);
+        self.away.insert(id, away);
+        true
+    }
+
+    /// Records a window found already outside the layout (minimized, its app hidden, or in
+    /// full screen when makiwm first saw it), so the switcher offers it. One already away keeps
+    /// the spot it left.
+    pub fn add_away(&mut self, id: u64, away: AwayWindow) {
+        if self.layout.has_window(&id) {
+            return;
+        }
+        self.away
+            .entry(id)
+            .and_modify(|a| {
+                a.reason = away.reason;
+                a.title.clone_from(&away.title);
+            })
+            .or_insert(away);
+    }
+
+    /// Window `id` is back in the layout (or gone): it's no longer away. Returns what was known
+    /// about it, its spot included.
+    pub fn take_away(&mut self, id: u64) -> Option<AwayWindow> {
+        self.away.remove(&id)
+    }
+
+    /// A picked window that's away, for the platform to bring back. Clears the request.
+    pub fn take_restore_request(&mut self) -> Option<u64> {
+        self.restore_requested.take()
     }
 
     pub fn is_urgent(&self, id: u64) -> bool {
@@ -931,16 +1007,6 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         self.set_window_urgent(id, next)
     }
 
-    /// The window that really has focus: the layout's focused window, or none while macOS
-    /// focus is on a window outside the layout.
-    pub fn focused_window(&self) -> Option<u64> {
-        if self.focus_outside_layout {
-            None
-        } else {
-            self.layout.focus_window_id().copied()
-        }
-    }
-
     pub fn is_focus_outside_layout(&self) -> bool {
         self.focus_outside_layout
     }
@@ -949,6 +1015,25 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
     /// focused window either way, as the one to go back to.
     pub fn set_focus_outside_layout(&mut self, outside: bool) {
         self.focus_outside_layout = outside;
+        if !outside {
+            self.outside_window = None;
+        }
+    }
+
+    /// While focus is outside the layout, the window macOS focused. When it's one the switcher
+    /// offers (a full-screen window), it counts as the current window for the recent-use order.
+    pub fn set_outside_window(&mut self, id: Option<u64>) {
+        self.outside_window = id;
+    }
+
+    /// The window the user is in for the recent-use order and the switcher: the layout's
+    /// focused window, or an away window macOS focused (a full-screen one).
+    pub fn current_window(&self) -> Option<u64> {
+        if self.focus_outside_layout {
+            self.outside_window.filter(|id| self.away.contains_key(id))
+        } else {
+            self.layout.focus_window_id().copied()
+        }
     }
 
     /// Whether a window was picked that the platform must focus even if the layout's focus
@@ -975,7 +1060,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
     /// that is due. Also clears urgency when focus moves onto an urgent window.
     pub fn track_focus(&mut self, config: &Config, now: Instant) {
         let debounce = Duration::from_millis(u64::from(config.recent_windows.debounce_ms));
-        let focused = self.focused_window();
+        let focused = self.current_window();
         if focused != self.last_focused_for_urgency {
             self.last_focused_for_urgency = focused;
             if let Some(id) = focused {
@@ -1014,7 +1099,11 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             } => self.mru_advance(direction, scope, filter, config, now),
             Action::MruConfirm => {
                 if let Some(id) = self.close_switcher().and_then(|s| s.current()) {
-                    self.activate_picked(id);
+                    if self.away.contains_key(&id) {
+                        self.restore_requested = Some(id);
+                    } else {
+                        self.activate_picked(id);
+                    }
                 }
             }
             Action::MruCancel => {
@@ -1446,7 +1535,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
     /// optionally of the focused window's app.
     fn focus_window_previous(&mut self, scope: MruScope, filter: MruFilter) {
         // With focus outside the layout, the layout's focused window is the one to go back to.
-        let current = self.focused_window();
+        let current = self.current_window();
         let current_app = current
             .filter(|_| filter == MruFilter::AppId)
             .and_then(|id| self.layout.find_window_and_output(&id))
@@ -1532,7 +1621,7 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         // The first entry is the focused window, so step to the next one. With nothing focused,
         // or focus on a window outside the layout (a fullscreen browser, another desktop), the
         // first entry is already the window to go back to.
-        let keep_first = direction == MruDirection::Forward && self.focused_window().is_none();
+        let keep_first = direction == MruDirection::Forward && self.current_window().is_none();
         if !keep_first {
             switcher.advance(direction, None);
         }
@@ -1559,8 +1648,29 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
                     title: win.title().to_owned(),
                     on_current_output,
                     on_current_workspace,
+                    away: None,
                 });
             }
+        }
+        let active_ws = self.layout.active_workspace().map(|ws| ws.id());
+        for (&id, away) in &self.away {
+            let on_current_output = away
+                .spot
+                .as_ref()
+                .is_some_and(|s| s.output() == active_output.name());
+            let on_current_workspace = on_current_output
+                && away
+                    .spot
+                    .as_ref()
+                    .is_some_and(|s| Some(s.workspace()) == active_ws);
+            entries.push(SwitcherEntry {
+                id,
+                app_id: away.app_id.clone(),
+                title: away.title.clone(),
+                on_current_output,
+                on_current_workspace,
+                away: Some(away.reason),
+            });
         }
         sort_by_recency(&mut entries, &self.focus_history);
         entries
@@ -2182,6 +2292,122 @@ pub(crate) mod tests {
             h.wm.focus_history.stamp(2) > before,
             "coming back to 2 from outside restamps it"
         );
+    }
+
+    fn columns(h: &Harness) -> Vec<Vec<u64>> {
+        h.wm.layout
+            .active_workspace()
+            .unwrap()
+            .scrolling()
+            .columns()
+            .map(|c| c.tiles().map(|(t, _)| *t.window().id()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn minimized_window_stays_in_the_switcher_and_comes_back_to_its_spot() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "web");
+        h.open(3, "chat");
+        h.wm.layout.activate_window(&2);
+        h.settle();
+        h.wm.layout.activate_window(&3);
+        h.settle();
+
+        assert!(h.wm.set_away(2, AwayReason::Minimized));
+        h.settle();
+        assert!(!h.wm.layout.has_window(&2));
+        assert_eq!(h.focused(), Some(3));
+
+        h.run(advance());
+        let sw = h.wm.switcher.as_ref().unwrap();
+        assert_eq!(sw.visible().map(|e| e.id).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!(
+            sw.visible().find(|e| e.id == 2).unwrap().away,
+            Some(AwayReason::Minimized)
+        );
+        assert_eq!(sw.current(), Some(2), "keeps its place in the recent order");
+        // Same workspace as before it left, so it's listed in workspace scope too.
+        assert!(
+            sw.visible()
+                .find(|e| e.id == 2)
+                .unwrap()
+                .on_current_workspace
+        );
+
+        h.run(Action::MruConfirm);
+        assert_eq!(h.wm.take_restore_request(), Some(2));
+        assert_eq!(h.wm.take_restore_request(), None);
+        assert_eq!(h.focused(), Some(3), "the platform brings it back first");
+
+        // It comes back as a new window at the end, then returns to where it was.
+        h.open(2, "web");
+        let away = h.wm.take_away(2).expect("still listed as away");
+        h.wm.return_to_spot(2, away.spot.as_ref().unwrap(), &h.config, h.now);
+        h.settle();
+        assert_eq!(columns(&h), [vec![1], vec![2], vec![3]]);
+        assert_eq!(h.focused(), Some(2));
+        assert!(h.wm.away.is_empty());
+    }
+
+    #[test]
+    fn full_screen_window_is_the_current_one_while_focused() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        h.open(2, "web");
+        h.wm.set_away(2, AwayReason::Fullscreen);
+        h.wm.set_focus_outside_layout(true);
+        h.wm.set_outside_window(Some(2));
+        h.settle();
+        assert_eq!(h.wm.current_window(), Some(2));
+
+        // Option+Tab from the full-screen window goes back to the tiled one.
+        h.run(advance());
+        let sw = h.wm.switcher.as_ref().unwrap();
+        assert_eq!(sw.visible().map(|e| e.id).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(sw.current(), Some(1));
+        h.run(Action::MruConfirm);
+        assert_eq!(h.wm.take_restore_request(), None);
+        assert!(h.wm.take_refocus_request());
+
+        // Closing it while away drops it from the switcher for good.
+        h.wm.remove_window(2);
+        assert!(h.wm.away.is_empty());
+        assert_eq!(h.wm.current_window(), Some(1));
+    }
+
+    #[test]
+    fn windows_found_away_are_listed_without_a_spot() {
+        let mut h = Harness::new("", &["A"]);
+        h.open(1, "term");
+        let away = AwayWindow {
+            reason: AwayReason::Hidden,
+            pid: 7,
+            app_id: Some("notes".into()),
+            title: "Notes".into(),
+            size: Size::from((800, 600)),
+            spot: None,
+        };
+        h.wm.add_away(5, away.clone());
+        // Seen again (say, minimized while its app was hidden): the reason follows.
+        h.wm.add_away(
+            5,
+            AwayWindow {
+                reason: AwayReason::Minimized,
+                ..away.clone()
+            },
+        );
+        // A window in the layout is never listed as away.
+        h.wm.add_away(1, away);
+        assert_eq!(h.wm.away.len(), 1);
+        assert_eq!(h.wm.away[&5].reason, AwayReason::Minimized);
+
+        h.run(advance());
+        let sw = h.wm.switcher.as_ref().unwrap();
+        assert_eq!(sw.visible().map(|e| e.id).collect::<Vec<_>>(), [1, 5]);
+        let entry = sw.visible().find(|e| e.id == 5).unwrap();
+        assert!(!entry.on_current_output && !entry.on_current_workspace);
     }
 
     #[test]

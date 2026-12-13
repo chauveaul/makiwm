@@ -529,6 +529,16 @@ pub struct LayoutSpot {
     column: Option<ColumnSpot>,
 }
 
+impl LayoutSpot {
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+
+    pub fn workspace(&self) -> WorkspaceId {
+        self.workspace
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ColumnSpot {
     /// Column index on the workspace, from 0.

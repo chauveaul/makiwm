@@ -6,7 +6,9 @@ with the installed makiwm running on the built-in display. Evidence comes from t
 (build one with `swiftc -O <file>.swift -F /System/Library/PrivateFrameworks -framework SkyLight`).
 
 > **Status:** the branch `maki-53-switcher-investigation` fixes R2 (MAKI-54), R4 (MAKI-56) and
-> R9 (MAKI-61); see "Fixed on this branch" at the end. The rest is still open.
+> R9 (MAKI-61); see "Fixed on this branch" at the end. R3 (MAKI-55), R5 (MAKI-57), R6
+> (MAKI-58), R8 (MAKI-60) and R10 (MAKI-62) are fixed later; see "Fixed afterwards". R1 and R7
+> (MAKI-59) are still open.
 
 ## TL;DR
 
@@ -210,3 +212,29 @@ flakiness), then R3, R5, R6, R8. R7 is a product decision.
   For the Gecko question (1.7): a destroy notification that resolves to a window whose element
   still answers is logged as "an element resolving to it was destroyed, but the window still
   answers". If Zen windows disappear with that reason, 1.7 is confirmed.
+
+## Fixed afterwards
+
+- **R3 / MAKI-55: the tap callback returns at once.** It only matches binds and decides what to
+  swallow. Events are queued (`TapQueue`, pointer updates coalesced) and handled by a run-loop
+  source on the next turn, or by the frame tick if the state is busy. This keeps makiwm's own work
+  from holding the event that started it. A main-thread stall still delays the events that come
+  in during it, so R2 still matters.
+- **R5 / MAKI-57: minimized, hidden and full-screen windows stay in the switcher.** They leave
+  the layout but stay in `Wm::away`, keeping their recent-use stamp and their spot. The switcher
+  lists them with "(minimized)", "(hidden)" or "(full screen)". Picking one unminimizes it,
+  unhides its app or shows its full-screen Space. When it comes back, it returns to its spot and
+  gets focus. Windows already minimized or in full screen at startup are listed too, without a
+  spot. A full-screen window that has focus counts as the current window, so Option+Tab from it
+  goes back to the previous one.
+- **R6 / MAKI-58: windows that weren't ready get another look.** `try_inspect_window` tells a
+  window still being set up (no role or subrole yet, position locked, no frame, under 50×50)
+  apart from one makiwm never manages. The daemon looks again about 100 ms, 600 ms and 2.6 s
+  later. Apps that time out during a scan were already retried by MAKI-54.
+- **R8 / MAKI-60: guards adapt.** Each focus request has a deadline: 750 ms, or 1.5× how long the
+  app last took to confirm (up to 2.5 s), extended to 1 s past any Space change. A late
+  confirmation is recognized and teaches the app's latency. A click or Command shortcut that went
+  to macOS makes the next focus change the user's, so it's never re-asserted.
+- **R10 / MAKI-62:** the layout snapshot saves the recent-use order and restores it. The switcher
+  reopens on all windows unless `macos { switcher-keep-scope true }` is set.
+

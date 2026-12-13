@@ -23,6 +23,7 @@ use crate::config_loader::{resolve_config_path, ConfigWatcher};
 use crate::exclusive_zone::{Zone, Zones};
 use crate::ipc::{self, IpcEventTracker, IpcMessage, IpcServer, MAKIWM_SOCKET_ENV};
 use crate::mac_window::MacWindow;
+use crate::mru::AwayReason;
 use crate::overlays::{OverlayFlags, Overlays};
 use crate::platform::ax::{self, AxElement, WindowKind};
 use crate::platform::banner::BannerKind;
@@ -43,8 +44,10 @@ use crate::platform::windows::{
 use crate::platform::workspace_hud::WorkspaceHudInfo;
 use crate::platform::{RunLoopSource, RunLoopTimer};
 use crate::plugin_cmd::DockReloader;
-use crate::session::{self, LayoutSnapshot, LayoutSpot};
-use crate::wm::{hit_placement, ExternalFocusAction, FocusSyncTracker, FocusTarget, Wm};
+use crate::session::{self, LayoutSnapshot};
+use crate::wm::{
+    hit_placement, AwayWindow, ExternalFocusAction, FocusSyncTracker, FocusTarget, Wm,
+};
 
 enum PendingPick {
     Window(std::sync::mpsc::Sender<Reply>),
@@ -106,9 +109,12 @@ struct DaemonState {
     dry_run: bool,
     last_focused_wid: Option<u64>,
     native_fullscreen_focused: bool,
-    /// Where each window that went native full screen sat in the layout, to put it back there
-    /// when it returns (MAKI-71).
-    fullscreen_spots: HashMap<u64, LayoutSpot>,
+    /// Elements of the windows the switcher lists while they're out of the layout (minimized,
+    /// hidden, native full screen), to bring them back when picked (MAKI-57). Where they sat is
+    /// kept in `wm.away`, so they return to their spot (MAKI-71).
+    away_elements: HashMap<u64, AxElement>,
+    /// A window brought back from the switcher, to focus once it's in the layout again.
+    focus_on_return: Option<(u64, Instant)>,
     /// A focus action pressed in a native full-screen app takes the app out of full screen
     /// first; the actions wait here until its window is back in the layout (MAKI-71).
     fullscreen_exit: Option<FullscreenExit>,
@@ -122,7 +128,7 @@ struct DaemonState {
     set_aside: HashMap<u64, pid_t>,
     /// Windows that left the layout for native macOS fullscreen, mapped to their owning PID so we
     /// keep polling for their return even if `AXPosition` stays temporarily locked past
-    /// `SPACE_RESCAN_DELAY` (their previous spot is held in `fullscreen_spots`).
+    /// `SPACE_RESCAN_DELAY` (their previous spot is held in `wm.away`).
     native_fullscreen_windows: HashMap<u64, pid_t>,
     last_fs_poll: Instant,
     layout_path: Option<PathBuf>,
@@ -195,7 +201,8 @@ impl DaemonState {
             dry_run,
             last_focused_wid: None,
             native_fullscreen_focused: false,
-            fullscreen_spots: HashMap::new(),
+            away_elements: HashMap::new(),
+            focus_on_return: None,
             fullscreen_exit: None,
             focus_tracker: FocusSyncTracker::default(),
             last_config_poll: Instant::now(),
@@ -391,10 +398,7 @@ impl DaemonState {
         let sys_focused = windows::system_focused_window().map(|(_, wid)| wid as u64);
 
         for w in discovered {
-            if w.is_minimized || w.is_native_fullscreen {
-                continue;
-            }
-            self.add_discovered_window(w, true);
+            self.take_in(w, true);
         }
 
         if self.config.macos.restore_layout {
@@ -469,11 +473,149 @@ impl DaemonState {
         );
         self.wm.adopt_window(mac_win, is_dialog, is_at_startup);
         self.native_fullscreen_windows.remove(&id);
-        if let Some(spot) = self.fullscreen_spots.remove(&id) {
-            tracing::debug!("window {id} is back from native fullscreen: returning it to {spot:?}");
-            self.wm
-                .return_to_spot(id, &spot, &self.config, Instant::now());
-            self.mover.invalidate_window(wid);
+        self.away_elements.remove(&id);
+        if let Some(away) = self.wm.take_away(id) {
+            if let Some(spot) = away.spot {
+                tracing::debug!(
+                    "window {id} is back ({}): returning it to {spot:?}",
+                    away.reason.label()
+                );
+                self.wm
+                    .return_to_spot(id, &spot, &self.config, Instant::now());
+                self.mover.invalidate_window(wid);
+            }
+        }
+    }
+
+    /// Adds a discovered window to the layout, or, if it's minimized or in native full screen,
+    /// lists it in the switcher as away (MAKI-57). Returns whether the layout changed.
+    fn take_in(&mut self, w: DiscoveredWindow, is_at_startup: bool) -> bool {
+        if !w.is_minimized && !w.is_native_fullscreen {
+            let id = w.wid as u64;
+            if self.wm.layout.has_window(&id) {
+                return false;
+            }
+            self.add_discovered_window(w, is_at_startup);
+            return self.wm.layout.has_window(&id);
+        }
+        let id = w.wid as u64;
+        if self.wm.layout.has_window(&id) {
+            return false;
+        }
+        let reason = if w.is_native_fullscreen {
+            // Watched until it leaves full screen, then adopted.
+            self.native_fullscreen_windows.entry(id).or_insert(w.pid);
+            AwayReason::Fullscreen
+        } else {
+            AwayReason::Minimized
+        };
+        self.wm.add_away(
+            id,
+            AwayWindow {
+                reason,
+                pid: w.pid,
+                app_id: (!w.app_id.is_empty()).then(|| w.app_id.clone()),
+                title: w.title.clone(),
+                size: Size::from((
+                    w.frame.size.width.round().max(1.0) as i32,
+                    w.frame.size.height.round().max(1.0) as i32,
+                )),
+                spot: None,
+            },
+        );
+        self.away_elements.insert(id, w.element);
+        false
+    }
+
+    /// Takes a window out of the layout for a reason it comes back from, keeping it in the
+    /// switcher with its place in the recent order and in the layout (MAKI-57).
+    fn send_away(&mut self, id: u64, reason: AwayReason, why: &str) {
+        let Some((win, _)) = self.wm.layout.find_window_and_output(&id) else {
+            return;
+        };
+        tracing::info!(
+            "window {id} ({} {:?}) left the layout: {why} (still in the switcher)",
+            win.app_id,
+            win.title
+        );
+        let element = win.element.clone();
+        self.mover.forget_window(id as CGWindowID);
+        if self.wm.set_away(id, reason) {
+            self.away_elements.insert(id, element);
+        }
+        if self.last_focused_wid == Some(id) {
+            self.last_focused_wid = None;
+        }
+    }
+
+    /// Forgets a window listed as away: it closed, or its app quit.
+    fn forget_away(&mut self, id: u64, why: &str) {
+        if let Some(away) = self.wm.away.get(&id) {
+            tracing::info!(
+                "window {id} ({:?} {:?}), {}, is gone: {why}",
+                away.app_id,
+                away.title,
+                away.reason.label()
+            );
+        }
+        self.wm.remove_window(id);
+        self.away_elements.remove(&id);
+        self.native_fullscreen_windows.remove(&id);
+    }
+
+    /// Brings back an away window picked in the switcher (MAKI-57): unminimizes it, unhides
+    /// its app, or shows its full-screen Space. A window that comes back to the layout returns
+    /// to its spot and gets focus there.
+    fn bring_back(&mut self, id: u64) {
+        let (Some(away), Some(element)) = (
+            self.wm.away.get(&id).cloned(),
+            self.away_elements.get(&id).cloned(),
+        ) else {
+            return;
+        };
+        tracing::info!(
+            "bringing back window {id} ({:?}), {}",
+            away.title,
+            away.reason.label()
+        );
+        match away.reason {
+            AwayReason::Minimized => {
+                if windows::app_is_hidden(away.pid) {
+                    windows::unhide_app(away.pid);
+                }
+                let err = element.set_bool("AXMinimized", false);
+                if err != kAXErrorSuccess {
+                    tracing::warn!("couldn't unminimize window {id} (AX error {err})");
+                }
+                self.focus_on_return = Some((id, Instant::now()));
+            }
+            AwayReason::Hidden => {
+                if !windows::unhide_app(away.pid) {
+                    tracing::warn!("couldn't unhide the app of window {id} (pid {})", away.pid);
+                }
+                self.focus_on_return = Some((id, Instant::now()));
+            }
+            AwayReason::Fullscreen => {
+                // macOS shows the window's own Space; focus stays outside the layout, on it.
+                self.wm.set_focus_outside_layout(true);
+                self.wm.set_outside_window(Some(id));
+                self.dispatch_focus(away.pid, id as CGWindowID, element, true);
+            }
+        }
+    }
+
+    /// Focuses a window brought back from the switcher once it's in the layout again; other
+    /// windows of its app coming back with it would otherwise take focus.
+    fn apply_focus_on_return(&mut self) {
+        let Some((id, at)) = self.focus_on_return else {
+            return;
+        };
+        if at.elapsed() > FOCUS_ON_RETURN_TIMEOUT {
+            self.focus_on_return = None;
+        } else if self.wm.layout.has_window(&id) {
+            self.focus_on_return = None;
+            self.wm.layout.activate_window(&id);
+            self.wm.set_focus_outside_layout(false);
         }
     }
 
@@ -485,6 +627,9 @@ impl DaemonState {
     /// to macOS mover threads (unless `dry_run` is true).
     fn commit_and_sync(&mut self, sync_os_focus: bool) {
         self.clock.clear();
+        let returning = self.focus_on_return.is_some();
+        self.apply_focus_on_return();
+        let sync_os_focus = sync_os_focus || (returning && self.focus_on_return.is_none());
         self.commit_pending_windows();
 
         self.wm.layout.advance_animations();
@@ -917,11 +1062,15 @@ impl DaemonState {
         pid: pid_t,
         wid: Option<CGWindowID>,
     ) {
-        if pid == std::process::id() as pid_t || self.wm.is_focus_outside_layout() {
+        if pid == std::process::id() as pid_t {
             return;
         }
-        tracing::debug!("focus left the layout ({source}): pid={pid} wid={wid:?}");
+        if !self.wm.is_focus_outside_layout() {
+            tracing::debug!("focus left the layout ({source}): pid={pid} wid={wid:?}");
+        }
         self.wm.set_focus_outside_layout(true);
+        // A full-screen window the switcher lists then counts as the current one.
+        self.wm.set_outside_window(wid.map(u64::from));
         self.wm.track_focus(&self.config, Instant::now());
     }
 
@@ -933,8 +1082,8 @@ impl DaemonState {
         if !self.wm.layout.has_window(&id) {
             let (app_id, app_name) = windows::app_info_for_pid(pid);
             match windows::try_inspect_window(pid, &app_id, &app_name, element.clone()) {
-                Ok(w) if !w.is_minimized && !w.is_native_fullscreen => {
-                    self.add_discovered_window(w, false);
+                Ok(w) => {
+                    self.take_in(w, false);
                 }
                 Err(windows::Rejection::NotReady) => {
                     self.schedule_reinspection(pid, element, 0, &app_name);
@@ -984,6 +1133,16 @@ impl DaemonState {
                 self.native_fullscreen_windows
                     .retain(|_, owner| *owner != pid);
                 self.reinspections.retain(|r| r.pid != pid);
+                let away: Vec<u64> = self
+                    .wm
+                    .away
+                    .iter()
+                    .filter(|(_, a)| a.pid == pid)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in away {
+                    self.forget_away(id, "its app quit");
+                }
                 self.remove_windows_for_pid(pid, "its app quit");
                 self.mover.remove_app(pid);
                 self.commit_and_sync(true);
@@ -1020,7 +1179,15 @@ impl DaemonState {
                 }
             }
             WindowEvent::AppHidden(pid) => {
-                self.remove_windows_for_pid(pid, "its app was hidden");
+                let mut hidden = Vec::new();
+                self.wm.layout.with_windows(|w, _, _, _| {
+                    if w.pid == pid {
+                        hidden.push(w.id);
+                    }
+                });
+                for id in hidden {
+                    self.send_away(id, AwayReason::Hidden, "its app was hidden");
+                }
                 self.commit_and_sync(false);
             }
             WindowEvent::AppUnhidden(pid) => self.adopt_app_windows(pid),
@@ -1028,16 +1195,35 @@ impl DaemonState {
                 self.inspect_new_window(pid, element, 0);
             }
             WindowEvent::WindowDestroyed { pid, wid, element } => {
-                let id = wid.map(|w| w as u64).or_else(|| {
-                    let mut found = None;
-                    self.wm.layout.with_windows(|w, _, _, _| {
-                        if w.pid == pid && w.element == element {
-                            found = Some(w.id);
-                        }
+                let id = wid
+                    .map(|w| w as u64)
+                    .or_else(|| {
+                        let mut found = None;
+                        self.wm.layout.with_windows(|w, _, _, _| {
+                            if w.pid == pid && w.element == element {
+                                found = Some(w.id);
+                            }
+                        });
+                        found
+                    })
+                    .or_else(|| {
+                        self.away_elements
+                            .iter()
+                            .find(|(_, el)| **el == element)
+                            .map(|(&id, _)| id)
                     });
-                    found
-                });
                 self.reinspections.retain(|r| r.element != element);
+                if let Some(away_el) = id.and_then(|id| self.away_elements.get(&id)) {
+                    // Same check as below for a child element of a window that's away.
+                    if wid.is_some() && element != *away_el && away_el.role().is_some() {
+                        return;
+                    }
+                    if let Some(id) = id {
+                        self.forget_away(id, "closed");
+                        self.sync_overlays();
+                    }
+                    return;
+                }
                 if let Some(id) = id {
                     // `AXUIElementDestroyed` is observed on the app, so it also arrives for child
                     // elements inside a window (popovers, tabs, tooltips) whose `window_id()`
@@ -1111,7 +1297,7 @@ impl DaemonState {
             } => {
                 if minimized {
                     if let Some(wid) = element.window_id() {
-                        self.drop_window(wid as u64, "minimized");
+                        self.send_away(wid as u64, AwayReason::Minimized, "minimized");
                         self.commit_and_sync(true);
                     }
                 } else {
@@ -1157,8 +1343,7 @@ impl DaemonState {
                         w.title
                     );
                 }
-                if !w.is_minimized && !w.is_native_fullscreen {
-                    self.add_discovered_window(w, false);
+                if self.take_in(w, false) {
                     self.commit_and_sync(true);
                 }
             }
@@ -1247,12 +1432,9 @@ impl DaemonState {
 
         element.set_timeout(0.05);
         if element.is_native_fullscreen() {
-            if let Some(spot) = self.wm.layout_spot(id) {
-                self.fullscreen_spots.insert(id, spot);
-            }
             if let Some((pid, _)) = managed {
                 self.native_fullscreen_windows.insert(id, pid);
-                self.drop_window(id, "entered native fullscreen");
+                self.send_away(id, AwayReason::Fullscreen, "entered native fullscreen");
             } else if let Some(pid) = element.pid() {
                 self.native_fullscreen_windows.entry(id).or_insert(pid);
             }
@@ -1555,7 +1737,18 @@ impl DaemonState {
     }
 
     fn dispatch_action(&mut self, action: Action) {
-        if crate::wm::leaves_native_fullscreen(&action) && self.exit_native_fullscreen_for(&action)
+        // Picking a window that's away (another full-screen window, a minimized one) doesn't
+        // need the full-screen app left first: macOS switches Spaces itself.
+        let picks_away = matches!(action, Action::MruConfirm)
+            && self
+                .wm
+                .switcher
+                .as_ref()
+                .and_then(|s| s.current())
+                .is_some_and(|id| self.wm.away.contains_key(&id));
+        if crate::wm::leaves_native_fullscreen(&action)
+            && !picks_away
+            && self.exit_native_fullscreen_for(&action)
         {
             return;
         }
@@ -1670,6 +1863,9 @@ impl DaemonState {
             .map(|m| (m.active_workspace_ref().id(), m.active_workspace_idx()));
 
         let Some(action) = self.wm.dispatch(action, &self.config, Instant::now()) else {
+            if let Some(id) = self.wm.take_restore_request() {
+                self.bring_back(id);
+            }
             if let Some(hint_dir) = move_ws_dir {
                 let post_ws = self
                     .wm
@@ -1716,6 +1912,10 @@ impl DaemonState {
             Action::CloseWindowById(id) => {
                 if let Some((win, _)) = self.wm.layout.find_window_and_output(&id) {
                     win.element.close(win.pid);
+                } else if let (Some(el), Some(away)) =
+                    (self.away_elements.get(&id), self.wm.away.get(&id))
+                {
+                    el.close(away.pid);
                 }
             }
             Action::ToggleWindowRuleOpacity => {
@@ -2342,13 +2542,7 @@ impl DaemonState {
                         continue;
                     };
                     for w in found {
-                        if !w.is_minimized
-                            && !w.is_native_fullscreen
-                            && !self.wm.layout.has_window(&(w.wid as u64))
-                        {
-                            self.add_discovered_window(w, false);
-                            changed = true;
-                        }
+                        changed |= self.take_in(w, false);
                     }
                 }
             }
@@ -2404,10 +2598,7 @@ impl DaemonState {
                 continue;
             };
             for w in found {
-                if !w.is_minimized && !w.is_native_fullscreen {
-                    self.add_discovered_window(w, false);
-                    changed = true;
-                }
+                changed |= self.take_in(w, false);
             }
         }
         changed
@@ -2421,25 +2612,43 @@ impl DaemonState {
             }
             return;
         };
+        let mut returned = false;
         for w in found {
-            if !w.is_minimized && !w.is_native_fullscreen {
-                self.add_discovered_window(w, false);
-            }
+            let id = w.wid as u64;
+            let had_spot = self.wm.away.get(&id).is_some_and(|a| a.spot.is_some());
+            returned |= self.take_in(w, false) && had_spot;
+        }
+        if returned && self.focus_on_return.is_none() {
+            // Each window put back in its spot took focus there; follow the one macOS focused
+            // instead (an app unhidden from the Dock or with Cmd+Tab).
+            self.follow_app_focus(pid);
         }
         self.commit_and_sync(false);
+    }
+
+    /// Makes the window `pid` has focused the layout's focused window, if it's in the layout.
+    fn follow_app_focus(&mut self, pid: pid_t) {
+        let app = AxElement::application(pid);
+        app.set_timeout(0.1);
+        let Some(id) = app
+            .focused_window()
+            .and_then(|w| w.window_id())
+            .map(u64::from)
+        else {
+            return;
+        };
+        if self.wm.layout.has_window(&id) {
+            self.wm.layout.activate_window(&id);
+            self.wm.set_focus_outside_layout(false);
+            self.last_focused_wid = Some(id);
+        }
     }
 
     /// Adopts the windows of the desktop macOS now shows, once Space changes have settled.
     fn rescan_after_space_change(&mut self) {
         let mut added = false;
         for w in self.scan_windows() {
-            if !w.is_minimized
-                && !w.is_native_fullscreen
-                && !self.wm.layout.has_window(&(w.wid as u64))
-            {
-                self.add_discovered_window(w, false);
-                added = true;
-            }
+            added |= self.take_in(w, false);
         }
         let moved = self.check_other_spaces(false);
         if added || moved {
@@ -2503,6 +2712,20 @@ impl DaemonState {
             return;
         };
         let previously_missing = std::mem::take(&mut self.missing_windows);
+        let mut gone_away = Vec::new();
+        for &id in self.wm.away.keys() {
+            if existing.contains(&(id as CGWindowID)) {
+                continue;
+            }
+            if previously_missing.contains(&id) {
+                gone_away.push(id);
+            } else {
+                self.missing_windows.insert(id);
+            }
+        }
+        for id in gone_away {
+            self.forget_away(id, "the window server no longer lists it");
+        }
         let mut gone = Vec::new();
         self.wm.layout.with_windows(|w, _, _, _| {
             if existing.contains(&w.wid) {
@@ -2807,6 +3030,10 @@ struct InstalledTap {
     _tap: EventTap,
     _drain: RunLoopSource,
 }
+
+/// How long a window brought back from the switcher may take to return to the layout and
+/// still get focus (unminimizing animates for about half a second).
+const FOCUS_ON_RETURN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A new window that wasn't ready to manage yet, waiting to be looked at again (MAKI-58).
 struct Reinspection {

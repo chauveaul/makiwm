@@ -757,6 +757,16 @@ pub fn app_info_for_pid(pid: pid_t) -> (String, String) {
     }
 }
 
+/// Unhides an app hidden with Cmd+H (MAKI-57). Returns whether macOS accepted the request.
+pub fn unhide_app(pid: pid_t) -> bool {
+    running_app_for_pid(pid).is_some_and(|app| app.unhide())
+}
+
+/// Whether the app is hidden (Cmd+H).
+pub fn app_is_hidden(pid: pid_t) -> bool {
+    running_app_for_pid(pid).is_some_and(|app| app.isHidden())
+}
+
 /// The `NSRunningApplication` for a pid, including apps LaunchServices lists without a pid
 /// (see [`resolve_pid`]), which `runningApplicationWithProcessIdentifier` can't find.
 fn running_app_for_pid(pid: pid_t) -> Option<Retained<NSRunningApplication>> {

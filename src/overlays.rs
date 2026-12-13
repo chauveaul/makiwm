@@ -13,7 +13,7 @@ use niri_ipc::Workspace as IpcWorkspace;
 use objc2::MainThreadMarker;
 
 use crate::mac_window::MacWindow;
-use crate::mru::Switcher;
+use crate::mru::{AwayReason, Switcher};
 use crate::platform::banner::{self, Banner, BannerKind};
 use crate::platform::displays::Display;
 use crate::platform::ffi::{CGPoint, CGRect};
@@ -204,11 +204,12 @@ impl Overlays {
                             .layout
                             .find_window_and_output(&e.id)
                             .map(|(w, _)| (w.pid, w.size()))
+                            .or_else(|| wm.away.get(&e.id).map(|a| (a.pid, a.size)))
                             .unwrap_or_else(|| (0, Size::from((800, 600))));
                         SwitcherCard {
                             id: e.id,
                             pid,
-                            title: e.title.clone(),
+                            title: card_title(&e.title, e.away),
                             app_id: e.app_id.clone(),
                             width: size.w as f64,
                             height: size.h as f64,
@@ -508,6 +509,15 @@ fn overview_capture_order(placements: &[WindowPlacement<u64>], all_ids: &[u64]) 
     ordered
 }
 
+/// A switcher card's title; a window out of the layout says why (MAKI-57).
+fn card_title(title: &str, away: Option<AwayReason>) -> String {
+    match away {
+        None => title.to_owned(),
+        Some(reason) if title.is_empty() => format!("({})", reason.label()),
+        Some(reason) => format!("{title} ({})", reason.label()),
+    }
+}
+
 /// The line above the switcher naming its scope and the keys that change it.
 fn switcher_label(switcher: &Switcher) -> String {
     let scope = match switcher.scope() {
@@ -555,6 +565,19 @@ mod tests {
             is_floating: false,
             is_fullscreen: false,
         }
+    }
+
+    #[test]
+    fn away_cards_say_why() {
+        assert_eq!(card_title("Docs", None), "Docs");
+        assert_eq!(
+            card_title("Docs", Some(AwayReason::Minimized)),
+            "Docs (minimized)"
+        );
+        assert_eq!(
+            card_title("", Some(AwayReason::Fullscreen)),
+            "(full screen)"
+        );
     }
 
     #[test]

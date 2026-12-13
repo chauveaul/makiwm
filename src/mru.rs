@@ -100,6 +100,28 @@ impl FocusHistory {
     }
 }
 
+/// Why a window is out of the layout yet still offered by the switcher (MAKI-57). Picking it
+/// brings it back: unminimized, its app unhidden, or its full-screen Space shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AwayReason {
+    Minimized,
+    /// Its app is hidden (Cmd+H).
+    Hidden,
+    /// It's in native macOS full screen, on a Space of its own.
+    Fullscreen,
+}
+
+impl AwayReason {
+    /// How the switcher labels it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimized => "minimized",
+            Self::Hidden => "hidden",
+            Self::Fullscreen => "full screen",
+        }
+    }
+}
+
 /// A window as the switcher sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitcherEntry {
@@ -108,6 +130,8 @@ pub struct SwitcherEntry {
     pub title: String,
     pub on_current_output: bool,
     pub on_current_workspace: bool,
+    /// Set for a window outside the layout (minimized, hidden, full screen).
+    pub away: Option<AwayReason>,
 }
 
 /// Scopes in the order `MruCycleScope` steps through them, as in niri.
@@ -344,6 +368,7 @@ mod tests {
             title: format!("window {id}"),
             on_current_output: output,
             on_current_workspace: workspace,
+            away: None,
         }
     }
 
