@@ -508,6 +508,7 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
             let confirm = ctx.matcher.borrow().modifiers_changed(mods);
             if let Some(action) = confirm {
                 ctx.other_input_while_mod_held = false;
+                note_switcher_action(ctx, &action);
                 (ctx.on_event)(TapEvent::BindTriggered(action));
                 return event;
             }
@@ -643,6 +644,7 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
     };
 
     if let Some(m) = matched {
+        note_switcher_action(ctx, &m.action);
         (ctx.on_event)(TapEvent::BindTriggered(m.action));
         if !ctx.listen_only && !m.pass_through {
             return std::ptr::null();
@@ -650,6 +652,19 @@ unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> C
     }
 
     event
+}
+
+/// The matcher decides from whether the switcher is open (the Option release confirms it, its
+/// keys only work while it's open). The daemon opens or closes it only when it handles the
+/// queued action (MAKI-55), so the matcher is told now, before the next event is matched; the
+/// daemon corrects it after handling (when the switcher had nothing to show, say).
+fn note_switcher_action(ctx: &TapContext, action: &niri_config::Action) {
+    use niri_config::Action;
+    match action {
+        Action::MruAdvance { .. } => ctx.matcher.borrow_mut().set_switcher_open(true),
+        Action::MruConfirm | Action::MruCancel => ctx.matcher.borrow_mut().set_switcher_open(false),
+        _ => {}
+    }
 }
 
 fn modifier_bit_to_mod_key(
