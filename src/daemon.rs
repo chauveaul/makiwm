@@ -155,6 +155,8 @@ struct DaemonState {
     /// When to look for new windows after the active Space changed; pushed back by each
     /// further change so a swipe across desktops scans once.
     space_rescan_at: Option<Instant>,
+    /// New windows that weren't ready to manage yet, to look at again (MAKI-58).
+    reinspections: Vec<Reinspection>,
 }
 
 impl DaemonState {
@@ -226,6 +228,7 @@ impl DaemonState {
             pending_hud_move: None,
             native_mouse_dragging: false,
             space_rescan_at: None,
+            reinspections: Vec::new(),
         };
 
         state.sync_displays(mtm);
@@ -929,10 +932,14 @@ impl DaemonState {
         let id = wid as u64;
         if !self.wm.layout.has_window(&id) {
             let (app_id, app_name) = windows::app_info_for_pid(pid);
-            if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, element) {
-                if !w.is_minimized && !w.is_native_fullscreen {
+            match windows::try_inspect_window(pid, &app_id, &app_name, element.clone()) {
+                Ok(w) if !w.is_minimized && !w.is_native_fullscreen => {
                     self.add_discovered_window(w, false);
                 }
+                Err(windows::Rejection::NotReady) => {
+                    self.schedule_reinspection(pid, element, 0, &app_name);
+                }
+                _ => {}
             }
         }
         if !self.wm.layout.has_window(&id) {
@@ -976,6 +983,7 @@ impl DaemonState {
                 }
                 self.native_fullscreen_windows
                     .retain(|_, owner| *owner != pid);
+                self.reinspections.retain(|r| r.pid != pid);
                 self.remove_windows_for_pid(pid, "its app quit");
                 self.mover.remove_app(pid);
                 self.commit_and_sync(true);
@@ -1017,13 +1025,7 @@ impl DaemonState {
             }
             WindowEvent::AppUnhidden(pid) => self.adopt_app_windows(pid),
             WindowEvent::WindowCreated { pid, element } => {
-                let (app_id, app_name) = windows::app_info_for_pid(pid);
-                if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, element) {
-                    if !w.is_minimized && !w.is_native_fullscreen {
-                        self.add_discovered_window(w, false);
-                        self.commit_and_sync(true);
-                    }
-                }
+                self.inspect_new_window(pid, element, 0);
             }
             WindowEvent::WindowDestroyed { pid, wid, element } => {
                 let id = wid.map(|w| w as u64).or_else(|| {
@@ -1035,6 +1037,7 @@ impl DaemonState {
                     });
                     found
                 });
+                self.reinspections.retain(|r| r.element != element);
                 if let Some(id) = id {
                     // `AXUIElementDestroyed` is observed on the app, so it also arrives for child
                     // elements inside a window (popovers, tabs, tooltips) whose `window_id()`
@@ -1112,11 +1115,8 @@ impl DaemonState {
                         self.commit_and_sync(true);
                     }
                 } else {
-                    let (app_id, app_name) = windows::app_info_for_pid(pid);
-                    if let Some(w) = windows::inspect_window(pid, &app_id, &app_name, element) {
-                        self.add_discovered_window(w, false);
-                        self.commit_and_sync(true);
-                    }
+                    // Mid-animation out of the Dock, it may not be ready to manage yet.
+                    self.inspect_new_window(pid, element, 0);
                 }
             }
             WindowEvent::DisplaysChanged => {
@@ -1139,6 +1139,85 @@ impl DaemonState {
                 // changes settle (see tick).
                 self.space_rescan_at = Some(Instant::now() + SPACE_RESCAN_DELAY);
             }
+        }
+    }
+
+    /// Looks at a window macOS just created (or one looked at before, `attempt` > 0). One that
+    /// isn't ready yet (browsers set the subrole, size and settable position in stages) is
+    /// looked at again after each of [`REINSPECT_DELAYS`] instead of being dropped until some
+    /// later focus or Space change finds it (MAKI-58).
+    fn inspect_new_window(&mut self, pid: pid_t, element: AxElement, attempt: usize) {
+        let (app_id, app_name) = windows::app_info_for_pid(pid);
+        match windows::try_inspect_window(pid, &app_id, &app_name, element.clone()) {
+            Ok(w) => {
+                if attempt > 0 {
+                    tracing::info!(
+                        "{app_name}: window {} {:?} is ready after {attempt} more look(s)",
+                        w.wid,
+                        w.title
+                    );
+                }
+                if !w.is_minimized && !w.is_native_fullscreen {
+                    self.add_discovered_window(w, false);
+                    self.commit_and_sync(true);
+                }
+            }
+            Err(windows::Rejection::NotReady) => {
+                self.schedule_reinspection(pid, element, attempt, &app_name);
+            }
+            Err(windows::Rejection::Final) => {}
+        }
+    }
+
+    /// Queues a window that wasn't ready for another look, unless it had its last one.
+    fn schedule_reinspection(
+        &mut self,
+        pid: pid_t,
+        element: AxElement,
+        attempt: usize,
+        app_name: &str,
+    ) {
+        if self.reinspections.iter().any(|r| r.element == element) {
+            return;
+        }
+        match REINSPECT_DELAYS.get(attempt) {
+            Some(&delay) if self.reinspections.len() < MAX_REINSPECTIONS => {
+                self.reinspections.push(Reinspection {
+                    pid,
+                    element,
+                    attempt: attempt + 1,
+                    due: Instant::now() + delay,
+                });
+            }
+            Some(_) => tracing::debug!("too many windows waiting to be looked at again"),
+            None => tracing::debug!("{app_name}: giving up on a window that never got ready"),
+        }
+    }
+
+    /// Looks again at the new windows that are due (see [`Self::inspect_new_window`]).
+    fn run_reinspections(&mut self) {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reinspections)
+            .into_iter()
+            .partition(|r| r.due <= now);
+        self.reinspections = later;
+        for r in due {
+            let adopted = r
+                .element
+                .window_id()
+                .is_some_and(|wid| self.wm.layout.has_window(&(wid as u64)));
+            if adopted {
+                continue;
+            }
+            if self
+                .watcher
+                .as_ref()
+                .is_some_and(|w| w.is_unresponsive(r.pid))
+            {
+                // Its windows are adopted once it answers again.
+                continue;
+            }
+            self.inspect_new_window(r.pid, r.element, r.attempt);
         }
     }
 
@@ -2015,6 +2094,10 @@ impl DaemonState {
             self.rescan_after_space_change();
         }
 
+        if self.ax_ready && self.reinspections.iter().any(|r| Instant::now() >= r.due) {
+            self.run_reinspections();
+        }
+
         if self.ax_ready
             && !self.native_fullscreen_windows.is_empty()
             && self.last_fs_poll.elapsed() >= Duration::from_millis(250)
@@ -2724,6 +2807,27 @@ struct InstalledTap {
     _tap: EventTap,
     _drain: RunLoopSource,
 }
+
+/// A new window that wasn't ready to manage yet, waiting to be looked at again (MAKI-58).
+struct Reinspection {
+    pid: pid_t,
+    element: AxElement,
+    /// How many times it has been looked at already.
+    attempt: usize,
+    due: Instant,
+}
+
+/// After `AXWindowCreated`, when to look again at a window that wasn't ready (from the
+/// previous look): about 100 ms, 600 ms and 2.6 s after it was created.
+const REINSPECT_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_millis(2000),
+];
+
+/// At most this many windows wait to be looked at again, so an app spawning windows that never
+/// get ready can't grow the list without bound.
+const MAX_REINSPECTIONS: usize = 64;
 
 /// A window taken out of native full screen by a focus action (MAKI-71): its actions wait for it.
 struct FullscreenExit {

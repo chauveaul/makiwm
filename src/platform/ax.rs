@@ -302,6 +302,21 @@ pub struct Classification {
     pub standard: bool,
 }
 
+impl Classification {
+    /// Whether an ignored window may become manageable in a moment: apps (browsers above all)
+    /// build new windows in stages, setting the subrole or making the position settable a
+    /// little after `AXWindowCreated` (MAKI-58). Panels, popovers and other subroles stay as
+    /// they are.
+    pub fn may_settle(&self) -> bool {
+        self.kind == WindowKind::Ignore
+            && matches!(self.why, WHY_NO_ROLE | WHY_NO_SUBROLE | WHY_POSITION_LOCKED)
+    }
+}
+
+const WHY_NO_ROLE: &str = "its role can't be read";
+const WHY_NO_SUBROLE: &str = "no subrole";
+const WHY_POSITION_LOCKED: &str = "its position can't be set";
+
 pub fn classify(window: &AxElement) -> Classification {
     let class = |kind, why, standard| Classification {
         kind,
@@ -309,6 +324,10 @@ pub fn classify(window: &AxElement) -> Classification {
         standard,
     };
     let role = window.role();
+    if role.is_none() {
+        // A busy app that didn't answer in time, or one still setting the window up.
+        return class(WindowKind::Ignore, WHY_NO_ROLE, false);
+    }
     if role.as_deref() != Some("AXWindow") {
         return class(WindowKind::Ignore, "not a window", false);
     }
@@ -332,7 +351,7 @@ pub fn classify(window: &AxElement) -> Classification {
     match window.subrole().as_deref() {
         Some("AXStandardWindow") => {
             if !window.is_settable("AXPosition") {
-                return class(WindowKind::Ignore, "its position can't be set", true);
+                return class(WindowKind::Ignore, WHY_POSITION_LOCKED, true);
             }
             // Gecko/Firefox/Zen Browser and some Electron/SwiftUI apps can report `AXSize`
             // non-settable even for normal resizable windows. Mirror yabai's heuristic: treat
@@ -350,7 +369,31 @@ pub fn classify(window: &AxElement) -> Classification {
         Some("AXDialog") | Some("AXFloatingWindow") | Some("AXSystemDialog") => {
             class(WindowKind::Dialog, "dialog or floating window", false)
         }
-        Some("AXUnknown") | None => class(WindowKind::Ignore, "no subrole", false),
+        Some("AXUnknown") | None => class(WindowKind::Ignore, WHY_NO_SUBROLE, false),
         Some(_) => class(WindowKind::Ignore, "a subrole makiwm doesn't manage", false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_windows_still_being_set_up_may_settle() {
+        let class = |kind, why| Classification {
+            kind,
+            why,
+            standard: false,
+        };
+        assert!(class(WindowKind::Ignore, WHY_NO_ROLE).may_settle());
+        assert!(class(WindowKind::Ignore, WHY_NO_SUBROLE).may_settle());
+        assert!(class(WindowKind::Ignore, WHY_POSITION_LOCKED).may_settle());
+        assert!(!class(WindowKind::Ignore, "not a window").may_settle());
+        assert!(!class(
+            WindowKind::Ignore,
+            "above the normal window level (a panel, HUD or overlay)"
+        )
+        .may_settle());
+        assert!(!class(WindowKind::Standard, "standard window").may_settle());
     }
 }

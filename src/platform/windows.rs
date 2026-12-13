@@ -667,11 +667,31 @@ pub fn inspect_window(
     app_name: &str,
     element: AxElement,
 ) -> Option<DiscoveredWindow> {
+    try_inspect_window(pid, app_id, app_name, element).ok()
+}
+
+/// Why [`try_inspect_window`] turned a window down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// It isn't a window makiwm manages, and won't become one.
+    Final,
+    /// It may not be ready yet (no subrole, no frame, still tiny, position locked): worth
+    /// looking at again shortly (MAKI-58).
+    NotReady,
+}
+
+/// Like [`inspect_window`], but says whether a rejected window is worth checking again.
+pub fn try_inspect_window(
+    pid: pid_t,
+    app_id: &str,
+    app_name: &str,
+    element: AxElement,
+) -> Result<DiscoveredWindow, Rejection> {
     if pid == std::process::id() as pid_t {
-        return None;
+        return Err(Rejection::Final);
     }
     if SYSTEM_PROMPT_APP_IDS.contains(&app_id) {
-        return None;
+        return Err(Rejection::Final);
     }
     // Cap per-window AX calls so a busy or napping app can't stall a mover thread for macOS's
     // default messaging timeout.
@@ -680,11 +700,15 @@ pub fn inspect_window(
     let kind = class.kind;
     if kind == WindowKind::Ignore {
         log_rejected(&element, app_name, class.why, class.standard);
-        return None;
+        return Err(if class.may_settle() {
+            Rejection::NotReady
+        } else {
+            Rejection::Final
+        });
     }
     let Some(wid) = element.window_id() else {
         log_rejected(&element, app_name, "it has no window id", class.standard);
-        return None;
+        return Err(Rejection::NotReady);
     };
     let Some(frame) = element.frame() else {
         log_rejected(
@@ -693,16 +717,16 @@ pub fn inspect_window(
             "its frame can't be read",
             class.standard,
         );
-        return None;
+        return Err(Rejection::NotReady);
     };
     if frame.size.width < 50.0 || frame.size.height < 50.0 {
         log_rejected(&element, app_name, "smaller than 50×50", class.standard);
-        return None;
+        return Err(Rejection::NotReady);
     }
     let title = element.title().unwrap_or_default();
     let is_minimized = element.is_minimized();
     let is_native_fullscreen = element.is_native_fullscreen();
-    Some(DiscoveredWindow {
+    Ok(DiscoveredWindow {
         wid,
         pid,
         app_id: app_id.to_string(),
