@@ -28,7 +28,7 @@ use crate::platform::ax::{self, AxElement, WindowKind};
 use crate::platform::banner::BannerKind;
 use crate::platform::displays::{self, Display};
 use crate::platform::dock_plugin::{DirectMoves, DockPlugin};
-use crate::platform::event_tap::{EventTap, TapEvent};
+use crate::platform::event_tap::{EventTap, TapEvent, TapQueue};
 use crate::platform::ffi::{kAXErrorSuccess, pid_t, CGPoint, CGRect, CGWindowID};
 use crate::platform::focus;
 use crate::platform::gestures::TrackpadGestures;
@@ -140,7 +140,9 @@ struct DaemonState {
     exclusive_zones: Zones,
     gestures: Option<TrackpadGestures>,
     watcher: Option<WindowWatcher>,
-    event_tap: Option<EventTap>,
+    event_tap: Option<InstalledTap>,
+    /// Tap events the tap callback queued; handled on the next run-loop turn (MAKI-55).
+    tap_queue: Rc<RefCell<TapQueue>>,
     overlay_flags: OverlayFlags,
     overlays: Option<Overlays>,
     pending_pick: Option<PendingPick>,
@@ -213,6 +215,7 @@ impl DaemonState {
             gestures: None,
             watcher: None,
             event_tap: None,
+            tap_queue: Rc::new(RefCell::new(TapQueue::default())),
             overlay_flags,
             overlays,
             pending_pick: None,
@@ -1121,6 +1124,7 @@ impl DaemonState {
                 self.commit_and_sync(false);
             }
             WindowEvent::SpaceChanged => {
+                self.focus_tracker.note_space_change(Instant::now());
                 let fullscreen_changed = self.refresh_native_fullscreen_focus();
                 // Cheap (no app is asked), and stops makiwm from moving windows macOS now has
                 // on another desktop (or pulls them in when MoveWindowToSpace is active).
@@ -1429,6 +1433,7 @@ impl DaemonState {
                 self.native_mouse_dragging = false;
                 self.poll_floating_drag_bounds();
             }
+            TapEvent::UserInput => self.focus_tracker.note_user_input(Instant::now()),
             TapEvent::MouseMoved(pt) => {
                 let Some(ffm) = self.config.input.focus_follows_mouse else {
                     return;
@@ -1950,6 +1955,7 @@ impl DaemonState {
     }
 
     fn tick(&mut self, self_rc: &Rc<RefCell<DaemonState>>) {
+        self.drain_tap_events();
         self.drain_ipc();
         self.drain_gestures();
 
@@ -2149,22 +2155,48 @@ impl DaemonState {
         }
     }
 
-    fn install_event_tap(&self, self_rc: &Rc<RefCell<DaemonState>>) -> Option<EventTap> {
-        let state_tap = Rc::clone(self_rc);
-        EventTap::install(
+    /// Installs the event tap. Its callback only matches binds and decides what to swallow; the
+    /// events themselves are queued and handled by a run-loop source on the next turn, so slow
+    /// handling (an action waiting on a busy app) never holds the tap (MAKI-55).
+    fn install_event_tap(&self, self_rc: &Rc<RefCell<DaemonState>>) -> Option<InstalledTap> {
+        let state_drain = Rc::clone(self_rc);
+        let drain = RunLoopSource::install(move || {
+            // If the state is busy (a nested run loop), the frame tick drains the queue instead.
+            if let Ok(mut st) = state_drain.try_borrow_mut() {
+                st.drain_tap_events();
+            }
+        });
+        let waker = drain.waker();
+        let queue = Rc::clone(&self.tap_queue);
+        let tap = EventTap::install(
             Rc::clone(&self.bind_matcher),
             self.overlay_flags.clone(),
             self.config.input.focus_follows_mouse.is_some(),
             false,
             move |ev| {
-                if let Ok(mut st) = state_tap.try_borrow_mut() {
-                    let started = Instant::now();
-                    let what = ev.clone();
-                    st.handle_tap_event(ev);
-                    warn_if_slow(started, || format!("{what:?}"));
-                }
+                queue.borrow_mut().push(ev);
+                waker.wake();
             },
-        )
+        )?;
+        Some(InstalledTap {
+            _tap: tap,
+            _drain: drain,
+        })
+    }
+
+    /// Handles the tap events queued since the last turn, oldest first.
+    fn drain_tap_events(&mut self) {
+        let queue = Rc::clone(&self.tap_queue);
+        loop {
+            // Don't hold the queue while handling: a nested run loop could run the tap.
+            let Some(ev) = queue.borrow_mut().pop() else {
+                break;
+            };
+            let started = Instant::now();
+            let what = ev.clone();
+            self.handle_tap_event(ev);
+            warn_if_slow(started, || format!("{what:?}"));
+        }
     }
 
     /// Pulls every non-fullscreen window on another regular user desktop onto `target_space`
@@ -2685,6 +2717,13 @@ fn warn_if_slow(started: Instant, what: impl FnOnce() -> String) {
             what()
         );
     }
+}
+
+/// The event tap and the run-loop source that handles what it queues. The tap goes first when
+/// dropped, so nothing is queued for a source that's gone.
+struct InstalledTap {
+    _tap: EventTap,
+    _drain: RunLoopSource,
 }
 
 /// A window taken out of native full screen by a focus action (MAKI-71): its actions wait for it.

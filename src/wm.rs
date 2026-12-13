@@ -135,6 +135,8 @@ struct PendingFocus {
     target: FocusTarget,
     prev_window_id: Option<u64>,
     requested_at: Instant,
+    /// Until when the request stays authoritative; see [`FocusSyncTracker::timeout_for`].
+    deadline: Instant,
     reasserted: bool,
 }
 
@@ -142,11 +144,24 @@ struct PendingFocus {
 struct RecentFocus {
     target: FocusTarget,
     requested_at: Instant,
+    deadline: Instant,
     reasserted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EmptyGuard {
+    prev_window_id: u64,
+    set_at: Instant,
+    deadline: Instant,
 }
 
 /// Tracks makiwm's own macOS focus requests so late or wrong-window echoes from multi-window and
 /// slow (Electron) apps never yank the layout to another column or workspace.
+///
+/// The guards aren't fixed (MAKI-60): a Space change in flight extends them, since macOS only
+/// confirms focus once its slide is over; each app's guard grows to fit how long it took to
+/// confirm before; and a focus change that follows a click or Command shortcut the user made
+/// is always followed, never overridden.
 #[derive(Debug, Default)]
 pub struct FocusSyncTracker {
     pending: Option<PendingFocus>,
@@ -154,15 +169,39 @@ pub struct FocusSyncTracker {
     /// Set when makiwm switches to an empty workspace so focus echoes from the previously focused
     /// window (which remains macOS's frontmost window while parked off-screen) don't yank the
     /// layout straight back to the previous workspace.
-    empty_guard: Option<(u64, Instant)>,
+    empty_guard: Option<EmptyGuard>,
+    /// The last request that ran out unconfirmed, to recognize its late confirmation.
+    expired: Option<PendingFocus>,
+    /// How long each app (by pid) took to confirm the last request makiwm made to it.
+    confirm_latency: HashMap<i32, Duration>,
+    /// When the user last clicked or pressed a Command shortcut that macOS got.
+    user_input_at: Option<Instant>,
 }
 
 impl FocusSyncTracker {
-    /// How long a makiwm focus request stays authoritative while waiting for macOS confirmation.
+    /// How long a makiwm focus request stays authoritative while waiting for macOS confirmation,
+    /// for an app that confirms quickly.
     pub const PENDING_TIMEOUT: Duration = Duration::from_millis(750);
     /// Guard window after a makiwm focus switch during which a same-app bounce to another
     /// workspace or monitor is treated as an echo rather than a user action.
     pub const ECHO_GUARD: Duration = Duration::from_millis(750);
+    /// The longest a slow app's guard grows to.
+    pub const MAX_TIMEOUT: Duration = Duration::from_millis(2500);
+    /// After a Space change, how long the guards last at least: the slide takes about half a
+    /// second, then the app confirms.
+    pub const SPACE_CHANGE_GRACE: Duration = Duration::from_millis(1000);
+    /// How late a confirmation of an expired request is still recognized as one.
+    const LATE_CONFIRMATION: Duration = Duration::from_secs(4);
+
+    /// How long to wait for `pid` to confirm a request: the base timeout, or half again as long
+    /// as it took last time, up to [`Self::MAX_TIMEOUT`].
+    pub fn timeout_for(&self, pid: i32) -> Duration {
+        self.confirm_latency
+            .get(&pid)
+            .map_or(Self::PENDING_TIMEOUT, |&took| {
+                (took * 3 / 2).clamp(Self::PENDING_TIMEOUT, Self::MAX_TIMEOUT)
+            })
+    }
 
     /// Records that makiwm just asked macOS to focus `target` (replacing `prev_window_id`).
     pub fn record_request(
@@ -171,16 +210,20 @@ impl FocusSyncTracker {
         target: FocusTarget,
         prev_window_id: Option<u64>,
     ) {
+        let timeout = self.timeout_for(target.pid);
         self.empty_guard = None;
+        self.expired = None;
         self.pending = Some(PendingFocus {
             target: target.clone(),
             prev_window_id,
             requested_at: now,
+            deadline: now + timeout,
             reasserted: false,
         });
         self.recent = Some(RecentFocus {
             target,
             requested_at: now,
+            deadline: now + timeout.max(Self::ECHO_GUARD),
             reasserted: false,
         });
     }
@@ -190,15 +233,46 @@ impl FocusSyncTracker {
     /// don't snap the layout back to the previous workspace mid-switch.
     pub fn record_empty_focus(&mut self, now: Instant, prev_window_id: Option<u64>) {
         self.pending = None;
+        self.expired = None;
         self.recent = None;
-        self.empty_guard = prev_window_id.map(|id| (id, now));
+        self.empty_guard = prev_window_id.map(|id| EmptyGuard {
+            prev_window_id: id,
+            set_at: now,
+            deadline: now + Self::PENDING_TIMEOUT,
+        });
     }
 
-    /// Returns the PID of an in-flight makiwm focus request if still within `PENDING_TIMEOUT`.
+    /// The active Space changed (a slide between desktops or into a full-screen app). macOS
+    /// confirms focus only after it, so guards still running last at least
+    /// [`Self::SPACE_CHANGE_GRACE`] from now.
+    pub fn note_space_change(&mut self, now: Instant) {
+        let until = now + Self::SPACE_CHANGE_GRACE;
+        if let Some(p) = self.pending.as_mut().filter(|p| now < p.deadline) {
+            p.deadline = p.deadline.max(until);
+        }
+        if let Some(r) = self.recent.as_mut().filter(|r| now < r.deadline) {
+            r.deadline = r.deadline.max(until);
+        }
+        if let Some(g) = self.empty_guard.as_mut().filter(|g| now < g.deadline) {
+            g.deadline = g.deadline.max(until);
+        }
+    }
+
+    /// The user clicked or pressed a Command shortcut that went to macOS: a focus change after
+    /// it is theirs, not an echo of makiwm's request.
+    pub fn note_user_input(&mut self, now: Instant) {
+        self.user_input_at = Some(now);
+    }
+
+    fn user_acted_since(&self, since: Instant) -> bool {
+        self.user_input_at.is_some_and(|at| at >= since)
+    }
+
+    /// Returns the PID of an in-flight makiwm focus request if it's still authoritative.
     pub fn pending_pid(&self, now: Instant) -> Option<i32> {
         self.pending
             .as_ref()
-            .filter(|p| now.saturating_duration_since(p.requested_at) < Self::PENDING_TIMEOUT)
+            .filter(|p| now < p.deadline)
             .map(|p| p.target.pid)
     }
 
@@ -208,27 +282,36 @@ impl FocusSyncTracker {
         now: Instant,
         incoming: &FocusTarget,
     ) -> ExternalFocusAction {
-        if let Some((prev_id, at)) = self.empty_guard {
-            if now.saturating_duration_since(at) < Self::PENDING_TIMEOUT {
-                if incoming.window_id == prev_id {
+        if let Some(guard) = self.empty_guard {
+            if now < guard.deadline {
+                if incoming.window_id == guard.prev_window_id
+                    && !self.user_acted_since(guard.set_at)
+                {
                     return ExternalFocusAction::Ignore;
                 }
             } else {
                 self.empty_guard = None;
             }
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.requested_at) >= Self::PENDING_TIMEOUT)
-        {
-            self.pending = None;
+        if self.pending.as_ref().is_some_and(|p| now >= p.deadline) {
+            self.expired = self.pending.take();
         }
 
         if let Some(ref mut pending) = self.pending {
             if incoming.window_id == pending.target.window_id {
+                let took = now.saturating_duration_since(pending.requested_at);
+                self.confirm_latency.insert(pending.target.pid, took);
                 self.pending = None;
                 return ExternalFocusAction::Confirmed;
+            }
+            if self
+                .user_input_at
+                .is_some_and(|at| at >= pending.requested_at)
+            {
+                // The user clicked or Cmd+Tabbed elsewhere while the request was in flight.
+                self.pending = None;
+                self.recent = None;
+                return ExternalFocusAction::Follow;
             }
             if pending.prev_window_id == Some(incoming.window_id) {
                 return ExternalFocusAction::Ignore;
@@ -248,8 +331,29 @@ impl FocusSyncTracker {
             return ExternalFocusAction::Follow;
         }
 
+        // Only the very next notification can be the late confirmation: once another window
+        // got focus, the layout may have followed it.
+        if let Some(expired) = self.expired.take() {
+            let took = now.saturating_duration_since(expired.requested_at);
+            if incoming.window_id == expired.target.window_id && took < Self::LATE_CONFIRMATION {
+                // A slow app confirming late: remember, so its next request waits long enough.
+                // The layout already has this window focused.
+                tracing::debug!(
+                    "pid {} confirmed focus after {} ms",
+                    expired.target.pid,
+                    took.as_millis()
+                );
+                self.confirm_latency.insert(expired.target.pid, took);
+                return ExternalFocusAction::Confirmed;
+            }
+        }
+
+        let user_acted = self
+            .recent
+            .as_ref()
+            .is_some_and(|r| self.user_acted_since(r.requested_at));
         if let Some(ref mut recent) = self.recent {
-            if now.saturating_duration_since(recent.requested_at) < Self::ECHO_GUARD {
+            if now < recent.deadline && !user_acted {
                 let same_app = incoming.pid == recent.target.pid;
                 let crosses_workspace_or_output = incoming.workspace_id
                     != recent.target.workspace_id
@@ -2791,6 +2895,129 @@ pub(crate) mod tests {
         // 6. After ECHO_GUARD expires, even another window of the same app is followed.
         assert_eq!(
             tracker.on_external_focus(t0 + Duration::from_millis(900), &same_app_other_ws),
+            ExternalFocusAction::Follow
+        );
+    }
+
+    fn target(window_id: u64, pid: i32, ws: u64) -> FocusTarget {
+        FocusTarget {
+            window_id,
+            pid,
+            workspace_id: Some(ws),
+            output_name: Some("A".into()),
+        }
+    }
+
+    #[test]
+    fn focus_guard_lasts_through_a_space_change() {
+        let mut tracker = FocusSyncTracker::default();
+        let t0 = Instant::now();
+        tracker.record_request(t0, target(20, 100, 1), Some(10));
+        let ms = |n| t0 + Duration::from_millis(n);
+        tracker.note_space_change(ms(600));
+        assert_eq!(tracker.pending_pid(ms(1200)), Some(100));
+        // Past the 750 ms base timeout, but the slide only just ended: still an echo.
+        assert_eq!(
+            tracker.on_external_focus(ms(1200), &target(21, 100, 2)),
+            ExternalFocusAction::Reassert(20)
+        );
+        assert_eq!(
+            tracker.on_external_focus(ms(1400), &target(20, 100, 1)),
+            ExternalFocusAction::Confirmed
+        );
+        // A Space change after the guard ran out doesn't bring it back.
+        tracker.record_request(ms(2000), target(30, 300, 1), Some(20));
+        tracker.note_space_change(ms(3000));
+        assert_eq!(tracker.pending_pid(ms(3001)), None);
+    }
+
+    #[test]
+    fn focus_guard_grows_for_apps_that_confirm_late() {
+        let mut tracker = FocusSyncTracker::default();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        tracker.record_request(t0, target(20, 100, 1), Some(10));
+        // Confirmed after the guard ran out: not a user's focus change, just slow.
+        assert_eq!(
+            tracker.on_external_focus(ms(1200), &target(20, 100, 1)),
+            ExternalFocusAction::Confirmed
+        );
+        assert_eq!(tracker.timeout_for(100), Duration::from_millis(1800));
+        assert_eq!(tracker.timeout_for(999), FocusSyncTracker::PENDING_TIMEOUT);
+
+        // The next request to that app waits long enough.
+        tracker.record_request(ms(5000), target(22, 100, 2), Some(20));
+        assert_eq!(
+            tracker.on_external_focus(ms(6200), &target(20, 100, 1)),
+            ExternalFocusAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_external_focus(ms(6300), &target(21, 100, 1)),
+            ExternalFocusAction::Reassert(22)
+        );
+
+        // A late notification for another window is a real change, not a confirmation.
+        let mut tracker = FocusSyncTracker::default();
+        tracker.record_request(t0, target(20, 100, 1), Some(10));
+        assert_eq!(
+            tracker.on_external_focus(ms(1200), &target(40, 400, 1)),
+            ExternalFocusAction::Follow
+        );
+        assert_eq!(
+            tracker.on_external_focus(ms(1300), &target(20, 100, 1)),
+            ExternalFocusAction::Follow
+        );
+        // Capped, however slow.
+        tracker.record_request(ms(2000), target(50, 500, 1), None);
+        assert_eq!(
+            tracker.on_external_focus(ms(5900), &target(50, 500, 1)),
+            ExternalFocusAction::Confirmed
+        );
+        assert_eq!(tracker.timeout_for(500), FocusSyncTracker::MAX_TIMEOUT);
+    }
+
+    #[test]
+    fn focus_changes_after_user_input_are_never_overridden() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // Cmd+Tab to another workspace's window while makiwm's request is in flight.
+        let mut tracker = FocusSyncTracker::default();
+        tracker.record_request(t0, target(20, 100, 1), Some(10));
+        tracker.note_user_input(ms(100));
+        assert_eq!(
+            tracker.on_external_focus(ms(200), &target(21, 100, 2)),
+            ExternalFocusAction::Follow
+        );
+
+        // A click on the previous window after the request was confirmed.
+        let mut tracker = FocusSyncTracker::default();
+        tracker.record_request(t0, target(20, 100, 1), Some(10));
+        assert_eq!(
+            tracker.on_external_focus(ms(100), &target(20, 100, 1)),
+            ExternalFocusAction::Confirmed
+        );
+        tracker.note_user_input(ms(300));
+        assert_eq!(
+            tracker.on_external_focus(ms(350), &target(21, 100, 2)),
+            ExternalFocusAction::Follow
+        );
+
+        // Input from before the request doesn't count.
+        let mut tracker = FocusSyncTracker::default();
+        tracker.note_user_input(t0);
+        tracker.record_request(ms(10), target(20, 100, 1), Some(10));
+        assert_eq!(
+            tracker.on_external_focus(ms(100), &target(21, 100, 2)),
+            ExternalFocusAction::Reassert(20)
+        );
+
+        // Switching to an empty workspace, then clicking the window left behind.
+        let mut tracker = FocusSyncTracker::default();
+        tracker.record_empty_focus(t0, Some(10));
+        tracker.note_user_input(ms(100));
+        assert_eq!(
+            tracker.on_external_focus(ms(150), &target(10, 200, 1)),
             ExternalFocusAction::Follow
         );
     }

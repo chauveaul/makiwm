@@ -3,10 +3,16 @@
 //! Runs on the main `CFRunLoop` (same thread as the daemon's event handling), so the callback
 //! invokes the bind matcher directly without lock contention and immediately swallows matched
 //! events (returning NULL) before they reach the focused app.
+//!
+//! The callback only decides whether to swallow an event. What the event *does* (running an
+//! action, which may wait on slow apps over Accessibility) is queued in a [`TapQueue`] and
+//! handled on the next run-loop turn, so slow handling never holds the tap and macOS never
+//! disables it by timeout because of makiwm's own work (MAKI-55).
 
 #![allow(non_upper_case_globals)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -54,6 +60,56 @@ pub enum TapEvent {
     /// window titlebar/edge drags even for apps that throttle or defer `AXMoved` notifications.
     NativeMouseDrag,
     NativeMouseDragEnd,
+    /// A click, or a key press with Command held (Cmd+Tab, Cmd+`), passed through to macOS:
+    /// input that can move focus without makiwm asking for it (MAKI-60).
+    UserInput,
+}
+
+impl TapEvent {
+    /// Pointer updates where only the latest position matters, so a queued one is replaced
+    /// by the next instead of piling up while the main thread is busy.
+    fn is_coalescable(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseMoved(_)
+                | Self::OverviewHover(_)
+                | Self::OverviewDragUpdate(_)
+                | Self::SwitcherHover(_)
+                | Self::InteractiveMoveUpdate(_)
+                | Self::InteractiveResizeUpdate(_)
+                | Self::NativeMouseDrag
+                | Self::UserInput
+        )
+    }
+}
+
+/// Tap events waiting to be handled, oldest first (MAKI-55). The tap callback pushes and
+/// returns at once; the daemon pops them on the next run-loop turn.
+#[derive(Debug, Default)]
+pub struct TapQueue {
+    events: VecDeque<TapEvent>,
+}
+
+impl TapQueue {
+    /// Queues `ev`. A pointer update replaces one of the same kind queued right before it.
+    pub fn push(&mut self, ev: TapEvent) {
+        if let Some(last) = self.events.back_mut() {
+            if ev.is_coalescable() && std::mem::discriminant(last) == std::mem::discriminant(&ev) {
+                *last = ev;
+                return;
+            }
+        }
+        self.events.push_back(ev);
+    }
+
+    pub fn pop(&mut self) -> Option<TapEvent> {
+        self.events.pop_front()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.events.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +278,20 @@ unsafe fn tap_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> CGEv
     if hides_hotkey_overlay {
         (ctx.on_event)(TapEvent::HideHotkeyOverlay);
     }
+    if !result.is_null() && can_move_focus(etype, unsafe { CGEventGetFlags(event) }) {
+        (ctx.on_event)(TapEvent::UserInput);
+    }
     result
+}
+
+/// Whether an input event passed through to macOS can move focus by itself: a click, or a key
+/// press with Command held (Cmd+Tab, Cmd+`, Cmd+N). Plain typing can't, so it doesn't count.
+fn can_move_focus(etype: u32, flags: u64) -> bool {
+    match etype {
+        kCGEventLeftMouseDown | kCGEventRightMouseDown | kCGEventOtherMouseDown => true,
+        kCGEventKeyDown => flags & kCGEventFlagMaskCommand != 0,
+        _ => false,
+    }
 }
 
 unsafe fn handle_event(ctx: &mut TapContext, etype: u32, event: CGEventRef) -> CGEventRef {
@@ -598,5 +667,48 @@ fn modifier_bit_to_mod_key(
         Some(ModKey::Super)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f64) -> CGPoint {
+        CGPoint { x, y: 0.0 }
+    }
+
+    #[test]
+    fn queue_keeps_order_and_coalesces_pointer_updates() {
+        let mut q = TapQueue::default();
+        q.push(TapEvent::MouseMoved(pt(1.0)));
+        q.push(TapEvent::MouseMoved(pt(2.0)));
+        q.push(TapEvent::SwitcherClick(pt(3.0)));
+        q.push(TapEvent::SwitcherHover(pt(4.0)));
+        q.push(TapEvent::SwitcherHover(pt(5.0)));
+        q.push(TapEvent::OverviewClose);
+        q.push(TapEvent::OverviewClose);
+        assert_eq!(q.len(), 5);
+        assert!(matches!(q.pop(), Some(TapEvent::MouseMoved(p)) if p.x == 2.0));
+        assert!(matches!(q.pop(), Some(TapEvent::SwitcherClick(p)) if p.x == 3.0));
+        assert!(matches!(q.pop(), Some(TapEvent::SwitcherHover(p)) if p.x == 5.0));
+        // Discrete events are never merged, even when repeated.
+        assert!(matches!(q.pop(), Some(TapEvent::OverviewClose)));
+        assert!(matches!(q.pop(), Some(TapEvent::OverviewClose)));
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn only_clicks_and_command_keys_count_as_focus_input() {
+        assert!(can_move_focus(kCGEventLeftMouseDown, 0));
+        assert!(can_move_focus(kCGEventOtherMouseDown, 0));
+        assert!(can_move_focus(kCGEventKeyDown, kCGEventFlagMaskCommand));
+        assert!(!can_move_focus(kCGEventKeyDown, kCGEventFlagMaskShift));
+        assert!(!can_move_focus(kCGEventKeyUp, kCGEventFlagMaskCommand));
+        assert!(!can_move_focus(kCGEventLeftMouseUp, 0));
+        assert!(!can_move_focus(
+            kCGEventFlagsChanged,
+            kCGEventFlagMaskCommand
+        ));
     }
 }
