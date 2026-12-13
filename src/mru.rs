@@ -72,6 +72,23 @@ impl FocusHistory {
         self.stamps.get(&id).copied()
     }
 
+    /// Gives windows saved before a restart back their recent-use order (MAKI-62): `ids`, most
+    /// recent first, get stamps just older than any window stamped since, so they line up
+    /// behind it in the same order. Windows that already have a stamp keep it.
+    pub fn restore_order(&mut self, ids: &[u64], now: Instant) {
+        let base = self.stamps.values().copied().min().unwrap_or(now).min(now);
+        let mut step = 0u64;
+        for &id in ids {
+            if self.stamps.contains_key(&id) {
+                continue;
+            }
+            step += 1;
+            if let Some(stamp) = base.checked_sub(Duration::from_millis(step)) {
+                self.stamps.insert(id, stamp);
+            }
+        }
+    }
+
     pub fn forget(&mut self, id: u64) {
         self.stamps.remove(&id);
         if self.pending.is_some_and(|p| p.id == id) {
@@ -336,6 +353,21 @@ mod tests {
 
     fn visible_ids(s: &Switcher) -> Vec<u64> {
         s.visible().map(|e| e.id).collect()
+    }
+
+    #[test]
+    fn restored_order_lines_up_behind_newer_stamps() {
+        let t0 = Instant::now() + Duration::from_secs(10);
+        let mut h = FocusHistory::default();
+        h.focus_changed(Some(9), t0, DEBOUNCE);
+        h.restore_order(&[3, 9, 1, 2], t0 + Duration::from_secs(1));
+        let mut entries: Vec<SwitcherEntry> = [1, 2, 3, 9, 7]
+            .map(|id| entry(id, "app", true, true))
+            .into();
+        sort_by_recency(&mut entries, &h);
+        let order: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        // 9 keeps its newer stamp; 7 was never focused.
+        assert_eq!(order, [9, 3, 1, 2, 7]);
     }
 
     #[test]

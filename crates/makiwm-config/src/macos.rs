@@ -9,6 +9,7 @@
 //!     restart-on-crash true         // relaunch makiwm.app after a crash
 //!     workspace-switch "auto"       // or "animated" / "instant"
 //!     banner-position "top-center"  // or "top-right" / "bottom-center"
+//!     switcher-keep-scope false     // reopen Option+Tab with the scope it closed with
 //! }
 //! ```
 
@@ -84,6 +85,10 @@ pub struct Macos {
     /// Show the native macOS menu bar workspace indicator and dropdown menu.
     pub menubar: bool,
     pub banner_position: BannerPosition,
+    /// Reopen the recent-windows switcher with the scope it last closed with (niri's
+    /// behaviour). Off by default: one press of W or O then made every later Option+Tab show
+    /// only part of the windows, which read as windows going missing (MAKI-62).
+    pub switcher_keep_scope: bool,
 }
 
 impl Default for Macos {
@@ -99,6 +104,7 @@ impl Default for Macos {
             workspace_switch: WorkspaceSwitchMode::Auto,
             menubar: true,
             banner_position: BannerPosition::TopCenter,
+            switcher_keep_scope: false,
         }
     }
 }
@@ -125,6 +131,8 @@ pub struct MacosPart {
     pub menubar: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub banner_position: Option<BannerPosition>,
+    #[knuffel(child, unwrap(argument))]
+    pub switcher_keep_scope: Option<bool>,
 }
 
 impl MergeWith<MacosPart> for Macos {
@@ -140,7 +148,8 @@ impl MergeWith<MacosPart> for Macos {
             restart_on_crash,
             workspace_switch,
             menubar,
-            banner_position
+            banner_position,
+            switcher_keep_scope
         );
         // An fps of 0 makes no sense; clamp to at least 1.
         self.animation_fps = self.animation_fps.max(1);
@@ -165,6 +174,7 @@ mod tests {
         assert!(config.macos.restart_on_crash);
         assert_eq!(config.macos.workspace_switch, WorkspaceSwitchMode::Auto);
         assert!(config.macos.menubar);
+        assert!(!config.macos.switcher_keep_scope);
     }
 
     #[test]
@@ -190,6 +200,7 @@ mod tests {
                 workspace-switch "instant"
                 menubar false
                 banner-position "bottom-center"
+                switcher-keep-scope true
             }
             "#,
         )
@@ -207,6 +218,7 @@ mod tests {
                 workspace_switch: WorkspaceSwitchMode::Instant,
                 menubar: false,
                 banner_position: BannerPosition::BottomCenter,
+                switcher_keep_scope: true,
             }
         );
     }

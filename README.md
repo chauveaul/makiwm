@@ -126,6 +126,7 @@ macos {
     workspace-switch "auto"    // "animated" / "instant"; auto = instant (smoothest for Electron apps)
     menubar true               // show the native menu bar workspace strip & dropdown
     banner-position "top-center" // "top-right" / "bottom-center" if a notch utility covers banners
+    switcher-keep-scope false  // true: Option+Tab reopens with the scope (W/O) it closed with, as in niri
 }
 
 binds {

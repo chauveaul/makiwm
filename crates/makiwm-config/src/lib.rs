@@ -3037,6 +3037,7 @@ mod tests {
                 workspace_switch: Auto,
                 menubar: true,
                 banner_position: TopCenter,
+                switcher_keep_scope: false,
             },
         }
         "#);

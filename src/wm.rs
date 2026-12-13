@@ -508,7 +508,8 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
     last_focused_for_urgency: Option<u64>,
     /// The recent-windows switcher, while it is open.
     pub switcher: Option<Switcher>,
-    /// Scope the switcher had when it last closed; it reopens with it.
+    /// Scope the switcher had when it last closed; it reopens with it when
+    /// `macos { switcher-keep-scope }` is on.
     last_switcher_scope: MruScope,
     /// macOS focus is on a window makiwm doesn't manage (native fullscreen, another desktop,
     /// an app with no windows): the layout's focused window is then only the one focused last.
@@ -1517,7 +1518,14 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         }
         let show_at = now + Duration::from_millis(u64::from(config.recent_windows.open_delay_ms));
         let mut switcher = Switcher::new(entries, output.name(), show_at);
-        switcher.set_scope(scope.unwrap_or(self.last_switcher_scope));
+        // A bind can ask for a scope. Otherwise it's "All windows", unless the config asks to
+        // keep the last one as niri does (MAKI-62).
+        let default_scope = if config.macos.switcher_keep_scope {
+            self.last_switcher_scope
+        } else {
+            MruScope::All
+        };
+        switcher.set_scope(scope.unwrap_or(default_scope));
         if let Some(filter) = filter {
             switcher.set_filter(filter);
         }
@@ -2216,9 +2224,33 @@ pub(crate) mod tests {
         h.run(advance());
         assert_eq!(
             h.wm.switcher.as_ref().unwrap().scope(),
-            MruScope::Workspace,
+            MruScope::All,
+            "reopens showing every window"
+        );
+    }
+
+    #[test]
+    fn switcher_keeps_its_scope_when_configured() {
+        let mut h = Harness::new("macos { switcher-keep-scope true; }", &["A"]);
+        h.open(1, "term");
+        h.open(2, "term");
+        h.run(advance());
+        h.run(Action::MruSetScope(MruScope::Output));
+        h.run(Action::MruCancel);
+        h.run(advance());
+        assert_eq!(
+            h.wm.switcher.as_ref().unwrap().scope(),
+            MruScope::Output,
             "reopens with the last scope"
         );
+        h.run(Action::MruCancel);
+        // A bind's own scope still wins.
+        h.run(Action::MruAdvance {
+            direction: MruDirection::Forward,
+            scope: Some(MruScope::All),
+            filter: None,
+        });
+        assert_eq!(h.wm.switcher.as_ref().unwrap().scope(), MruScope::All);
     }
 
     #[test]

@@ -62,6 +62,10 @@ pub struct LayoutSnapshot {
     pub saved_at: u64,
     pub outputs: Vec<OutputSnapshot>,
     pub focused: Option<WindowKey>,
+    /// Windows by recent use, most recent first, so Option+Tab keeps its order across a
+    /// restart (MAKI-62). Missing from files saved before it.
+    #[serde(default)]
+    pub recent: Vec<WindowKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,11 +263,19 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
                 .find_window_and_output(id)
                 .map(|(win, _)| key_for(win))
         });
+        let mut recent: Vec<(Instant, WindowKey)> = Vec::new();
+        self.layout.with_windows(|win, _, _, _| {
+            if let Some(stamp) = self.focus_history.stamp(*win.id()) {
+                recent.push((stamp, key_for(win)));
+            }
+        });
+        recent.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
         LayoutSnapshot {
             version: FORMAT_VERSION,
             saved_at: unix_now(),
             outputs,
             focused,
+            recent: recent.into_iter().map(|(_, key)| key).collect(),
         }
     }
 
@@ -406,6 +418,12 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         if let Some(id) = snapshot.focused.as_ref().and_then(|k| matched.get(k)) {
             self.layout.activate_window(id);
         }
+        let recent: Vec<u64> = snapshot
+            .recent
+            .iter()
+            .filter_map(|k| matched.get(k).copied())
+            .collect();
+        self.focus_history.restore_order(&recent, now);
         placed
     }
 
@@ -658,6 +676,40 @@ mod tests {
         assert_eq!(widths(&after), widths(&before));
         assert!(after.wm.snapshot().same_layout(&snapshot));
         assert_eq!(after.focused(), Some(4));
+    }
+
+    #[test]
+    fn restore_brings_back_the_recent_windows_order() {
+        let mut before = arranged();
+        for id in [2, 5, 1, 4] {
+            before.wm.layout.activate_window(&id);
+            before.settle();
+        }
+        let snapshot = before.wm.snapshot();
+        let recent: Vec<u64> = snapshot.recent.iter().map(|k| k.id).collect();
+        assert_eq!(recent[..4], [4, 1, 5, 2]);
+
+        let mut after = fresh(&[
+            (5, "mail"),
+            (4, "chat"),
+            (3, "web"),
+            (2, "web"),
+            (1, "term"),
+        ]);
+        // At startup the windows are adopted without being focused, so none has a stamp yet.
+        after.wm.focus_history = crate::mru::FocusHistory::default();
+        after.wm.restore(&snapshot, &after.config, after.now);
+        after.settle();
+        let mut order = [1u64, 2, 3, 4, 5];
+        order.sort_by_key(|id| std::cmp::Reverse(after.wm.focus_history.stamp(*id)));
+        assert_eq!(order[..4], [4, 1, 5, 2]);
+
+        // Files written before the order was saved still load.
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("recent");
+        let old: LayoutSnapshot = serde_json::from_value(old.into()).unwrap();
+        assert!(old.recent.is_empty());
     }
 
     #[test]

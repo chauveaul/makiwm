@@ -2400,10 +2400,9 @@ impl DaemonState {
         };
         let snapshot = self.wm.snapshot();
         if snapshot.is_empty()
-            || self
-                .saved_layout
-                .as_ref()
-                .is_some_and(|saved| saved.same_layout(&snapshot))
+            || self.saved_layout.as_ref().is_some_and(|saved| {
+                saved.same_layout(&snapshot) && saved.recent == snapshot.recent
+            })
         {
             return;
         }
