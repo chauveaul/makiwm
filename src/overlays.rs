@@ -355,6 +355,15 @@ impl Overlays {
         self.tab_indicator.update(displays, &tabs, style);
     }
 
+    /// Puts makiwm's persistent overlay windows (rings, borders, tab indicators, the open
+    /// Overview) back on their displays if macOS moved them, as it does to windows left off
+    /// every screen when displays are rearranged.
+    pub fn repin_windows(&self) {
+        self.decorations.repin();
+        self.tab_indicator.repin();
+        self.overview.repin();
+    }
+
     pub fn reassert_decorations_order(&self) {
         if !self.overview.is_open() {
             self.decorations.reassert_order();

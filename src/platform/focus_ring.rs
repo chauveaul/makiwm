@@ -387,6 +387,13 @@ impl DecorationsOverlay {
         }
     }
 
+    /// Puts visible decoration overlays back on their displays if macOS moved them.
+    pub fn repin(&self) {
+        for dd in self.displays.values().filter(|dd| dd.visible) {
+            dd.window.repin();
+        }
+    }
+
     pub fn hide(&mut self) {
         for dd in self.displays.values_mut() {
             if dd.visible {
@@ -537,13 +544,22 @@ fn rects_close(a: CGRect, b: CGRect) -> bool {
 }
 
 /// Converts a CoreGraphics global top-left `CGRect` into Cocoa bottom-left `NSRect`.
+/// Converts a CoreGraphics global rect (top-left origin) to Cocoa's (bottom-left origin of the
+/// primary display). The primary display's height comes from CoreGraphics: AppKit's `NSScreen`
+/// list can lag behind display changes in makiwm's bare `CFRunLoop`.
 pub fn cg_to_ns_rect(mtm: MainThreadMarker, r: CGRect) -> NSRect {
-    let screens = NSScreen::screens(mtm);
-    let primary_height = screens
-        .iter()
-        .next()
-        .map(|s| s.frame().size.height)
-        .unwrap_or(0.0);
+    let cg_height = unsafe { super::ffi::CGDisplayBounds(super::ffi::CGMainDisplayID()) }
+        .size
+        .height;
+    let primary_height = if cg_height > 0.0 {
+        cg_height
+    } else {
+        NSScreen::screens(mtm)
+            .iter()
+            .next()
+            .map(|s| s.frame().size.height)
+            .unwrap_or(0.0)
+    };
     NSRect::new(
         NSPoint::new(r.origin.x, primary_height - (r.origin.y + r.size.height)),
         NSSize::new(r.size.width.max(1.0), r.size.height.max(1.0)),

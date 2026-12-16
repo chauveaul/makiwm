@@ -317,6 +317,8 @@ pub struct SkyLight {
     pub post_event_record_to:
         Option<unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32>,
     pub get_window_bounds: Option<unsafe extern "C" fn(i32, u32, *mut CGRect) -> i32>,
+    /// Moves one of this connection's own windows to a global top-left origin.
+    pub move_window: Option<unsafe extern "C" fn(i32, u32, *const CGPoint) -> i32>,
     pub get_window_level: Option<unsafe extern "C" fn(i32, u32, *mut i32) -> i32>,
     pub get_active_space: Option<unsafe extern "C" fn(i32) -> u64>,
     /// The Spaces the given windows (a CFArray of CFNumber ids) are on; selector 0x7 = all.
@@ -366,6 +368,7 @@ pub fn skylight() -> &'static SkyLight {
             set_front_process_with_options: sym(handle, c"_SLPSSetFrontProcessWithOptions"),
             post_event_record_to: sym(handle, c"SLPSPostEventRecordTo"),
             get_window_bounds: sym(handle, c"SLSGetWindowBounds"),
+            move_window: sym(handle, c"SLSMoveWindow"),
             get_window_level: sym(handle, c"SLSGetWindowLevel"),
             get_active_space: sym(handle, c"SLSGetActiveSpace"),
             copy_spaces_for_windows: sym(handle, c"SLSCopySpacesForWindows"),

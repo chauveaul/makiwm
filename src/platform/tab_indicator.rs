@@ -75,6 +75,13 @@ pub struct TabIndicatorOverlay {
 }
 
 impl TabIndicatorOverlay {
+    /// Puts the tab indicator overlays back on their displays if macOS moved them.
+    pub fn repin(&self) {
+        for window in self.windows.values() {
+            window.repin();
+        }
+    }
+
     pub fn new(mtm: MainThreadMarker) -> Self {
         Self {
             mtm,

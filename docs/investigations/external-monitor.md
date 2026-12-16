@@ -139,6 +139,36 @@ output "SAMSUNG" {
     `own_workspace_below_is_the_row_under_the_last_workspace`,
     `without_own_workspace_outputs_workspace_actions_stay_on_the_output`.
 
+### Rings and other overlays stay on their monitor
+
+After the SAMSUNG was dragged above the laptop in System Settings → Displays, the focus ring
+of a window on the SAMSUNG was drawn on the laptop screen. The per-display overlay window for
+the SAMSUNG (1920x1080, layer 3) sat at `0,0` instead of `-221,-1080`, so its rings showed up
+on the laptop, offset as if they were on the SAMSUNG.
+
+Cause: when displays are rearranged, macOS moves windows left off every screen onto one. That
+included makiwm's overlay, still at the SAMSUNG's old spot. AppKit only learns its window
+moved from events makiwm never dispatches (bare `CFRunLoop`), so its cached frame stays
+wrong. A probe showed that after an outside move, `-[NSWindow setFrame:display:]` with the
+frame AppKit thinks the window already has does nothing: the window stays where macOS put it.
+
+- `src/platform/panel.rs`: `pin_window_origin()` asks the WindowServer where one of makiwm's
+  windows really is (`SLSGetWindowBounds`) and, if that isn't the wanted origin, moves it there
+  with `SLSMoveWindow` on makiwm's own connection (a probe showed such a move sticks).
+  `OverlayWindow` calls it after every `set_frame` and `show`; `OverlayWindow::repin()` exposes
+  it.
+- `src/overlays.rs`: `Overlays::repin_windows()` repins the overlays that stay up: rings and
+  borders (`DecorationsOverlay::repin`), tab indicators (`TabIndicatorOverlay::repin`) and the
+  Overview backdrops while open (`OverviewOverlay::repin`). The daemon calls it once a second
+  from `poll_displays()`. Transient overlays (HUD, banner, switcher, hotkey overlay) are pinned
+  when shown.
+- `src/platform/focus_ring.rs`: `cg_to_ns_rect()` takes the primary display's height from
+  CoreGraphics instead of `NSScreen`.
+- `src/platform/ffi.rs`: `SLSMoveWindow` binding.
+
+The repair after a real rearrangement couldn't be checked by hand: the WindowServer doesn't
+let another process move makiwm's windows, so the macOS relocation can't be faked.
+
 ### Docs
 
 - `README.md`: new "Multiple monitors" section and a troubleshooting entry.

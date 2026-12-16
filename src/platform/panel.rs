@@ -97,6 +97,7 @@ impl OverlayWindow {
         self.frame = frame;
         self.window
             .setFrame_display(cg_to_ns_rect(self.mtm, frame), false);
+        pin_window_origin(&self.window, frame);
         self.content_view.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(frame.size.width, frame.size.height),
@@ -115,6 +116,13 @@ impl OverlayWindow {
 
     pub fn show(&self) {
         self.window.orderFrontRegardless();
+        pin_window_origin(&self.window, self.frame);
+    }
+
+    /// Moves the window back onto its display if macOS moved it elsewhere (see
+    /// [`pin_window_origin`]).
+    pub fn repin(&self) {
+        pin_window_origin(&self.window, self.frame);
     }
 
     pub fn hide(&self) {
@@ -126,6 +134,42 @@ impl Drop for OverlayWindow {
     fn drop(&mut self) {
         self.window.orderOut(None);
     }
+}
+
+/// Makes sure one of makiwm's own windows really sits at `frame`'s origin (CoreGraphics global
+/// coordinates). AppKit moves a window it believes is off every screen back onto one, and its
+/// `NSScreen` list can lag behind display changes in makiwm's bare `CFRunLoop` (a monitor just
+/// plugged in or rearranged): an overlay meant for that monitor then lands on another one. The
+/// WindowServer knows better, so the window is moved there directly when AppKit got it wrong.
+pub fn pin_window_origin(window: &NSWindow, frame: CGRect) {
+    let sl = super::ffi::skylight();
+    let (Some(conn), Some(get_bounds), Some(move_window)) =
+        (sl.main_connection_id, sl.get_window_bounds, sl.move_window)
+    else {
+        return;
+    };
+    let Ok(wid) = u32::try_from(window.windowNumber()) else {
+        return;
+    };
+    if wid == 0 {
+        return;
+    }
+    let cid = unsafe { conn() };
+    let mut actual = CGRect::default();
+    if unsafe { get_bounds(cid, wid, &mut actual) } != 0 {
+        return;
+    }
+    if (actual.origin.x - frame.origin.x).abs() < 0.5
+        && (actual.origin.y - frame.origin.y).abs() < 0.5
+    {
+        return;
+    }
+    tracing::debug!(
+        "overlay window {wid} landed at {:?} instead of {:?}; moving it",
+        actual.origin,
+        frame.origin
+    );
+    unsafe { move_window(cid, wid, &frame.origin) };
 }
 
 /// Runs `f` with implicit Core Animation animations off, so layers move without easing.

@@ -91,6 +91,16 @@ pub struct OverviewOverlay {
 }
 
 impl OverviewOverlay {
+    /// Puts the Overview backdrops back on their displays if macOS moved them, while open.
+    pub fn repin(&self) {
+        if !self.open {
+            return;
+        }
+        for bd in self.backdrops.values() {
+            super::panel::pin_window_origin(&bd.window, bd.frame);
+        }
+    }
+
     pub fn new(
         mtm: MainThreadMarker,
         backdrop_color: Color,
@@ -159,6 +169,7 @@ impl OverviewOverlay {
             );
             bd.root_layer.setBackgroundColor(Some(&bg));
             bd.window.orderFrontRegardless();
+            super::panel::pin_window_origin(&bd.window, bd.frame);
         }
         CATransaction::commit();
         self.open = true;
@@ -483,6 +494,7 @@ impl OverviewOverlay {
                     bd.frame = disp.frame;
                     let ns_rect = cg_to_ns_rect(self.mtm, disp.frame);
                     bd.window.setFrame_display(ns_rect, false);
+                    super::panel::pin_window_origin(&bd.window, disp.frame);
                     bd.root_layer.setFrame(local_rect(
                         0.0,
                         0.0,

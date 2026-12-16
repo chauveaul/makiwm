@@ -315,6 +315,9 @@ impl DaemonState {
             return;
         }
         self.last_display_poll = Instant::now();
+        if let Some(ref overlays) = self.overlays {
+            overlays.repin_windows();
+        }
         if !reconfigured && displays::signature() == self.display_signature {
             return;
         }
