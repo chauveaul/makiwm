@@ -83,10 +83,13 @@ geometry (re-tiling its windows), and restores the layout saved for that set of 
     touches each display's bottom, right and left edge.
   - `spills_onto_other_display()`: whether part of a window outside its output lands on
     another display (more than 2 pt of it).
-  - In `apply_placements`, once the layout is at rest (no animation running), a tiled window
-    that isn't focused and would spill onto another display is placed as hidden, like any
-    scrolled-away column. During animations windows still slide across the edge so the motion
-    stays smooth. Floating windows and the focused window are left where they are.
+  - In `apply_placements`, a tiled window that would spill onto another display is placed as
+    hidden, like any scrolled-away column, during animations too. The first version only did
+    this at rest, and testing showed columns flying across the external monitor while
+    scrolling left and right. The focused window stays shown at rest (it only spills when it's
+    wider than the screen), and floating windows go where they're put. A column scrolling in
+    from the edge next to another display therefore appears once it's fully on its own
+    display.
 - `src/platform/mover.rs` (Accessibility path, without the Dock plug-in)
   - `PlacementContext` gains `has_display_right` / `has_display_left`.
   - Scrolled-away columns no longer hug an edge that has a display on the other side (they'd

@@ -868,13 +868,15 @@ impl DaemonState {
                 p.rect.size.h.max(1.0),
             );
             let on_active_ws = active_ws_ids.contains(&p.workspace_id);
-            // niri lets a column half out of view peek at the edge. With another display on
-            // that side, the rest of it would show there, over that display's windows: once
-            // the layout is at rest, such a column is hidden like any scrolled-away one.
+            // niri lets a column half out of view peek at the edge, and slides columns across
+            // it while scrolling. With another display on that side, the rest of the column
+            // would show there, over that display's windows, or fly across it: such a column is
+            // hidden like any scrolled-away one, mid-animation too. The focused window stays
+            // shown at rest (it's only out of bounds when wider than the screen), and floating
+            // windows go where they're put.
             let visible = p.visible
-                && (is_animating
-                    || p.is_active
-                    || p.is_floating
+                && (p.is_floating
+                    || (p.is_active && !is_animating)
                     || !spills_onto_other_display(rect, output_rect, &self.displays));
             let (target_rect, off_screen) = placement_target_rect(
                 rect,
