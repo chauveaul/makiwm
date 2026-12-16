@@ -139,6 +139,10 @@ struct DaemonState {
     /// Saving waits until then, so the layout macOS collapsed onto the remaining displays
     /// doesn't overwrite it.
     topology_restore_at: Option<Instant>,
+    /// The displays' ids and bounds as CoreGraphics last reported them, and when they were
+    /// last compared: a change makiwm wasn't told about is still picked up within a second.
+    display_signature: Vec<(u32, CGRect)>,
+    last_display_poll: Instant,
     ax_ready: bool,
     ipc_server: Option<IpcServer>,
     ipc_events: IpcEventTracker,
@@ -217,6 +221,8 @@ impl DaemonState {
             last_layout_save: Instant::now(),
             layout_ready: false,
             topology_restore_at: None,
+            display_signature: Vec::new(),
+            last_display_poll: Instant::now(),
             ax_ready: ax::is_trusted(false),
             ipc_server: None,
             ipc_events: IpcEventTracker::default(),
@@ -252,6 +258,26 @@ impl DaemonState {
         session::topology_of(self.displays.keys().map(String::as_str))
     }
 
+    /// Hands `output "…" { own-workspace }` to the layout core, per connected display.
+    fn apply_own_workspace_rows(&mut self) {
+        let rows = self
+            .displays
+            .values()
+            .filter_map(|d| {
+                let name = output_name(d);
+                let (order, out) = self
+                    .config
+                    .outputs
+                    .0
+                    .iter()
+                    .enumerate()
+                    .find(|(_, o)| name.matches(&o.name))?;
+                Some((d.name.clone(), (out.own_workspace?, order)))
+            })
+            .collect();
+        self.wm.set_own_workspace_rows(rows);
+    }
+
     /// Hands `output "…" { backdrop-color }` to the Overview, per connected display.
     fn apply_output_backdrops(&mut self) {
         let colors = self
@@ -281,7 +307,26 @@ impl DaemonState {
         }
     }
 
+    /// Syncs the outputs when CoreGraphics reported a display change, or when its view of the
+    /// displays differs from the last one (checked every second, as a safety net).
+    fn poll_displays(&mut self) {
+        let reconfigured = displays::take_reconfigured();
+        if !reconfigured && self.last_display_poll.elapsed() < DISPLAY_POLL_INTERVAL {
+            return;
+        }
+        self.last_display_poll = Instant::now();
+        if !reconfigured && displays::signature() == self.display_signature {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        self.sync_displays(mtm);
+        self.commit_and_sync(false);
+    }
+
     fn sync_displays(&mut self, mtm: MainThreadMarker) {
+        self.display_signature = displays::signature();
         let current = displays::displays(mtm);
         let current_names: HashSet<String> = current.iter().map(|d| d.name.clone()).collect();
         let topology_before = self.topology();
@@ -320,6 +365,19 @@ impl DaemonState {
                     || old_disp.visible_frame != disp.visible_frame
                     || (old_disp.scale - disp.scale).abs() > 1e-6;
                 if changed {
+                    tracing::info!(
+                        "display {:?} changed to {}x{} at {},{} @ {:.1}x (work {}x{} at {},{})",
+                        disp.name,
+                        geo.size.w,
+                        geo.size.h,
+                        geo.loc.x,
+                        geo.loc.y,
+                        disp.scale,
+                        work.size.w,
+                        work.size.h,
+                        work.loc.x,
+                        work.loc.y
+                    );
                     out.set_geometry(geo);
                     out.set_working_area(work);
                     out.set_scale(disp.scale);
@@ -351,6 +409,7 @@ impl DaemonState {
         }
 
         self.apply_output_backdrops();
+        self.apply_own_workspace_rows();
         if self.layout_ready && self.topology() != topology_before {
             tracing::info!(
                 "displays changed from {topology_before:?} to {:?}",
@@ -788,19 +847,19 @@ impl DaemonState {
             let Some((win, _)) = self.wm.layout.find_window_and_output(&p.id) else {
                 continue;
             };
-            let (output_rect, visible_rect, has_display_below) = self
+            let (output_rect, visible_rect, neighbors) = self
                 .displays
                 .get(&p.output_name)
                 .map(|d| {
                     (
                         d.frame,
                         d.visible_frame,
-                        display_has_below(d, &self.displays),
+                        DisplayNeighbors::of(d, &self.displays),
                     )
                 })
                 .unwrap_or_else(|| {
                     let fallback = CGRect::new(0.0, 0.0, 1440.0, 900.0);
-                    (fallback, fallback, false)
+                    (fallback, fallback, DisplayNeighbors::default())
                 });
             let rect = CGRect::new(
                 p.rect.loc.x,
@@ -809,14 +868,24 @@ impl DaemonState {
                 p.rect.size.h.max(1.0),
             );
             let on_active_ws = active_ws_ids.contains(&p.workspace_id);
+            // niri lets a column half out of view peek at the edge. With another display on
+            // that side, the rest of it would show there, over that display's windows: once
+            // the layout is at rest, such a column is hidden like any scrolled-away one.
+            let visible = p.visible
+                && (is_animating
+                    || p.is_active
+                    || p.is_floating
+                    || !spills_onto_other_display(rect, output_rect, &self.displays));
             let (target_rect, off_screen) = placement_target_rect(
                 rect,
-                p.visible,
+                visible,
                 PlacementContext {
                     output_rect,
                     visible_rect,
                     on_active_ws,
-                    has_display_below,
+                    has_display_below: neighbors.below,
+                    has_display_right: neighbors.right,
+                    has_display_left: neighbors.left,
                     peek,
                     hide_corner,
                     at_rest: !is_animating,
@@ -2039,6 +2108,7 @@ impl DaemonState {
         self.config = cfg;
         self.wm.ensure_named_workspaces(&self.config);
         self.apply_output_backdrops();
+        self.apply_own_workspace_rows();
         let cfg_ref = &self.config;
         self.wm.layout.with_windows_mut(|w, _| {
             w.recompute_rules(cfg_ref, false);
@@ -2237,6 +2307,7 @@ impl DaemonState {
         self.drain_tap_events();
         self.drain_ipc();
         self.drain_gestures();
+        self.poll_displays();
 
         // Poll lightweight overlay timers and finished background thumbnails even mid-animation
         // so Overview/Switcher previews pop in during the zoom animation instead of waiting for
@@ -2780,15 +2851,60 @@ impl DaemonState {
     }
 }
 
-fn display_has_below(output: &Display, displays: &HashMap<String, Display>) -> bool {
-    let out_bottom = output.frame.origin.y + output.frame.size.height;
-    let out_left = output.frame.origin.x;
-    let out_right = out_left + output.frame.size.width;
-    displays.values().any(|other| {
-        other.id != output.id
-            && other.frame.origin.y >= out_bottom - 1.0
-            && other.frame.origin.x < out_right
-            && other.frame.origin.x + other.frame.size.width > out_left
+/// Which edges of a display another display touches.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct DisplayNeighbors {
+    below: bool,
+    right: bool,
+    left: bool,
+}
+
+impl DisplayNeighbors {
+    fn of(output: &Display, displays: &HashMap<String, Display>) -> Self {
+        let f = output.frame;
+        let (left, right) = (f.origin.x, f.origin.x + f.size.width);
+        let (top, bottom) = (f.origin.y, f.origin.y + f.size.height);
+        let mut n = Self::default();
+        for other in displays.values().filter(|o| o.id != output.id) {
+            let o = other.frame;
+            let (o_left, o_right) = (o.origin.x, o.origin.x + o.size.width);
+            let (o_top, o_bottom) = (o.origin.y, o.origin.y + o.size.height);
+            let overlaps_x = o_left < right && o_right > left;
+            let overlaps_y = o_top < bottom && o_bottom > top;
+            n.below |= overlaps_x && o_top >= bottom - 1.0;
+            n.right |= overlaps_y && o_left >= right - 1.0;
+            n.left |= overlaps_y && o_right <= left + 1.0;
+        }
+        n
+    }
+}
+
+/// True when part of `rect` outside `output_rect` lands on another display (more than a
+/// couple of points of it, so a 1 pt rounding overlap doesn't count).
+fn spills_onto_other_display(
+    rect: CGRect,
+    output_rect: CGRect,
+    displays: &HashMap<String, Display>,
+) -> bool {
+    let inside = |r: CGRect, o: CGRect| {
+        r.origin.x >= o.origin.x - 0.5
+            && r.origin.y >= o.origin.y - 0.5
+            && r.origin.x + r.size.width <= o.origin.x + o.size.width + 0.5
+            && r.origin.y + r.size.height <= o.origin.y + o.size.height + 0.5
+    };
+    if inside(rect, output_rect) {
+        return false;
+    }
+    displays.values().any(|d| {
+        let o = d.frame;
+        if o == output_rect {
+            return false;
+        }
+        let w = (rect.origin.x + rect.size.width).min(o.origin.x + o.size.width)
+            - rect.origin.x.max(o.origin.x);
+        let h = (rect.origin.y + rect.size.height).min(o.origin.y + o.size.height)
+            - rect.origin.y.max(o.origin.y);
+        w > 2.0 && h > 2.0
     })
 }
 
@@ -2936,7 +3052,8 @@ pub fn run_daemon(config_path: Option<PathBuf>, socket_override: Option<PathBuf>
         st.gestures = gestures;
     }
 
-    // 2. Install window + NSWorkspace + MacBook lid observers.
+    // 2. Install display, window + NSWorkspace + MacBook lid observers.
+    displays::watch_reconfiguration();
     let state_win = Rc::clone(&state);
     let watcher = WindowWatcher::start(move |ev| {
         if let Ok(mut st) = state_win.try_borrow_mut() {
@@ -3003,6 +3120,8 @@ fn log_config_warnings(config: &Config, plugin: crate::compat::PluginFeatures) {
 
 /// How long after the displays change to restore the new topology's layout.
 const TOPOLOGY_SETTLE: Duration = Duration::from_millis(1500);
+/// How often the displays are compared with CoreGraphics' view when no change was reported.
+const DISPLAY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The longest any Accessibility call waits for an app, unless an element sets its own
 /// timeout. Matches the cap `inspect_window` already puts on window elements.

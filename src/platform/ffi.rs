@@ -30,6 +30,12 @@ pub type AXValueRef = *const c_void;
 pub type CGEventRef = *const c_void;
 pub type CGEventTapProxy = *const c_void;
 pub type CGDirectDisplayID = u32;
+
+/// `CGDisplayReconfigurationCallBack`: called on the run loop of the thread that registered it,
+/// once with `kCGDisplayBeginConfigurationFlag` before a change and once per display after.
+pub type CGDisplayReconfigurationCallBack =
+    unsafe extern "C" fn(display: CGDirectDisplayID, flags: u32, user_info: *mut c_void);
+pub const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
 pub type CGWindowID = u32;
 pub type TISInputSourceRef = *const c_void;
 
@@ -239,6 +245,19 @@ unsafe extern "C" {
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
     pub fn CGDisplayCreateUUIDFromDisplayID(display: CGDirectDisplayID) -> *const c_void;
+    pub fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
+    pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> *const c_void;
+    pub fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+    pub fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    pub fn CGDisplayModeRelease(mode: *const c_void);
+    pub fn CGDisplayRegisterReconfigurationCallback(
+        callback: CGDisplayReconfigurationCallBack,
+        user_info: *mut c_void,
+    ) -> i32;
+    pub fn CGDisplayRemoveReconfigurationCallback(
+        callback: CGDisplayReconfigurationCallBack,
+        user_info: *mut c_void,
+    ) -> i32;
 
     pub fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: CGWindowID) -> CFArrayRef;
 

@@ -354,6 +354,16 @@ impl<W: LayoutElement> Monitor<W> {
         self.active_workspace_idx
     }
 
+    /// makiwm: how many workspaces this monitor has (including the empty one at the end).
+    pub fn workspace_count(&self) -> usize {
+        self.workspaces.len()
+    }
+
+    /// makiwm: whether the workspace at `idx` has any windows.
+    pub fn workspace_has_windows(&self, idx: usize) -> bool {
+        self.workspaces.get(idx).is_some_and(|ws| ws.has_windows())
+    }
+
     pub fn active_workspace_ref(&self) -> &Workspace<W> {
         &self.workspaces[self.active_workspace_idx]
     }

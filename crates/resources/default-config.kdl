@@ -93,6 +93,15 @@ macos {
     // position x=0 y=0
 }
 
+// An external monitor can keep a single workspace of its own that counts as one more row of
+// workspaces: with "above", focus-workspace-up (and focus-window-or-workspace-up,
+// move-column-to-workspace-up, move-window-to-workspace-up) past the first workspace of your
+// other display goes onto it, and down from it comes back. "below" puts it after the last one.
+// `makiwm msg outputs` lists the names to use.
+/-output "SAMSUNG" {
+    own-workspace "above"
+}
+
 // Settings that influence how windows are positioned and sized.
 // Find more information on the wiki:
 // https://niri-wm.github.io/niri/Configuration:-Layout

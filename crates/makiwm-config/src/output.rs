@@ -80,6 +80,34 @@ pub struct Output {
     pub hot_corners: Option<HotCorners>,
     #[knuffel(child)]
     pub layout: Option<LayoutPart>,
+    /// makiwm: `own-workspace "above"` / `"below"`. The output keeps a single workspace that
+    /// counts as one more row above (or below) the other outputs' workspaces, so
+    /// `focus-workspace-up`/`-down` and friends step onto it from the neighbouring output.
+    #[knuffel(child, unwrap(argument, str))]
+    pub own_workspace: Option<WorkspaceRow>,
+}
+
+/// Where an output with `own-workspace` sits among the workspace rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceRow {
+    /// Above the first workspace of the other outputs.
+    Above,
+    /// Below the last workspace of the other outputs.
+    Below,
+}
+
+impl FromStr for WorkspaceRow {
+    type Err = miette::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "above" => Ok(Self::Above),
+            "below" => Ok(Self::Below),
+            _ => Err(miette::miette!(
+                r#"invalid own-workspace "{s}", can be "above" or "below""#
+            )),
+        }
+    }
 }
 
 impl Output {
@@ -114,6 +142,7 @@ impl Default for Output {
             backdrop_color: None,
             hot_corners: None,
             layout: None,
+            own_workspace: None,
         }
     }
 }
@@ -543,6 +572,24 @@ mod tests {
     use insta::assert_debug_snapshot;
 
     use super::*;
+
+    #[test]
+    fn parse_own_workspace() {
+        let config = crate::Config::parse_mem(
+            r#"
+            output "SAMSUNG" { own-workspace "above"; }
+            output "DELL" { own-workspace "below"; }
+            output "Built-in Retina Display" { }
+            "#,
+        )
+        .unwrap();
+        let rows: Vec<_> = config.outputs.0.iter().map(|o| o.own_workspace).collect();
+        assert_eq!(
+            rows,
+            [Some(WorkspaceRow::Above), Some(WorkspaceRow::Below), None]
+        );
+        assert!(crate::Config::parse_mem(r#"output "X" { own-workspace "left"; }"#).is_err());
+    }
 
     #[test]
     fn parse_mode() {

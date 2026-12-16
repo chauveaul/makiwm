@@ -138,6 +138,22 @@ binds {
 }
 ```
 
+## Multiple monitors
+
+Each monitor gets its own vertical stack of workspaces, as in niri, and `focus-monitor-*`, `move-column-to-monitor-*` and friends move between them. makiwm follows monitors being plugged in or out, resolution and arrangement changes while it runs: the outputs resize, windows re-tile to the new size, and with `restore-layout` the layout last used with that set of displays comes back.
+
+To make a monitor one more row of workspaces instead, give it `own-workspace`:
+
+```kdl
+output "SAMSUNG" {          // names from `makiwm msg outputs`
+    own-workspace "above"   // or "below"
+}
+```
+
+It then keeps a single workspace. `focus-workspace-up` / `focus-window-or-workspace-up` past the first workspace of your other monitor go onto it, and `focus-workspace-down` from it comes back to that first workspace; `move-column-to-workspace-up` / `-down` and `move-window-to-workspace-up` / `-down` carry the column or window across the same way. With `"below"` it sits after the other monitor's last workspace (niri's empty workspace at the end is still reached first). Several monitors on the same side are stacked in the order of their `output` sections. Other workspace actions (by index, gestures, the Overview) still see the monitor's own stack.
+
+When monitors sit side by side, a column half out of view isn't left peeking onto the neighboring monitor: once the layout is at rest it's hidden like any scrolled-away column, and parked windows are tucked away from the side another display is on.
+
 ## How windows are moved
 
 makiwm moves every window through macOS Accessibility (a synchronous round trip into each app's main thread). macOS's WindowServer keeps part of a window on screen, so makiwm tucks scrolled columns on their left/right edge, and parks inactive workspaces straight below the screen while they slide, then in `hide-corner` at rest. Window opacity and shadow rules (`window-rule { opacity ... }`, `shadow { off; }`, `toggle-window-rule-opacity`) can't take effect: macOS only lets the Dock change another app's windows that way.
@@ -166,6 +182,7 @@ makiwm looks for the plug-in on `~/Library/Application Support/makiwm/dock.sock`
   (for example `com.tinyspeck.slackmacgap`, `com.hnc.Discord`, `md.obsidian`, `app.zen-browser.zen`; costs slightly more battery while idle) and restart that app. Running with `RUST_LOG=makiwm=debug makiwm` logs per-app Accessibility move durations and total workspace-switch placement times.
 
 - **Windows stuck off-screen.** makiwm parks windows of other workspaces at a screen corner. If makiwm stops, its watchdog brings them back; run `makiwm rescue` to do it by hand.
+- **Windows are the wrong size or spill onto another monitor after plugging one in.** Check `makiwm msg outputs`: every connected display should be listed with its current size. makiwm picks up display changes within a second; the log (`~/Library/Logs/makiwm/makiwm.log`) has an `adding display` or `display … changed to` line for each.
 - **A window is missing from the layout or the switcher.** It's probably on another macOS desktop (see Getting started); move it to the current one.
 - **Blank previews in the switcher or Overview.** Grant Screen Recording to makiwm in System Settings → Privacy & Security.
 - **Some windows aren't tiled, or a window's column is empty.** makiwm's workspaces replace macOS desktops (Spaces), and it can only place windows on the desktop you're on. Windows on other desktops are adopted when you switch there, and left alone (not moved) while their desktop isn't shown; the log lists them. For the smoothest experience, keep your windows on one desktop: drag them over in Mission Control.

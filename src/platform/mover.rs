@@ -31,6 +31,11 @@ pub struct PlacementContext {
     /// True when another display sits directly below `output_rect`, so parking under the bottom
     /// edge would bleed onto the lower display.
     pub has_display_below: bool,
+    /// True when another display sits directly right of `output_rect`: a window hugging the
+    /// right edge (or parked in the bottom-right corner) would show on it.
+    pub has_display_right: bool,
+    /// Same, for a display directly left of `output_rect`.
+    pub has_display_left: bool,
     pub peek: f64,
     pub hide_corner: HideCorner,
     /// True when no layout animation is running. macOS keeps a
@@ -93,13 +98,24 @@ fn placement_target_rect_ax(rect: CGRect, visible: bool, ctx: PlacementContext) 
         return (r, is_off);
     }
 
-    if ctx.on_active_ws && rect.origin.x + w <= out_left + 0.5 {
+    // Scrolled-away columns hug the side they left by, ready to slide back in, unless another
+    // display sits on that side: they'd show on it, so they're tucked into a corner instead.
+    if ctx.on_active_ws && !ctx.has_display_left && rect.origin.x + w <= out_left + 0.5 {
         (CGRect::new(min_x, rect.origin.y, w, h), true)
-    } else if ctx.on_active_ws && rect.origin.x >= out_right - 0.5 {
+    } else if ctx.on_active_ws && !ctx.has_display_right && rect.origin.x >= out_right - 0.5 {
         (CGRect::new(max_x, rect.origin.y, w, h), true)
     } else {
         let effective_corner = match ctx.hide_corner {
             HideCorner::Below if ctx.has_display_below || ctx.at_rest => HideCorner::BottomRight,
+            other => other,
+        };
+        let effective_corner = match effective_corner {
+            HideCorner::BottomRight if ctx.has_display_right && !ctx.has_display_left => {
+                HideCorner::BottomLeft
+            }
+            HideCorner::BottomLeft if ctx.has_display_left && !ctx.has_display_right => {
+                HideCorner::BottomRight
+            }
             other => other,
         };
         let x = match effective_corner {
@@ -1572,6 +1588,8 @@ mod tests {
             ),
             on_active_ws,
             has_display_below: false,
+            has_display_right: false,
+            has_display_left: false,
             peek: 1.0,
             hide_corner,
             at_rest: false,
@@ -2090,6 +2108,32 @@ mod tests {
         assert!(off);
         assert_eq!(r.origin.x, 2560.0 - 1.0);
         assert_eq!(r.origin.y, -1.0);
+    }
+
+    #[test]
+    fn side_by_side_displays_park_away_from_the_neighbor() {
+        // A laptop with an external display to its right: windows must not hang off the right
+        // edge, where they'd show on the external display.
+        let laptop = CGRect::new(0.0, 0.0, 1512.0, 982.0);
+        let mut c = ctx(laptop, true, HideCorner::BottomRight);
+        c.has_display_right = true;
+
+        // A column scrolled away to the right goes to the bottom-left corner, not the edge.
+        let (r, off) = placement_target_rect(CGRect::new(1600.0, 40.0, 700.0, 900.0), false, c);
+        assert!(off);
+        assert_eq!(r.origin.x, -700.0 + 1.0);
+        assert_eq!(r.origin.y, 982.0 - 1.0);
+
+        // One scrolled away to the left still hugs the left edge (no display there).
+        let (r, off) = placement_target_rect(CGRect::new(-800.0, 40.0, 700.0, 900.0), false, c);
+        assert!(off);
+        assert_eq!(r.origin.x, -700.0 + 1.0);
+        assert_eq!(r.origin.y, 40.0);
+
+        // Displays on both sides: the configured corner stays (nothing better).
+        c.has_display_left = true;
+        let (r, _) = placement_target_rect(CGRect::new(1600.0, 40.0, 700.0, 900.0), false, c);
+        assert_eq!(r.origin.x, 1512.0 - 1.0);
     }
 
     fn dummy_req(

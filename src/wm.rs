@@ -15,6 +15,7 @@ use makiwm_layout::{
     ResolvedWindowRules, ScrollDirection, WindowPlacement, WorkspaceId,
 };
 use niri_config::binds::Action;
+use niri_config::output::WorkspaceRow;
 use niri_config::window_rule::Match;
 use niri_config::{Config, MruDirection, MruFilter, MruScope, PresetSize, WorkspaceReference};
 
@@ -538,6 +539,31 @@ pub struct Wm<W: LayoutElement<Id = u64>> {
     restore_requested: Option<u64>,
     pub hotkey_overlay_open: bool,
     pub active_drag: Option<ActiveDrag>,
+    /// Outputs with `own-workspace`, by name: whether their row sits above or below the other
+    /// outputs' workspaces, and their place among the `output` sections (rows on the same
+    /// side are stacked in config order).
+    own_workspace_rows: HashMap<String, (WorkspaceRow, usize)>,
+    /// The output without `own-workspace` focused last: the workspace stack the own-workspace
+    /// rows are stepped to from and back to.
+    last_stack_output: Option<String>,
+}
+
+/// One row in the up/down order of workspaces across outputs (see `own-workspace`).
+#[derive(Debug, Clone, PartialEq)]
+enum WorkspaceRowSlot {
+    /// An output with `own-workspace`: one row.
+    Own(Output),
+    /// The workspace stack of an ordinary output: as many rows as it has workspaces.
+    Stack(Output),
+}
+
+/// The workspace up/down actions that step across `own-workspace` rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowNav {
+    Focus,
+    FocusWindowOr,
+    MoveColumn(bool),
+    MoveWindow(bool),
 }
 
 impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
@@ -571,7 +597,20 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
             restore_requested: None,
             hotkey_overlay_open: !config.hotkey_overlay.skip_at_startup,
             active_drag: None,
+            own_workspace_rows: HashMap::new(),
+            last_stack_output: None,
         }
+    }
+
+    /// Sets which outputs have `own-workspace` (by output name), and where their row sits and
+    /// in what config order. Outputs not listed are ordinary workspace stacks.
+    pub fn set_own_workspace_rows(&mut self, rows: HashMap<String, (WorkspaceRow, usize)>) {
+        self.own_workspace_rows = rows;
+    }
+
+    /// Whether `output` keeps a single workspace of its own (`own-workspace`).
+    pub fn has_own_workspace(&self, output: &str) -> bool {
+        self.own_workspace_rows.contains_key(output)
     }
 
     /// Adds a new output to the layout.
@@ -1077,6 +1116,9 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
     /// (`quit`, `spawn`, closing a window, reloading config) or when makiwm doesn't support it;
     /// `close-window` and `mru-close-current-window` come back as `close-window-by-id`.
     pub fn dispatch(&mut self, action: Action, config: &Config, now: Instant) -> Option<Action> {
+        if self.step_across_workspace_rows(&action) {
+            return None;
+        }
         match action {
             Action::Quit(_)
             | Action::Spawn(_)
@@ -1701,6 +1743,164 @@ impl<W: LayoutElement<Id = u64> + WindowInfo> Wm<W> {
         }
     }
 
+    /// The rows of workspaces from top to bottom across outputs, when some output has
+    /// `own-workspace`: those set `above`, in config order, then the stack of the active
+    /// ordinary output (or the one focused last), then those set `below`. Empty otherwise.
+    fn workspace_rows(&self) -> Vec<WorkspaceRowSlot> {
+        if self.own_workspace_rows.is_empty() {
+            return Vec::new();
+        }
+        let is_own = |o: &Output| self.own_workspace_rows.contains_key(&o.name());
+        let active = self.layout.active_output().filter(|o| !is_own(o));
+        let last = self
+            .last_stack_output
+            .as_ref()
+            .and_then(|name| self.outputs.get(name))
+            .filter(|o| !is_own(o));
+        let stack = active.or(last).cloned().or_else(|| {
+            let mut ordinary: Vec<&Output> = self.outputs.values().filter(|o| !is_own(o)).collect();
+            ordinary.sort_by_key(|o| (o.geometry().loc.x, o.geometry().loc.y));
+            ordinary.first().map(|o| (*o).clone())
+        });
+
+        let mut own: Vec<(WorkspaceRow, usize, Output)> = self
+            .outputs
+            .values()
+            .filter_map(|o| {
+                let (row, order) = self.own_workspace_rows.get(&o.name())?;
+                Some((*row, *order, o.clone()))
+            })
+            .collect();
+        own.sort_by_key(|(_, order, o)| (*order, o.name()));
+        let side = |want: WorkspaceRow| {
+            own.iter()
+                .filter(move |(row, _, _)| *row == want)
+                .map(|(_, _, o)| WorkspaceRowSlot::Own(o.clone()))
+        };
+        side(WorkspaceRow::Above)
+            .chain(stack.map(WorkspaceRowSlot::Stack))
+            .chain(side(WorkspaceRow::Below))
+            .collect()
+    }
+
+    /// `focus-workspace-up`/`-down`, `focus-window-or-workspace-up`/`-down`,
+    /// `move-column-to-workspace-up`/`-down` and `move-window-to-workspace-up`/`-down` with
+    /// `own-workspace` outputs connected: past the first (or last) workspace of an output they
+    /// go on to the next row, on another output. On an own-workspace output they never reach
+    /// the empty workspace niri keeps below the last one. Returns false to let niri handle the
+    /// action as usual.
+    fn step_across_workspace_rows(&mut self, action: &Action) -> bool {
+        let (up, nav) = match *action {
+            Action::FocusWorkspaceUp => (true, RowNav::Focus),
+            Action::FocusWorkspaceDown => (false, RowNav::Focus),
+            Action::FocusWindowOrWorkspaceUp => (true, RowNav::FocusWindowOr),
+            Action::FocusWindowOrWorkspaceDown => (false, RowNav::FocusWindowOr),
+            Action::MoveColumnToWorkspaceUp(focus) => (true, RowNav::MoveColumn(focus)),
+            Action::MoveColumnToWorkspaceDown(focus) => (false, RowNav::MoveColumn(focus)),
+            Action::MoveWindowToWorkspaceUp(focus) => (true, RowNav::MoveWindow(focus)),
+            Action::MoveWindowToWorkspaceDown(focus) => (false, RowNav::MoveWindow(focus)),
+            _ => return false,
+        };
+        if self.own_workspace_rows.is_empty() || self.layout.is_overview_open() {
+            return false;
+        }
+        let Some(mon) = self.layout.active_monitor_ref() else {
+            return false;
+        };
+        let output = mon.output().clone();
+        let own = self.has_own_workspace(&output.name());
+        let idx = mon.active_workspace_idx();
+        let count = mon.workspace_count();
+        // An own-workspace output's last row is the last one with windows: the empty one niri
+        // keeps after it isn't a row.
+        let last = if own {
+            (0..count)
+                .rev()
+                .find(|&i| mon.workspace_has_windows(i))
+                .unwrap_or(0)
+        } else {
+            count.saturating_sub(1)
+        };
+        if !own {
+            self.last_stack_output = Some(output.name());
+        }
+        let at_edge = if up { idx == 0 } else { idx >= last };
+        if !at_edge {
+            return false;
+        }
+        if nav == RowNav::FocusWindowOr {
+            // A window above or below in the column comes first, as in niri.
+            let before = self.layout.focus_window_id().copied();
+            if up {
+                self.layout.focus_up();
+            } else {
+                self.layout.focus_down();
+            }
+            if self.layout.focus_window_id().copied() != before {
+                return true;
+            }
+        }
+
+        let rows = self.workspace_rows();
+        let here = rows.iter().position(|slot| match slot {
+            WorkspaceRowSlot::Own(o) | WorkspaceRowSlot::Stack(o) => *o == output,
+        });
+        let next = here.and_then(|i| {
+            let j = if up { i.checked_sub(1)? } else { i + 1 };
+            rows.get(j).cloned()
+        });
+        let Some(next) = next else {
+            // Nothing further that way: an own-workspace output stays put rather than going to
+            // its empty workspace; an ordinary one does what niri does (nothing, at the edge).
+            return own;
+        };
+        let (target, target_ws) = match next {
+            WorkspaceRowSlot::Own(o) => (o, None),
+            WorkspaceRowSlot::Stack(o) => {
+                // Entering a stack from above lands on its first workspace, from below on its
+                // last one with windows.
+                let ws = self.layout.monitor_for_output(&o).map(|m| {
+                    if up {
+                        (0..m.workspace_count())
+                            .rev()
+                            .find(|&i| m.workspace_has_windows(i))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                });
+                (o, ws)
+            }
+        };
+        match nav {
+            RowNav::Focus | RowNav::FocusWindowOr => {
+                self.layout.focus_output(&target);
+                if let Some(ws) = target_ws {
+                    self.layout.switch_workspace(ws);
+                }
+            }
+            RowNav::MoveColumn(focus) => {
+                self.layout.move_column_to_output(&target, target_ws, focus);
+                if focus {
+                    self.layout.focus_output(&target);
+                }
+            }
+            RowNav::MoveWindow(focus) => {
+                let activate = if focus {
+                    ActivateWindow::Yes
+                } else {
+                    ActivateWindow::No
+                };
+                self.layout
+                    .move_to_output(None, &target, target_ws, activate);
+                if focus {
+                    self.layout.focus_output(&target);
+                }
+            }
+        }
+        true
+    }
+
     fn neighbor_output(&self, dx: i32, dy: i32) -> Option<Output> {
         let active = self.layout.active_output()?;
         let cur = active.geometry();
@@ -2057,6 +2257,129 @@ pub(crate) mod tests {
         fn active_output(&self) -> String {
             self.wm.layout.active_output().unwrap().name()
         }
+    }
+
+    /// A laptop with an external monitor whose workspace is a row of its own, `row` the
+    /// laptop's stack. The laptop has window 1 on workspace 1 and window 2 on workspace 2; the
+    /// external monitor has window 3. Focus ends on window 2.
+    fn own_workspace_setup(row: WorkspaceRow) -> Harness {
+        let mut h = Harness::new("", &["LAPTOP", "EXT"]);
+        h.wm.set_own_workspace_rows(HashMap::from([("EXT".to_string(), (row, 0))]));
+        let ext = h.wm.outputs["EXT"].clone();
+        let laptop = h.wm.outputs["LAPTOP"].clone();
+        h.wm.layout.focus_output(&ext);
+        h.open(3, "slack");
+        h.wm.layout.focus_output(&laptop);
+        h.open(1, "term");
+        // Plain niri behaviour inside the laptop's stack.
+        h.run(Action::FocusWorkspaceDown);
+        h.open(2, "browser");
+        assert_eq!(h.location(2), ("LAPTOP".to_string(), 1));
+        h
+    }
+
+    #[test]
+    fn own_workspace_above_is_the_row_over_the_first_workspace() {
+        let mut h = own_workspace_setup(WorkspaceRow::Above);
+
+        h.run(Action::FocusWindowOrWorkspaceUp);
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(1))
+        );
+        h.run(Action::FocusWindowOrWorkspaceUp);
+        assert_eq!((h.active_output().as_str(), h.focused()), ("EXT", Some(3)));
+        // Nothing above it: stays.
+        h.run(Action::FocusWindowOrWorkspaceUp);
+        assert_eq!((h.active_output().as_str(), h.focused()), ("EXT", Some(3)));
+
+        // Down never reaches the external monitor's empty workspace: it goes back to the
+        // laptop's first workspace.
+        h.run(Action::FocusWorkspaceDown);
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(1))
+        );
+        h.run(Action::FocusWindowOrWorkspaceDown);
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(2))
+        );
+    }
+
+    #[test]
+    fn focus_window_or_workspace_moves_within_the_column_first() {
+        let mut h = own_workspace_setup(WorkspaceRow::Above);
+        h.run(Action::FocusWorkspaceUp);
+        h.open(4, "term");
+        h.run(Action::ConsumeOrExpelWindowLeft);
+        // Workspace 1 now has 1 over 4 in one column, 4 focused.
+        assert_eq!(h.focused(), Some(4));
+        h.run(Action::FocusWindowOrWorkspaceUp);
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(1))
+        );
+        h.run(Action::FocusWindowOrWorkspaceUp);
+        assert_eq!(h.active_output(), "EXT");
+    }
+
+    #[test]
+    fn columns_move_across_own_workspace_rows() {
+        let mut h = own_workspace_setup(WorkspaceRow::Above);
+        h.run(Action::FocusWorkspaceUp);
+        assert_eq!(h.focused(), Some(1));
+
+        h.run(Action::MoveColumnToWorkspaceUp(true));
+        assert_eq!(h.location(1).0, "EXT");
+        assert_eq!((h.active_output().as_str(), h.focused()), ("EXT", Some(1)));
+
+        h.run(Action::MoveWindowToWorkspaceDown(true));
+        assert_eq!(h.location(1), ("LAPTOP".to_string(), 0));
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(1))
+        );
+        // Window 3 stayed on the external monitor, on its one workspace.
+        assert_eq!(h.location(3), ("EXT".to_string(), 0));
+    }
+
+    #[test]
+    fn own_workspace_below_is_the_row_under_the_last_workspace() {
+        let mut h = own_workspace_setup(WorkspaceRow::Below);
+        // From workspace 2, down goes to the laptop's empty workspace 3 as in niri, then on to
+        // the external monitor.
+        h.run(Action::FocusWorkspaceDown);
+        assert_eq!(h.active_output(), "LAPTOP");
+        assert_eq!(
+            h.wm.layout
+                .active_monitor_ref()
+                .unwrap()
+                .active_workspace_idx(),
+            2
+        );
+        h.run(Action::FocusWorkspaceDown);
+        assert_eq!((h.active_output().as_str(), h.focused()), ("EXT", Some(3)));
+        h.run(Action::FocusWorkspaceDown);
+        assert_eq!(h.active_output(), "EXT");
+        // Back up lands on the laptop's last workspace with windows.
+        h.run(Action::FocusWorkspaceUp);
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(2))
+        );
+    }
+
+    #[test]
+    fn without_own_workspace_outputs_workspace_actions_stay_on_the_output() {
+        let mut h = Harness::new("", &["LAPTOP", "EXT"]);
+        h.open(1, "term");
+        h.run(Action::FocusWorkspaceUp);
+        h.run(Action::FocusWindowOrWorkspaceUp);
+        assert_eq!(
+            (h.active_output().as_str(), h.focused()),
+            ("LAPTOP", Some(1))
+        );
     }
 
     fn advance() -> Action {
