@@ -143,6 +143,9 @@ struct DaemonState {
     /// last compared: a change makiwm wasn't told about is still picked up within a second.
     display_signature: Vec<(u32, CGRect)>,
     last_display_poll: Instant,
+    /// Tiled windows whose real size didn't match the layout's at the last size audit.
+    size_audit: HashMap<u64, SizeAudit>,
+    last_size_audit: Instant,
     ax_ready: bool,
     ipc_server: Option<IpcServer>,
     ipc_events: IpcEventTracker,
@@ -223,6 +226,8 @@ impl DaemonState {
             topology_restore_at: None,
             display_signature: Vec::new(),
             last_display_poll: Instant::now(),
+            size_audit: HashMap::new(),
+            last_size_audit: Instant::now(),
             ax_ready: ax::is_trusted(false),
             ipc_server: None,
             ipc_events: IpcEventTracker::default(),
@@ -304,6 +309,131 @@ impl DaemonState {
         if let Some(out) = target.and_then(|d| self.wm.outputs.get(&d.name)) {
             tracing::info!("focusing {:?} at startup (focus-at-startup)", out.name());
             self.wm.layout.focus_output(&out.clone());
+        }
+    }
+
+    /// Compares the real size of each tiled window on screen with the layout's, once a second
+    /// while nothing moves. Accessibility reports a resize as done even when the app ignores
+    /// it or settles on another size, and the mover then never sends it again. So a window
+    /// that doesn't match gets its resize sent again (twice, a second apart); if it then still
+    /// stays clearly wider than asked, the app won't go narrower: that becomes the window's
+    /// minimum width, and the layout widens its column to fit instead of letting it overlap
+    /// the next one, as niri does with a Wayland client's minimum size.
+    fn audit_window_sizes(&mut self) {
+        if self.last_size_audit.elapsed() < SIZE_AUDIT_INTERVAL {
+            return;
+        }
+        self.last_size_audit = Instant::now();
+        if !self.ax_ready
+            || self.topology_restore_at.is_some()
+            || self.wm.active_drag.is_some()
+            || self.native_mouse_dragging
+            || self.wm.layout.is_overview_open()
+            || self.has_active_animations()
+        {
+            return;
+        }
+        let now = Instant::now();
+        let mut seen = HashSet::new();
+        let mut resend = Vec::new();
+        let mut learned = Vec::new();
+        for p in &self.last_placements {
+            if !p.visible
+                || p.is_floating
+                || p.is_fullscreen
+                || self.other_spaces.managed.contains(&p.id)
+            {
+                continue;
+            }
+            let Some(disp) = self.displays.get(&p.output_name) else {
+                continue;
+            };
+            let rect = CGRect::new(p.rect.loc.x, p.rect.loc.y, p.rect.size.w, p.rect.size.h);
+            if spills_onto_other_display(rect, disp.frame, &self.displays) {
+                continue;
+            }
+            let Some(actual) = windows::window_bounds(p.id as CGWindowID) else {
+                continue;
+            };
+            let want = (p.rect.size.w.round() as i32, p.rect.size.h.round() as i32);
+            let got = (
+                actual.size.width.round() as i32,
+                actual.size.height.round() as i32,
+            );
+            if (got.0 - want.0).abs() <= SIZE_TOLERANCE && (got.1 - want.1).abs() <= SIZE_TOLERANCE
+            {
+                continue;
+            }
+            seen.insert(p.id);
+            match self.size_audit.get_mut(&p.id) {
+                Some(a) if a.want == want => {
+                    if a.done || now.duration_since(a.resent_at) < SIZE_AUDIT_INTERVAL {
+                        continue;
+                    }
+                    if a.resends < SIZE_RESENDS {
+                        a.resends += 1;
+                        a.resent_at = now;
+                        resend.push((p.id, want, got));
+                        continue;
+                    }
+                    a.done = true;
+                    // Only widths: a column too narrow for its window makes it overlap the next
+                    // one. Heights are left to the resends: apps snapping to a text grid or
+                    // stopping at a display edge end up taller than asked without that being
+                    // a minimum, and a tile taller than its screen would spill off it.
+                    if got.0 > want.0 + MIN_WIDTH_MARGIN {
+                        learned.push((p.id, Some(got.0), None));
+                    }
+                }
+                _ => {
+                    self.size_audit.insert(
+                        p.id,
+                        SizeAudit {
+                            want,
+                            resends: 1,
+                            resent_at: now,
+                            done: false,
+                        },
+                    );
+                    resend.push((p.id, want, got));
+                }
+            }
+        }
+        self.size_audit.retain(|id, _| seen.contains(id));
+
+        for (id, want, got) in &resend {
+            tracing::info!(
+                "window {id} is {}x{} instead of {}x{}; resizing it again",
+                got.0,
+                got.1,
+                want.0,
+                want.1
+            );
+            self.mover.resize_again(*id as CGWindowID);
+        }
+        let mut relayout = false;
+        for (id, w, h) in learned {
+            let Some((win, _)) = self.wm.layout.find_window_and_output(&id) else {
+                continue;
+            };
+            if win.learn_min_size(w, h) {
+                let min = makiwm_layout::LayoutElement::min_size(win);
+                tracing::info!(
+                    "window {id} ({} {:?}) won't go below {}x{}: sizing its column to fit",
+                    win.app_id,
+                    win.title,
+                    min.w,
+                    min.h
+                );
+                self.wm.layout.update_window(&id, None);
+                relayout = true;
+            }
+        }
+        if relayout {
+            self.commit_and_sync(false);
+        } else if !resend.is_empty() {
+            let placements = self.last_placements.clone();
+            self.apply_placements(&placements);
         }
     }
 
@@ -2409,6 +2539,7 @@ impl DaemonState {
             self.last_vanished_check = Instant::now();
             self.remove_vanished_windows();
         }
+        self.audit_window_sizes();
 
         let menu_actions = self
             .overlays
@@ -3125,6 +3256,30 @@ fn log_config_warnings(config: &Config, plugin: crate::compat::PluginFeatures) {
 
 /// How long after the displays change to restore the new topology's layout.
 const TOPOLOGY_SETTLE: Duration = Duration::from_millis(1500);
+/// How often tiled windows' real sizes are compared with the layout's (see
+/// `audit_window_sizes`), and how long a re-sent resize gets before a window still bigger than
+/// asked counts as being at its minimum size.
+const SIZE_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
+/// Points of difference between a window's real and layout size that are ignored (rounding).
+const SIZE_TOLERANCE: i32 = 2;
+/// How many times a window's resize is sent again, a `SIZE_AUDIT_INTERVAL` apart, before its
+/// size is taken as final. Some apps (kitty, Electron apps) resize asynchronously.
+const SIZE_RESENDS: u8 = 2;
+/// How much wider than asked a window must stay to count as being at its minimum width, so a
+/// terminal rounding up to its character grid doesn't.
+const MIN_WIDTH_MARGIN: i32 = 24;
+
+/// A tiled window whose real size didn't match the layout's (see `audit_window_sizes`).
+struct SizeAudit {
+    /// The layout size it was checked against; a new one starts over.
+    want: (i32, i32),
+    /// How many times its resize was sent again, and when last.
+    resends: u8,
+    resent_at: Instant,
+    /// Checked after the resend: nothing more to do for this size.
+    done: bool,
+}
+
 /// How often the displays are compared with CoreGraphics' view when no change was reported.
 const DISPLAY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 

@@ -1021,6 +1021,17 @@ impl WindowMover {
         }
     }
 
+    /// Like [`Self::invalidate_window`], for a window that didn't take its last resize: the
+    /// next one first asks for a size [`NUDGE`] smaller, then the real one, so an app that
+    /// ignored it (see `AppliedVisuals::nudge`) applies it.
+    pub fn resize_again(&mut self, wid: CGWindowID) {
+        self.last_submitted.remove(&wid);
+        if let Ok(mut applied) = self.applied.lock() {
+            applied.size.remove(&wid);
+            applied.nudge.insert(wid);
+        }
+    }
+
     /// Drops cached state for a destroyed window.
     pub fn forget_window(&mut self, wid: CGWindowID) {
         self.last_submitted.remove(&wid);
@@ -1144,7 +1155,12 @@ struct AppliedWindowState {
     shadow: Option<bool>,
     size: Option<CGSize>,
     transformed: bool,
+    nudge: bool,
 }
+
+/// How much smaller than its target a window is asked to be first when its resize is sent
+/// again (see `AppliedVisuals::nudge`). Enough for kitty to leave its current grid size.
+const NUDGE: f64 = 48.0;
 
 #[derive(Default)]
 struct AppliedVisuals {
@@ -1160,6 +1176,12 @@ struct AppliedVisuals {
     /// Windows currently rendered at an animation offset via `slide_window` whose backing bounds
     /// must be committed via `move_window` once the animation settles.
     transformed: HashSet<CGWindowID>,
+    /// Windows whose next resize first asks for a smaller size ([`NUDGE`]). Some apps ignore a
+    /// resize close to the size they think they have: kitty snaps to its character grid and
+    /// stays put unless asked for clearly less, and AppKit skips a frame it believes the window
+    /// already has, which goes stale when macOS resizes it behind the app's back (displays
+    /// rearranged). The detour makes the real resize a change they act on.
+    nudge: HashSet<CGWindowID>,
 }
 
 impl AppliedVisuals {
@@ -1169,6 +1191,7 @@ impl AppliedVisuals {
             shadow: self.shadow.get(&wid).copied(),
             size: self.size.get(&wid).copied(),
             transformed: self.transformed.contains(&wid),
+            nudge: self.nudge.contains(&wid),
         }
     }
 
@@ -1177,6 +1200,7 @@ impl AppliedVisuals {
         self.shadow.remove(&wid);
         self.size.remove(&wid);
         self.transformed.remove(&wid);
+        self.nudge.remove(&wid);
     }
 }
 
@@ -1293,6 +1317,9 @@ fn worker_loop(
                 if prev_state.transformed {
                     local.transformed.insert(req.wid);
                 }
+                if prev_state.nudge {
+                    local.nudge.insert(req.wid);
+                }
                 let outcome = apply_move(
                     pid,
                     &app_el,
@@ -1316,6 +1343,9 @@ fn worker_loop(
                         shared.transformed.insert(req.wid);
                     } else {
                         shared.transformed.remove(&req.wid);
+                    }
+                    if prev_state.nudge && !local.nudge.contains(&req.wid) {
+                        shared.nudge.remove(&req.wid);
                     }
                 }
                 if req.newly_visible && !req.off_screen {
@@ -1504,6 +1534,12 @@ fn apply_move(
     if need_size {
         let t_sz = Instant::now();
         req.element.set_position(ax_pos);
+        if applied.nudge.remove(&req.wid) {
+            req.element.set_size(CGSize {
+                width: (target_size.width - NUDGE).max(1.0),
+                height: (target_size.height - NUDGE).max(1.0),
+            });
+        }
         let err = req.element.set_size(target_size);
         size_ok = err == kAXErrorSuccess;
         size_ms += t_sz.elapsed().as_secs_f64() * 1000.0;

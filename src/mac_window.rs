@@ -30,6 +30,9 @@ pub struct MacWindow {
     pub initial_size: Size<i32, Logical>,
     pub size: Cell<Size<i32, Logical>>,
     requested_size: Cell<Option<Size<i32, Logical>>>,
+    /// The smallest size the app has let this window be, per axis (0 = unknown). macOS has no
+    /// size hints for other apps' windows, so this is learned from resizes the app refused.
+    learned_min_size: Cell<Size<i32, Logical>>,
     sizing_mode: Cell<SizingMode>,
     pending_sizing_mode: Cell<SizingMode>,
     is_windowed_fullscreen: Cell<bool>,
@@ -66,6 +69,7 @@ impl MacWindow {
             initial_size: sz,
             size: Cell::new(sz),
             requested_size: Cell::new(None),
+            learned_min_size: Cell::new(Size::from((0, 0))),
             sizing_mode: Cell::new(SizingMode::Normal),
             pending_sizing_mode: Cell::new(SizingMode::Normal),
             is_windowed_fullscreen: Cell::new(false),
@@ -165,6 +169,21 @@ impl MacWindow {
     }
 }
 
+impl MacWindow {
+    /// Records that the app kept this window at least `w` points wide and/or `h` tall (`None`
+    /// leaves that axis alone), so the layout sizes its column and tile to fit, as niri does
+    /// with a Wayland client's minimum size. Returns true if the minimum grew.
+    pub fn learn_min_size(&self, w: Option<i32>, h: Option<i32>) -> bool {
+        let old = self.learned_min_size.get();
+        let new = Size::from((
+            w.map_or(old.w, |w| old.w.max(w)),
+            h.map_or(old.h, |h| old.h.max(h)),
+        ));
+        self.learned_min_size.set(new);
+        new != old
+    }
+}
+
 impl LayoutElement for MacWindow {
     type Id = u64;
 
@@ -199,7 +218,7 @@ impl LayoutElement for MacWindow {
     }
 
     fn min_size(&self) -> Size<i32, Logical> {
-        Size::from((0, 0))
+        self.learned_min_size.get()
     }
 
     fn max_size(&self) -> Size<i32, Logical> {

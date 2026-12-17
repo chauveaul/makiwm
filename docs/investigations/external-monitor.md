@@ -169,6 +169,54 @@ frame AppKit thinks the window already has does nothing: the window stays where 
 The repair after a real rearrangement couldn't be checked by hand: the WindowServer doesn't
 let another process move makiwm's windows, so the macOS relocation can't be faked.
 
+### Windows that don't take their size
+
+After plugging in the monitor, Aster Mail and Discord overlapped on the laptop although their
+focus rings had the right size, and `maximize-column` didn't help. Comparing the layout with
+the real window bounds (`CGWindowListCopyWindowInfo`):
+
+| window     | layout      | real                           |
+|------------|-------------|--------------------------------|
+| Aster Mail | 732 x 912   | 900 x 912                      |
+| Discord    | 732 x 912   | 800 x 912                      |
+| kitty      | 1888 x 1010 | 1888 x 1056 (on the SAMSUNG)   |
+
+Two causes:
+
+- **Minimum sizes.** Aster Mail and Discord won't go narrower than 900 and 800 pt, so a
+  half-width column on the 1512-pt laptop is too narrow and they spill over the next column.
+  niri widens a column to its windows' minimum size, but makiwm's `MacWindow::min_size()`
+  was always 0 (macOS has no size hints for other apps' windows), and its size is whatever
+  makiwm last asked for, never what the app did.
+- **Resizes that never landed.** The mover records a resize as applied when Accessibility
+  returns success and never sends it again. kitty kept a height from before noren reserved its
+  bar: probes showed it ignores a resize close to the size it thinks it has (it snaps to its
+  character grid; 1056 -> 1040, 1026 or 1010 did nothing, 980 -> 1010 worked), and AppKit apps
+  skip a frame they believe they already have.
+
+Changes:
+
+- `src/daemon.rs`: `audit_window_sizes()`, once a second while nothing animates (and no drag,
+  Overview or pending topology restore): for each tiled, non-fullscreen window on screen (not
+  spilling onto another display), compares the real bounds with the layout's size (2 pt
+  tolerance). A mismatch gets the resize sent again, up to twice a second apart (kitty and
+  Electron apps resize asynchronously). If the window then still stays more than 24 pt wider
+  than asked, that width becomes its minimum, so a terminal rounding to its grid doesn't count.
+  Heights are never learned: apps end up taller than asked for other reasons, and a tile taller
+  than its screen would spill onto the next display. Learned minimums are logged
+  (`window … won't go below …: sizing its column to fit`), and so are re-sends.
+- `src/mac_window.rs`: `learned_min_size`, returned by `min_size()`, raised by
+  `learn_min_size()`. niri's column sizing already clamps a column to its windows' minimum
+  width, and `Layout::update_window` re-runs it.
+- `src/platform/mover.rs`: `WindowMover::resize_again()` clears the cached size like
+  `invalidate_window` and marks the window to be **nudged**: its next resize first asks for a
+  size 48 pt smaller, then the real one, so kitty and AppKit apps act on it. The flag
+  (`AppliedVisuals::nudge`) is carried through the worker's local state.
+
+Checked live: Discord's 800-pt minimum was learned and its column widened. kitty went from
+1056 to 1010 after one nudged re-send; before the nudge, two plain re-sends did nothing.
+Learned minimums only last until makiwm restarts.
+
 ### Docs
 
 - `README.md`: new "Multiple monitors" section and a troubleshooting entry.
